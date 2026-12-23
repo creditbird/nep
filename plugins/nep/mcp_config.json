@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "nep": {
+      "command": "nepd",
+      "args": ["mcp", "--db", "~/.local/share/nep/memory.db"],
+      "transport": "stdio"
+    }
+  },
+  "examples": {
+    "streamableHttp": {
+      "nep-remote": {
+        "serverUrl": "http://127.0.0.1:8080/mcp",
+        "transport": "streamable-http"
+      }
+    }
+  }
+}
