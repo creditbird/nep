@@ -203,7 +203,18 @@ data seg 0 {
   ERR_STOP_PATH = "nepd hook: on-stop skipped: transcript path is unsafe, missing, a symlink or not a regular file\n"
   ERR_STOP_BIG = "nepd hook: on-stop skipped: transcript exceeds the 256 MiB size limit\n"
   ERR_PAYLOAD = "nepd hook: invalid or oversized JSON payload on stdin\n"
-  ERR_SRV_FB = "nepd hook: on-stop server unreachable, falling back to local DB\n"
+  ERR_FB_PRE = "nepd hook: on-stop "
+  FB_CL_PRE = "{\"systemMessage\":\"nepd hook: on-stop "
+  FB_CX_PRE = "{\"continue\":true,\"systemMessage\":\"nepd hook: on-stop "
+  FB_HTTP = "server returned HTTP "
+  FB_SSRF = "server URL blocked by SSRF guard"
+  FB_URL = "server URL is invalid"
+  FB_DOWN = "server unreachable"
+  FB_SUF_ERR = ", falling back to local DB\n"
+  FB_SUF_JSON = ", falling back to local DB\"}\n"
+  ERR_ENT_PII = "nepd hook: entity id looks like an API key or card number; memory skipped\n"
+  S_LOCALHOST = "http://localhost"
+  S_LOOPBACK = "127.0.0.1"
 }
 
 # Region declarations (imported 0..24)
@@ -300,6 +311,10 @@ proof auto rule=func_sig target=50 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=51 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=52 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=53 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=54 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=55 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=56 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=57 lo=0 hi=0 witness=i64
 
 # Imported function region effects (exact match with exporters, remapped to local slots)
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -358,6 +373,10 @@ func_region_effect func=50 slots=0..=34 pre=owned post=owned
 func_region_effect func=51 slots=0..=34 pre=owned post=owned
 func_region_effect func=52 slots=0..=34 pre=owned post=owned
 func_region_effect func=53 slots=0..=34 pre=owned post=owned
+func_region_effect func=54 slots=0..=34 pre=owned post=owned
+func_region_effect func=55 slots=0..=34 pre=owned post=owned
+func_region_effect func=56 slots=0..=34 pre=owned post=owned
+func_region_effect func=57 slots=0..=34 pre=owned post=owned
 
 # Func 15: wseg(fd, seg_off, seg_len) -> 0 (stage a data segment in srv.rx and write it)
 Func 15
@@ -1224,6 +1243,8 @@ local %n = 4
 local %rl = 5
 local %isu = 6
 local %tl = 7
+local %arr = 8
+local %k = 9
 %i = 0
 Block
   Loop
@@ -1356,13 +1377,26 @@ If $f38_t4b
           $f38_cak = Call json::node_kind(%rl)
           $f38_ica = CmpEq $f38_cak KIND_ARRAY
           If $f38_ica
-            %rl = Call json::arr_get(%rl, 0)
-            $f38_hce = CmpGt %rl -1
-            If $f38_hce
-              $f38_cek = Call json::node_kind(%rl)
-              $f38_ice = CmpEq $f38_cek KIND_OBJECT
-              If $f38_ice
-                %tl = Call 24(%rl, K_TEXT.off, K_TEXT.len)
+            # first block that carries real text (tool_result blocks have none)
+            %arr = %rl
+            %k = 0
+            Block
+              Loop
+                $f38_klt = CmpLt %k 64
+                $f38_kdn = MaskNot $f38_klt
+                BrIf $f38_kdn 1
+                %rl = Call json::arr_get(%arr, %k)
+                $f38_hce = CmpLt %rl 0
+                BrIf $f38_hce 1
+                $f38_cek = Call json::node_kind(%rl)
+                $f38_ice = CmpEq $f38_cek KIND_OBJECT
+                If $f38_ice
+                  %tl = Call 24(%rl, K_TEXT.off, K_TEXT.len)
+                  $f38_got = CmpGt %tl 0
+                  BrIf $f38_got 2
+                End
+                %k = Add %k 1
+                Br 0
               End
             End
           End
@@ -1374,6 +1408,15 @@ End
 $f38_t5 = CmpLt %tl 1
 If $f38_t5
   Return -1
+End
+# want == 2: PII-scan the FULL text before any truncation; a hit yields an empty step (role bit kept)
+$f38_scan = CmpEq %want 2
+If $f38_scan
+  $f38_sec = Call 54(%tl)
+  $f38_hit = CmpGt $f38_sec 0
+  If $f38_hit
+    Return %isu
+  End
 End
 %tl = Call 30(%tl, TEXT_MAX)
 $f38_t6 = CmpLt %tl 1
@@ -1556,7 +1599,8 @@ Block
       $f40_abs = Add TBUF %pos
       $f40_needt = CmpGt %mode 0
       $f40_wi = Cast $f40_needt
-      %r = Call 38($f40_abs, %len, $f40_wi)
+      $f40_want = Add $f40_wi 1
+      %r = Call 38($f40_abs, %len, $f40_want)
       $f40_rok = CmpGt %r -1
       If $f40_rok
         $f40_m0 = CmpEq %mode 0
@@ -1569,6 +1613,12 @@ Block
         Else
           %tl = Div %r 2
           %isu = BitAnd %r 1
+          # tl == 0: the step carried PII and was dropped by Func 38
+          $f40_none = CmpLt %tl 1
+          If $f40_none
+            %pos = Add %e 1
+            Br 2
+          End
           $f40_m1 = CmpEq %mode 1
           If $f40_m1
             %pk = Call 39(%ent, %sess, %tl, %now)
@@ -1804,8 +1854,11 @@ If $f41_hassrv
     End
     Return 0
   End
-  # Server unreachable: log diagnostic and restore json buffers before local fallback
-  Call 15(2, ERR_SRV_FB.off, ERR_SRV_FB.len)
+  # Forward failed: log why and restore json buffers before local fallback
+  RegionStore i64x1 6 15 %sent
+  Call 15(2, ERR_FB_PRE.off, ERR_FB_PRE.len)
+  Call 55(2, %sent)
+  Call 15(2, FB_SUF_ERR.off, FB_SUF_ERR.len)
   RegionNew u8x1 0 JSON_CAP
   RegionNew u8x1 3 JSON_CAP
 End
@@ -1961,6 +2014,7 @@ local %ssl = 16
 local %fmt = 17
 local %fmt_set = 18
 local %inl_len = 19
+local %ent_bad = 20
 
 Call http_wire::init()
 Call json::init()
@@ -2148,6 +2202,8 @@ RegionStore i64x1 6 11 %fmt
 RegionStore i64x1 6 12 %srv_len
 RegionStore i64x1 6 13 %mode
 RegionStore i64x1 6 14 0
+RegionStore i64x1 6 15 0
+%ent_bad = 0
 
 # stdin payload (empty stdin = no payload, fall back to defaults)
 %plen = Call 25()
@@ -2230,7 +2286,6 @@ If $f33_ism3
       %inl_len = Call 24(0, K_LAST_MSG.off, K_LAST_MSG.len)
       $f33_hmsg = CmpGt %inl_len 0
       If $f33_hmsg
-        %inl_len = Call 30(%inl_len, TEXT_MAX)
         %tpl = 0
       Else
         Call 15(2, ERR_STOP_PATH.off, ERR_STOP_PATH.len)
@@ -2254,8 +2309,16 @@ If $f33_ism3
   If $f33_ss0
     %ssl = 0
   Else
-    %ssl = Call 30(%ssl, SESS_MAX)
-    Call 21(%ssl, OFF_SESS)
+    $f33_ss3_sec = Call 54(%ssl)
+    # identifiers: API key / card bits only (a 'password-manager' repo is not a secret)
+    $f33_ss3_sec_id = BitAnd $f33_ss3_sec 3
+    $f33_ss3_hit = CmpGt $f33_ss3_sec_id 0
+    If $f33_ss3_hit
+      %ssl = 0
+    Else
+      %ssl = Call 30(%ssl, SESS_MAX)
+      Call 21(%ssl, OFF_SESS)
+    End
   End
 End
 
@@ -2284,8 +2347,16 @@ If $f33_ism4
     If $f33_ss40
       %ssl = 0
     Else
-      %ssl = Call 30(%ssl, SESS_MAX)
-      Call 21(%ssl, OFF_SESS)
+      $f33_ss4_sec = Call 54(%ssl)
+      # identifiers: API key / card bits only (a 'password-manager' repo is not a secret)
+      $f33_ss4_sec_id = BitAnd $f33_ss4_sec 3
+      $f33_ss4_hit = CmpGt $f33_ss4_sec_id 0
+      If $f33_ss4_hit
+        %ssl = 0
+      Else
+        %ssl = Call 30(%ssl, SESS_MAX)
+        Call 21(%ssl, OFF_SESS)
+      End
     End
   End
 End
@@ -2327,6 +2398,14 @@ If $f33_tryws
   End
   $f33_wok = CmpGt %wl 0
   If $f33_wok
+    # scan the raw path before normalisation / 128-byte cut
+    $f33_wsec = Call 54(%wl)
+    # identifiers: API key / card bits only (a 'password-manager' repo is not a secret)
+    $f33_wsec_id = BitAnd $f33_wsec 3
+    $f33_whit = CmpGt $f33_wsec_id 0
+    If $f33_whit
+      %ent_bad = 1
+    End
     %ent_len = Call 23(%wl)
   End
 End
@@ -2341,6 +2420,15 @@ End
 $f33_noent3 = CmpEq %ent_len 0
 If $f33_noent3
   %ent_len = Call 18(OFF_ENT, 0, SEG_DEFENT.off, SEG_DEFENT.len)
+End
+# Entity ids reach the database and the server: refuse secrets / card numbers (fail closed, never merge tenants)
+$f33_esec = Call 56(OFF_ENT, %ent_len)
+$f33_ehit = BitOr $f33_esec %ent_bad
+$f33_erej = CmpGt $f33_ehit 0
+If $f33_erej
+  Call 15(2, ERR_ENT_PII.off, ERR_ENT_PII.len)
+  Call 47(%mode)
+  Return 0
 End
 
 %db_len = Call 29(%db_len, %dd_len)
@@ -2357,7 +2445,6 @@ If $f33_ism3
   If $f33_use_inl
     # Re-extract last_assistant_message into json.out in case entity parsing overwrote json.out
     %inl_len = Call 24(0, K_LAST_MSG.off, K_LAST_MSG.len)
-    %inl_len = Call 30(%inl_len, TEXT_MAX)
     Call 53(%db_len, %ent_len, %ssl, %inl_len)
   Else
     Call 41(%db_len, %ent_len, %tpl, %ssl)
@@ -2380,6 +2467,23 @@ Func 47
 local %mode = 0
 local %fmt = 1
 %fmt = RegionLoad i64x1 6 11
+$f47_fb = RegionLoad i64x1 6 15
+$f47_m3f = CmpEq %mode 3
+$f47_hasfb0 = CmpLt $f47_fb 0
+$f47_hasfmt = CmpGt %fmt 0
+$f47_hasfb1 = MaskAnd $f47_m3f $f47_hasfb0
+$f47_hasfb = MaskAnd $f47_hasfb1 $f47_hasfmt
+If $f47_hasfb
+  $f47_cl = CmpEq %fmt 1
+  If $f47_cl
+    Call 15(1, FB_CL_PRE.off, FB_CL_PRE.len)
+  Else
+    Call 15(1, FB_CX_PRE.off, FB_CX_PRE.len)
+  End
+  Call 55(1, $f47_fb)
+  Call 15(1, FB_SUF_JSON.off, FB_SUF_JSON.len)
+  Return 0
+End
 $f47_is0 = CmpEq %fmt 0
 If $f47_is0
   $f47_m3 = CmpEq %mode 3
@@ -2633,7 +2737,7 @@ Block
 End
 End %pos
 
-# Func 52: try_forward_server(ent_len, sess_len, srv_len, raw_len) -> 1 ok | 0 fail
+# Func 52: try_forward_server(ent_len, sess_len, srv_len, raw_len) -> 1 ok | <0 (-HTTP status, or transport error)
 # Sends POST <server>/v1/ingest with entity_id, session_id, source_type="transcript", raw_content, session_end=true.
 Func 52
 local %ent_len = 0
@@ -2645,6 +2749,7 @@ local %pos = 5
 local %rc = 6
 
 Call nep_ext::init()
+Call 57()
 # Ensure httpc.body (region 28) has >= 262144 bytes for worst-case JSON escaping
 $f52_bl = RegionLen 28
 $f52_bsm = CmpLt $f52_bl 262144
@@ -2698,7 +2803,7 @@ $f52_good = MaskNot $f52_ok
 If $f52_good
   Return 1
 End
-End 0
+End %rc
 
 # Func 53: do_stop_inline(db_len, ent_len, sess_len, text_len) -> 0
 # Handles claude/codex Stop payloads carrying inline last_assistant_message in json.out[0..text_len).
@@ -2715,34 +2820,16 @@ local %pk = 8
 local %sent = 9
 
 %srv_len = RegionLoad i64x1 6 12
+# PII-scan the FULL message before the TEXT_MAX cut (with or without --server)
+$f53_sec = Call 54(%tl)
+$f53_ispii = CmpGt $f53_sec 0
+If $f53_ispii
+  Call 47(3)
+  Return 0
+End
+%tl = Call 30(%tl, TEXT_MAX)
 $f53_hassrv = CmpGt %srv_len 0
 If $f53_hassrv
-  # PII-scan text in nep.scratch_a[0..tl)
-  $f53_sal = RegionLen 12
-  $f53_sasm = CmpLt $f53_sal %tl
-  If $f53_sasm
-    $f53_sad = Sub %tl $f53_sal
-    RegionGrow 12 $f53_sad
-  End
-  %i = 0
-  Block
-    Loop
-      $f53_lt0 = CmpLt %i %tl
-      $f53_dn0 = MaskNot $f53_lt0
-      BrIf $f53_dn0 1
-      $f53_b0 = RegionLoad u8x1 3 %i
-      RegionStore u8x1 12 %i $f53_b0
-      %i = Add %i 1
-      Br 0
-    End
-  End
-  $f53_pii = Call nep_guard::scan_pii(0, %tl)
-  $f53_haspii = CmpEq $f53_pii 0
-  $f53_ispii = MaskNot $f53_haspii
-  If $f53_ispii
-    Call 47(3)
-    Return 0
-  End
   Call nep_bitemp::init()
   %i = 0
   Block
@@ -2762,8 +2849,11 @@ If $f53_hassrv
     Call 47(3)
     Return 0
   End
-  Call 15(2, ERR_SRV_FB.off, ERR_SRV_FB.len)
-  # Restore text from nep.scratch_a -> json.out after nep_ext::init reset json.out
+  RegionStore i64x1 6 15 %sent
+  Call 15(2, ERR_FB_PRE.off, ERR_FB_PRE.len)
+  Call 55(2, %sent)
+  Call 15(2, FB_SUF_ERR.off, FB_SUF_ERR.len)
+  # Restore the text from nep.bt_buf -> json.out (post_ingest overwrites nep.scratch_a, never nep.bt_buf)
   RegionNew u8x1 0 JSON_CAP
   RegionNew u8x1 3 JSON_CAP
   %i = 0
@@ -2772,7 +2862,7 @@ If $f53_hassrv
       $f53_lt2 = CmpLt %i %tl
       $f53_dn2 = MaskNot $f53_lt2
       BrIf $f53_dn2 1
-      $f53_b2 = RegionLoad u8x1 12 %i
+      $f53_b2 = RegionLoad u8x1 21 %i
       RegionStore u8x1 3 %i $f53_b2
       %i = Add %i 1
       Br 0
@@ -2808,4 +2898,182 @@ $f53_ns = SysClockGettime CLOCK_REALTIME
 _ = Call nep_bitemp::exec_ingest(%pk)
 Call nep_bitemp::close_db()
 Call 47(3)
+End 0
+
+# Func 54: jo_secret(len) -> non-zero if json.out[0..len) holds an API key / card / password marker
+# (copied to nep.scratch_a for nep_guard::scan_pii; a scan error counts as a hit)
+Func 54
+local %len = 0
+local %i = 1
+local %al = 2
+%al = RegionLen 12
+$f54_sm = CmpLt %al %len
+If $f54_sm
+  $f54_gr = Sub %len %al
+  RegionGrow 12 $f54_gr
+End
+%i = 0
+Block
+  Loop
+    $f54_lt = CmpLt %i %len
+    $f54_dn = MaskNot $f54_lt
+    BrIf $f54_dn 1
+    $f54_b = RegionLoad u8x1 3 %i
+    RegionStore u8x1 12 %i $f54_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f54_m = Call nep_guard::scan_pii(0, %len)
+End $f54_m
+
+# Func 55: fb_reason(fd, rc) -> 0 (writes why the forward failed)
+Func 55
+local %fd = 0
+local %rc = 1
+local %st = 2
+$f55_http = CmpLt %rc -99
+If $f55_http
+  Call 15(%fd, FB_HTTP.off, FB_HTTP.len)
+  %st = Sub 0 %rc
+  $f55_h = Div %st 100
+  $f55_t0 = Div %st 10
+  $f55_t1 = Div $f55_t0 10
+  $f55_t2 = Mul $f55_t1 10
+  $f55_t = Sub $f55_t0 $f55_t2
+  $f55_u0 = Mul $f55_t0 10
+  $f55_u = Sub %st $f55_u0
+  $f55_a = Add $f55_h 48
+  $f55_b = Add $f55_t 48
+  $f55_c = Add $f55_u 48
+  $f55_ab = Cast u8x1 $f55_a
+  $f55_bb = Cast u8x1 $f55_b
+  $f55_cb = Cast u8x1 $f55_c
+  $f55_p1 = Add OFF_STAGE 1
+  $f55_p2 = Add OFF_STAGE 2
+  RegionStore u8x1 4 OFF_STAGE $f55_ab
+  RegionStore u8x1 4 $f55_p1 $f55_bb
+  RegionStore u8x1 4 $f55_p2 $f55_cb
+  SysWrite %fd 4 OFF_STAGE 3
+  Return 0
+End
+$f55_ssrf = CmpEq %rc -2
+If $f55_ssrf
+  Call 15(%fd, FB_SSRF.off, FB_SSRF.len)
+  Return 0
+End
+$f55_u1 = CmpEq %rc -1
+$f55_u3 = CmpEq %rc -3
+$f55_u10 = CmpEq %rc -10
+$f55_o0 = MaskOr $f55_u1 $f55_u3
+$f55_url = MaskOr $f55_o0 $f55_u10
+If $f55_url
+  Call 15(%fd, FB_URL.off, FB_URL.len)
+Else
+  Call 15(%fd, FB_DOWN.off, FB_DOWN.len)
+End
+End 0
+
+# Func 56: rx_secret(off, len) -> 1 if srv.rx[off..off+len) holds an API key or card number
+# (bits 1|2 only: identifiers such as "password-manager" stay usable)
+Func 56
+local %off = 0
+local %len = 1
+local %i = 2
+local %al = 3
+%al = RegionLen 12
+$f56_sm = CmpLt %al %len
+If $f56_sm
+  $f56_gr = Sub %len %al
+  RegionGrow 12 $f56_gr
+End
+%i = 0
+Block
+  Loop
+    $f56_lt = CmpLt %i %len
+    $f56_dn = MaskNot $f56_lt
+    BrIf $f56_dn 1
+    $f56_sp = Add %off %i
+    $f56_b = RegionLoad u8x1 4 $f56_sp
+    RegionStore u8x1 12 %i $f56_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f56_m = Call nep_guard::scan_pii(0, %len)
+$f56_k = BitAnd $f56_m 3
+$f56_hit = CmpGt $f56_k 0
+$f56_r = Cast $f56_hit
+End $f56_r
+
+# Func 57: localhost_v4() -> 0; rewrites "http://localhost[:/?#]" in srv.rx[OFF_SRV..] to 127.0.0.1
+# (the resolver returns ::1 first while nepd listens on IPv4). Both host spellings are 9 bytes.
+Func 57
+local %i = 0
+local %len = 1
+local %ok = 2
+%len = RegionLoad i64x1 6 12
+$f57_short = CmpLt %len S_LOCALHOST.len
+If $f57_short
+  Return 0
+End
+%ok = 1
+%i = 0
+Block
+  Loop
+    $f57_lt = CmpLt %i S_LOCALHOST.len
+    $f57_dn = MaskNot $f57_lt
+    BrIf $f57_dn 1
+    $f57_p = Add OFF_SRV %i
+    $f57_b = RegionLoad u8x1 4 $f57_p
+    $f57_bi = Cast $f57_b
+    $f57_low = BitOr $f57_bi 32
+    $f57_sp = Add S_LOCALHOST.off %i
+    $f57_s = ConstDataLoad u8x1 0 $f57_sp
+    $f57_si = Cast $f57_s
+    $f57_eq = CmpEq $f57_low $f57_si
+    $f57_ne = MaskNot $f57_eq
+    If $f57_ne
+      %ok = 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f57_no = CmpEq %ok 0
+If $f57_no
+  Return 0
+End
+$f57_more = CmpGt %len S_LOCALHOST.len
+If $f57_more
+  $f57_np = Add OFF_SRV S_LOCALHOST.len
+  $f57_nb = RegionLoad u8x1 4 $f57_np
+  $f57_n = Cast $f57_nb
+  $f57_c = CmpEq $f57_n 58
+  $f57_sl = CmpEq $f57_n 47
+  $f57_q = CmpEq $f57_n 63
+  $f57_h = CmpEq $f57_n 35
+  $f57_o0 = MaskOr $f57_c $f57_sl
+  $f57_o1 = MaskOr $f57_q $f57_h
+  $f57_end = MaskOr $f57_o0 $f57_o1
+  $f57_bad = MaskNot $f57_end
+  If $f57_bad
+    Return 0
+  End
+End
+%i = 0
+Block
+  Loop
+    $f57_lt2 = CmpLt %i S_LOOPBACK.len
+    $f57_dn2 = MaskNot $f57_lt2
+    BrIf $f57_dn2 1
+    $f57_sp2 = Add S_LOOPBACK.off %i
+    $f57_b2 = ConstDataLoad u8x1 0 $f57_sp2
+    $f57_d0 = Add OFF_SRV 7
+    $f57_d = Add $f57_d0 %i
+    RegionStore u8x1 4 $f57_d $f57_b2
+    %i = Add %i 1
+    Br 0
+  End
+End
 End 0

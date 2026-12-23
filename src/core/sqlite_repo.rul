@@ -97,7 +97,7 @@ const STMT_MEM_BY_ID = 14
 
 const OFF_ENV_TMP = 589760
 const OFF_SQ8_THR = 589816
-const DEFAULT_SQ8_THR = 2000
+const DEFAULT_SQ8_THR = 0
 const SQ8_SCRATCH_CAP = 983040
 const OFF_NON_SQ8 = 983040
 const SQ8_MAX_BATCH = 512
@@ -2823,7 +2823,7 @@ End
 $fn18_f49_blen_3 = Sub %pos TX_BODY_OFF
 End $fn18_f49_blen_3
 
-# Func 57: init_sq8_threshold() -> threshold (reads NEP_SQ8_FAST_SCAN_THRESHOLD, default 2000; 0 disables)
+# Func 57: init_sq8_threshold() -> threshold (reads NEP_SQ8_FAST_SCAN_THRESHOLD, default 0 = off)
 Func 57
 local %i = 0
 local %ptr = 1

@@ -3536,6 +3536,139 @@ assert len(bf) == 1 and bf[0]["fts_rank"] >= 1 and bf[0]["cosine_sim"] > 0.02 an
 sup = [h for h in res_fast_env["temporal"] if h["is_superseded"]]
 assert len(sup) >= 1 and "old-hq" in sup[0]["fact_text"], res_fast_env["temporal"]
 print("    PASS: Wave 5A Sq8 fast-scan recall matches scalar cosine_blob 100% (650+ mixed vectors, multi-batch, backfill, tie-break, Route 2, env + CLI toggle)")
+
+# 6. PR #16 regressions: exact stored / forwarded text
+class Ingest(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    status = 200
+    bodies = []
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        type(self).bodies.append(self.rfile.read(ln).decode("utf-8"))
+        self.send_response(type(self).status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+ing = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ingest)
+ing.daemon_threads = True
+threading.Thread(target=ing.serve_forever, daemon=True).start()
+ing_url = f"http://127.0.0.1:{ing.server_address[1]}"
+
+def episodes(db):
+    if not os.path.exists(db):
+        return []
+    c = sqlite3.connect(db)
+    rows = [r[0] for r in c.execute("SELECT raw_content FROM episodes ORDER BY id")]
+    c.close()
+    return rows
+
+# 6a. inline Stop + failed forward keeps the exact text and names the cause
+msg = 'Inline exact: "quoted" \\ back\nline two tiếng Việt ' + "z" * 9000
+cases = [
+    ("down", f"http://127.0.0.1:{free_port()}", None, "server unreachable"),
+    ("401", ing_url, 401, "server returned HTTP 401"),
+    ("413", ing_url, 413, "server returned HTTP 413"),
+    ("500", ing_url, 500, "server returned HTTP 500"),
+    ("302", ing_url, 302, "server returned HTTP 302"),
+    ("badurl", "ftp://example.invalid/x", None, "server URL is invalid"),
+    ("ssrf", "http://169.254.169.254", None, "server URL blocked by SSRF guard"),
+]
+for fmt in ("claude", "codex"):
+    for name, url, code, why in cases:
+        Ingest.status = code or 200
+        db = os.path.join(w5a_dir, f"inl-{fmt}-{name}.db")
+        rc, out, err = hook("Stop", {"cwd": "/repo/inl", "session_id": "i1", "last_assistant_message": msg},
+                            "--db", db, "--server", url, "--format", fmt)
+        assert rc == 0, (fmt, name, rc, err)
+        assert episodes(db) == [msg], (fmt, name, [e[:80] for e in episodes(db)])
+        j = json.loads(out)
+        assert why in j["systemMessage"] and why in err, (fmt, name, out, err)
+        assert (j.get("continue") is True) == (fmt == "codex"), j
+Ingest.status = 200
+print("    PASS: PR16 inline fallback stores exact text; HTTP 401/413/500/302, SSRF, bad URL, unreachable told apart")
+
+def write_jsonl(name, rows):
+    p = os.path.join(w5a_dir, name)
+    with open(p, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+    return p
+
+def stop_transcript(tr, db, *extra, sid="t1", cwd="/repo/tool"):
+    return hook("Stop", {"cwd": cwd, "session_id": sid, "transcript_path": tr}, "--db", db, "--format", "claude", *extra)
+
+# 6b. tool_result lines (type:user) do not start a new turn
+def nested(kind, content):
+    return {"type": kind, "message": {"role": kind, "content": content}}
+
+tool_rows = [
+    nested("user", "OLDPROMPT"),
+    nested("assistant", [{"type": "text", "text": "OLDANSWER"}]),
+    nested("user", [{"type": "image", "source": {}}, {"type": "text", "text": "REALPROMPT"}]),
+    nested("assistant", [{"type": "text", "text": "STEP1"}, {"type": "tool_use", "id": "x", "name": "n", "input": {}}]),
+    nested("user", [{"type": "tool_result", "tool_use_id": "x", "content": [{"type": "text", "text": "TOOLOUT"}]}]),
+    nested("assistant", [{"type": "text", "text": "FINAL"}]),
+]
+tr = write_jsonl("tool.jsonl", tool_rows)
+db = os.path.join(w5a_dir, "tool.db")
+rc, out, err = stop_transcript(tr, db)
+assert rc == 0 and episodes(db) == ["REALPROMPT", "STEP1", "FINAL"], (rc, out, err, episodes(db))
+Ingest.bodies.clear()
+rc, out, err = stop_transcript(tr, os.path.join(w5a_dir, "tool-srv.db"), "--server", ing_url)
+assert rc == 0 and json.loads(Ingest.bodies[0])["raw_content"] == "user: REALPROMPT\nassistant: STEP1\nassistant: FINAL", (err, Ingest.bodies)
+print("    PASS: PR16 tool turn keeps the user prompt (local + forwarded)")
+
+# 6c. PII is scanned on the full text, before the 16384-byte cut
+card = "4111 1111 1111 1111"
+for n, off in enumerate((16370, 16376, 16380)):
+    text = "a" * (off - 1) + " " + card + " tail"
+    for label, extra in (("local", ()), ("fwd", ("--server", ing_url))):
+        Ingest.bodies.clear()
+        db = os.path.join(w5a_dir, f"cut-{off}-{label}.db")
+        rc, out, err = hook("Stop", {"cwd": "/repo/cut", "last_assistant_message": text}, "--db", db, "--format", "claude", *extra)
+        assert rc == 0 and episodes(db) == [] and Ingest.bodies == [], (off, label, err)
+        tr = write_jsonl(f"cut-{off}-{label}.jsonl", [{"role": "user", "content": "safe prompt"}, {"role": "assistant", "content": text}])
+        rc, out, err = stop_transcript(tr, db, *extra)
+        stored = "".join(episodes(db)) + "".join(Ingest.bodies)
+        assert rc == 0 and "safe prompt" in stored and "4111" not in stored, (off, label, err)
+print("    PASS: PR16 card at the truncation boundary never stored or forwarded")
+
+# 6d. session_id / entity_id are scanned too
+tr = write_jsonl("ids.jsonl", [{"role": "user", "content": "ids prompt"}])
+for bad in ("sk-proj-abcdef1234567890", card):
+    Ingest.bodies.clear()
+    rc, out, err = stop_transcript(tr, os.path.join(w5a_dir, "ids.db"), "--server", ing_url, sid=bad)
+    body = json.loads(Ingest.bodies[0])
+    assert body["session_id"] == "default" and body["raw_content"] == "user: ids prompt", body
+for i, (cwd, extra) in enumerate((
+    ("/repo/x", ("--entity", "r_sk-proj-abcdef1234567890")),
+    ("/w/" + card, ()),
+    ("/w/" + card + "/" + "d" * 200, ()),
+)):
+    Ingest.bodies.clear()
+    db = os.path.join(w5a_dir, f"ent-{i}.db")
+    rc, out, err = stop_transcript(tr, db, "--server", ing_url, *extra, cwd=cwd)
+    assert rc == 0 and json.loads(out) == {} and "entity id looks like" in err, (i, out, err)
+    assert Ingest.bodies == [] and not os.path.exists(db), (i, Ingest.bodies)
+rc, out, err = stop_transcript(tr, os.path.join(w5a_dir, "ent-ok.db"), cwd="/w/password-manager")
+assert rc == 0 and episodes(os.path.join(w5a_dir, "ent-ok.db")) == ["ids prompt"], (out, err)
+print("    PASS: PR16 secrets in session_id / entity_id never reach DB or server")
+
+# 6e. http://localhost reaches an IPv4-only listener
+for host in ("localhost", "LocalHost"):
+    Ingest.bodies.clear()
+    db = os.path.join(w5a_dir, f"lh-{host}.db")
+    rc, out, err = stop_transcript(tr, db, "--server", f"http://{host}:{ing.server_address[1]}")
+    assert rc == 0 and len(Ingest.bodies) == 1 and episodes(db) == [], (host, err)
+ing.shutdown()
+r = subprocess.run([nepd, "--help"], capture_output=True, timeout=10)
+assert b"default: 0, env: NEP_SQ8_FAST_SCAN_THRESHOLD" in r.stdout + r.stderr, (r.stdout, r.stderr)
+print("    PASS: PR16 http://localhost forwards over IPv4; Sq8 fast-scan is opt-in by default")
 PYEOF
 # --- /WAVE5A ---
 

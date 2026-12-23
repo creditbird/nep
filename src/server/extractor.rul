@@ -4488,7 +4488,7 @@ End
 Return 0
 End
 
-# Func 85: nep_ext::post_ingest(body_len) -> resp_len (>=0 on HTTP 2xx) | <0 on error
+# Func 85: nep_ext::post_ingest(body_len) -> resp_len (>=0 on HTTP 2xx) | -status (100..599, non-2xx) | <0 on error
 # Caller writes server URL (u16 LE len + bytes) to ext.buf[CFG_LLM_URL..] and JSON body to httpc.body[0..body_len).
 Func nep_ext::post_ingest
 local %body_len = 0
@@ -4501,5 +4501,13 @@ $f85_k1 = Add CFG_LLM_KEY 1
 RegionStore u8x1 0 CFG_LLM_KEY $f85_z
 RegionStore u8x1 0 $f85_k1 $f85_z
 %rc = Call 65(CFG_LLM_URL, CFG_LLM_KEY, KIND_HOOK_INGEST, %body_len)
+$f85_non2xx = CmpEq %rc -40
+If $f85_non2xx
+  $f85_st = Call httpc::resp_status()
+  $f85_real = CmpGt $f85_st 99
+  If $f85_real
+    %rc = Sub 0 $f85_st
+  End
+End
 Return %rc
 End
