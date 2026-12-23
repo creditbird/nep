@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OUT } from "./lib";
 
-const names = ["nep-fts5", "nep-hybrid-f32", "nep-hybrid-sq8", "nep-hybrid-f32-first-chunk", "agentmemory-bm25", "agentmemory-hybrid"];
+const names = ["nep-fts5", "nep-hybrid-f32", "nep-hybrid-sq8", "nep-hybrid-sq8-fast-scan", "nep-hybrid-f32-first-chunk", "agentmemory-bm25", "agentmemory-hybrid"];
 const all = names.filter((n) => existsSync(join(OUT, `${n}.json`))).map((n) => JSON.parse(readFileSync(join(OUT, `${n}.json`), "utf8")));
 const pc = (x: number) => (x * 100).toFixed(1);
 const table = (head: string[], body: string[][]) => [head, head.map(() => "---"), ...body].map((r) => `| ${r.join(" | ")} |`).join("\n");

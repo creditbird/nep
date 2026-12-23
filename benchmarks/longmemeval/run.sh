@@ -6,7 +6,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 [[ -n "${NEPD_BIN:-}" ]] || ../../scripts/build.sh build
 bun install
 bun prepare.ts
-for config in nep-fts5 nep-hybrid-f32 nep-hybrid-sq8 nep-hybrid-f32-first-chunk; do
+for config in nep-fts5 nep-hybrid-f32 nep-hybrid-sq8 nep-hybrid-sq8-fast-scan nep-hybrid-f32-first-chunk; do
   bun run_nep.ts "$config"
 done
 if [[ -n "${AGENTMEMORY_DIR:-}" ]]; then

@@ -9,6 +9,8 @@ const CONFIGS = {
   "nep-fts5": { codec: "f32", vectors: "none" },
   "nep-hybrid-f32": { codec: "f32", vectors: "all" },
   "nep-hybrid-sq8": { codec: "sq8", vectors: "all" },
+  // Same data, Sq8 fast-scan forced on (threshold 1); every other config runs with it off (threshold 0).
+  "nep-hybrid-sq8-fast-scan": { codec: "sq8", vectors: "all", fastScan: 1 },
   "nep-hybrid-f32-first-chunk": { codec: "f32", vectors: "first" },
 } as const;
 
@@ -39,7 +41,7 @@ const embedder = Bun.serve({
   },
 });
 const dir = mkdtempSync(join(tmpdir(), "nep-lme-"));
-const server = Bun.spawn([bin, "serve", "--data-dir", dir, "--listen", `127.0.0.1:${port}`, "--embed-codec", cfg.codec, ...(cfg.vectors === "none" ? [] : ["--embed-provider", "openai", "--embed-url", `http://127.0.0.1:${port + 1}/v1/embeddings`, "--embed-model", "all-MiniLM-L6-v2"])], { stdout: "ignore", stderr: "ignore" });
+const server = Bun.spawn([bin, "serve", "--data-dir", dir, "--listen", `127.0.0.1:${port}`, "--embed-codec", cfg.codec, "--sq8-fast-scan-threshold", String("fastScan" in cfg ? cfg.fastScan : 0), ...(cfg.vectors === "none" ? [] : ["--embed-provider", "openai", "--embed-url", `http://127.0.0.1:${port + 1}/v1/embeddings`, "--embed-model", "all-MiniLM-L6-v2"])], { stdout: "ignore", stderr: "ignore" });
 
 async function post(path: string, tenant: string, body: unknown): Promise<{ status: number; json: any }> {
   const res = await fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json", "X-Tenant-Id": tenant }, body: JSON.stringify(body) });
