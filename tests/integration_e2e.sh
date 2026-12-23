@@ -2027,4 +2027,196 @@ else:
     print("    SKIP: openssl CLI not installed; skipping HTTPS/TLS CA mock test")
 PYEOF
 
+# --- WAVE4: MCP ---
+echo "==> [WAVE4] MCP server: Stdio (nepd mcp) + HTTP (POST /mcp), 5 tools, JSON-RPC errors, 413/415"
+python3 - "${NEPD_BIN}" "${TMP_DIR}" "${SCHEMA_SQL}" <<'PYEOF'
+import http.client, json, os, socket, sqlite3, subprocess, sys, time
+
+nepd_bin, tmp_dir, schema_sql = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+def new_db(name):
+    path = os.path.join(tmp_dir, name)
+    con = sqlite3.connect(path)
+    with open(schema_sql, "r") as f:
+        con.executescript(f.read())
+    con.commit()
+    con.close()
+    return path
+
+def tool_call(rid, name, args):
+    return {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}}
+
+def tool_payload(resp):
+    res = resp["result"]
+    return res.get("isError", False), json.loads(res["content"][0]["text"])
+
+TOOLS = ["memory_get_context_bundle", "memory_recall", "memory_save", "memory_record_feedback", "memory_invalidate_fact"]
+
+def check_suite(send, label):
+    """send(obj_or_raw) -> parsed JSON-RPC response dict (or None for notifications)."""
+    r = send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}})
+    assert r["id"] == 1 and "capabilities" in r["result"] and "serverInfo" in r["result"], r
+    assert send({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    r = send({"jsonrpc": "2.0", "id": "t-2", "method": "tools/list"})
+    assert r["id"] == "t-2", r
+    names = [t["name"] for t in r["result"]["tools"]]
+    assert names == TOOLS, names
+    r = send({"jsonrpc": "2.0", "id": 3, "method": "ping"})
+    assert r["id"] == 3 and r["result"] == {}, r
+
+    ent = "w4_" + label
+    r = send(tool_call(4, "memory_save", {"entity_id": ent, "session_id": "s1", "content": "The deployment key rotates every ninety days."}))
+    err, pl = tool_payload(r)
+    assert not err, r
+    r = send(tool_call(5, "memory_save", {"entity_id": ent, "session_id": "s1", "facts": [
+        {"action": "ADD", "fact_text": "The user prefers dark mode", "tier": "preference"},
+        {"action": "ADD", "fact_text": "Standup is at nine", "tier": "core"}]}))
+    err, pl = tool_payload(r)
+    assert not err, r
+    ids = pl.get("memory_ids") or []
+    assert len(ids) == 2, pl
+    r = send(tool_call(6, "memory_recall", {"entity_id": ent, "query": "dark mode", "top_k": 5}))
+    err, pl = tool_payload(r)
+    assert not err and "dark mode" in json.dumps(pl), pl
+    r = send(tool_call(7, "memory_get_context_bundle", {"entity_id": ent}))
+    err, pl = tool_payload(r)
+    assert not err, r
+    r = send(tool_call(8, "memory_record_feedback", {"entity_id": ent, "memory_ids": [ids[0]], "reward": 1.0, "explicit": True}))
+    err, pl = tool_payload(r)
+    assert not err and pl.get("updated_count") == 1, pl
+    r = send(tool_call(9, "memory_invalidate_fact", {"entity_id": ent, "memory_id": ids[1]}))
+    err, pl = tool_payload(r)
+    assert not err and pl.get("status") == "invalidated", pl
+    r = send(tool_call(10, "memory_invalidate_fact", {"entity_id": ent, "memory_id": ids[1]}))
+    err, pl = tool_payload(r)
+    assert err, r  # already invalidated -> isError
+    # tenant/entity isolation: another entity can't see the saved memory
+    r = send(tool_call(11, "memory_recall", {"entity_id": ent + "_other", "query": "dark mode", "top_k": 5}))
+    err, pl = tool_payload(r)
+    assert "dark mode" not in json.dumps(pl), pl
+    # JSON-RPC level errors
+    r = send({"jsonrpc": "2.0", "id": 12, "method": "no/such"})
+    assert r["error"]["code"] == -32601 and r["id"] == 12, r
+    r = send(tool_call(13, "memory_get_context_bundle", {}))
+    assert r["error"]["code"] == -32602, r
+    r = send(tool_call(131, "memory_recall", {"query": "x"}))
+    err, pl = tool_payload(r)
+    assert err and pl.get("status") == 400, r  # REST validation surfaces as a tool error (isError)
+    r = send(tool_call(14, "no_such_tool", {}))
+    assert r["error"]["code"] in (-32602, -32601), r
+    r = send(tool_call(15, "memory_get_context_bundle", {"entity_id": "../x"}))
+    assert r["error"]["code"] == -32602, r
+    r = send({"jsonrpc": "1.0", "id": 16, "method": "ping"})
+    assert r["error"]["code"] == -32600, r
+    r = send("this is not json")
+    assert r["error"]["code"] == -32700 and r["id"] is None, r
+    print(f"    PASS: MCP {label}: initialize, tools/list, 5 tools, JSON-RPC errors (-32700/-32600/-32601/-32602), notification, isolation")
+
+# ---------------- Stdio ----------------
+db_stdio = new_db("w4_stdio.db")
+proc = subprocess.Popen([nepd_bin, "mcp", "--db", db_stdio], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+def stdio_send(obj):
+    line = obj if isinstance(obj, str) else json.dumps(obj)
+    proc.stdin.write(line.encode() + b"\n")
+    proc.stdin.flush()
+    if not isinstance(obj, str) and "id" not in obj:
+        return None
+    out = proc.stdout.readline()
+    assert out, "stdio closed unexpectedly"
+    return json.loads(out)
+
+check_suite(stdio_send, "stdio")
+# over-long line is rejected with -32700 and the loop continues
+proc.stdin.write(b"x" * 600000 + b"\n")
+proc.stdin.flush()
+resp = json.loads(proc.stdout.readline())
+assert resp["error"]["code"] == -32700, resp
+resp = stdio_send({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+assert resp["id"] == 99 and resp["result"] == {}, resp
+proc.stdin.close()
+rc = proc.wait(timeout=10)
+err_out = proc.stderr.read().decode(errors="replace")
+rest = proc.stdout.read()
+assert rc == 0, rc
+assert rest == b"", rest
+assert "mcp stdio ready" in err_out, err_out
+print("    PASS: MCP stdio: over-long line -> -32700 then continues, EOF exits 0, stdout carries only JSON-RPC lines, logs on stderr")
+
+# ---------------- HTTP ----------------
+db_http = new_db("w4_http.db")
+port = free_port()
+log_path = os.path.join(tmp_dir, "w4_http.log")
+srv = subprocess.Popen([nepd_bin, "serve", "--db", db_http, "--listen", f"127.0.0.1:{port}"], stdout=open(log_path, "wb"), stderr=subprocess.STDOUT)
+try:
+    deadline = time.time() + 5
+    while True:
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+            c.request("GET", "/health")
+            r = c.getresponse(); r.read(); c.close()
+            if r.status == 200:
+                break
+        except Exception:
+            if srv.poll() is not None or time.time() > deadline:
+                raise RuntimeError("nepd serve did not start: " + open(log_path, errors="replace").read())
+            time.sleep(0.05)
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)  # one keep-alive connection for the whole suite
+
+    def http_send(obj):
+        body = obj.encode() if isinstance(obj, str) else json.dumps(obj).encode()
+        conn.request("POST", "/mcp", body=body, headers={"Content-Type": "application/json", "Accept": "application/json"})
+        r = conn.getresponse()
+        raw = r.read()
+        if not isinstance(obj, str) and "id" not in obj:
+            assert r.status == 202 and raw == b"", (r.status, raw)
+            return None
+        assert r.status == 200, (r.status, raw)
+        assert (r.getheader("Content-Type") or "").startswith("application/json"), r.getheader("Content-Type")
+        return json.loads(raw)
+
+    check_suite(http_send, "http")
+    # keep-alive survived isError / protocol-error results on the same connection
+    resp = http_send({"jsonrpc": "2.0", "id": 77, "method": "ping"})
+    assert resp["result"] == {}, resp
+    # regular REST routes keep working on the same daemon
+    c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c2.request("GET", "/v1/context/w4_http")
+    r2 = c2.getresponse(); r2.read(); c2.close()
+    assert r2.status == 200, r2.status
+    # 415: non-JSON content type
+    c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c3.request("POST", "/mcp", body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}', headers={"Content-Type": "text/plain"})
+    r3 = c3.getresponse(); raw3 = r3.read(); c3.close()
+    assert r3.status == 415, (r3.status, raw3)
+    # 413: body above the limit (Content-Length only; server must reject without reading the body)
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 600000\r\n\r\n")
+    resp_413 = s.recv(4096)
+    s.close()
+    assert b"413 Payload Too Large" in resp_413, resp_413
+    # GET /mcp is not a valid MCP HTTP route here
+    c4 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c4.request("GET", "/mcp")
+    r4 = c4.getresponse(); r4.read(); c4.close()
+    assert r4.status in (404, 405), r4.status
+    conn.close()
+    print("    PASS: MCP http: POST /mcp 5 tools over one keep-alive connection, notification 202, 415 (text/plain), 413 (oversized), GET /mcp rejected, REST routes intact")
+finally:
+    srv.terminate()
+    try:
+        srv.wait(timeout=3)
+    except Exception:
+        srv.kill()
+PYEOF
+# --- END WAVE4: MCP ---
+
 echo "==> [8/8] All NEP Waves 1–3 E2E integration, concurrency stress, security, TLS, multi-tenant LRU, and benchmark checks PASSED!"

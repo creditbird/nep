@@ -123,6 +123,8 @@ cmd_test_core() {
     "$RUL_STDLIB/json_tape.rul" \
     "$RUL_EXT/time_iso/time_iso.rul" \
     "${CORE_MODULES[@]}" \
+    src/server/http_wire.rul \
+    src/server/mcp_proto.rul \
     tests/core_diff_test.rul \
     -o build/core_diff_test.rl
 
@@ -175,6 +177,7 @@ cmd_build() {
     src/server/writer_worker.rul \
     src/server/extractor.rul \
     src/server/debounce.rul \
+    src/server/mcp_proto.rul \
     src/server/http_mcp_loop.rul \
     src/bin/nepd.rul \
     -o build/nepd.rl 2>&1)"; then
