@@ -1,0 +1,21 @@
+# Build artifacts
+build/
+dist/
+*.o
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Local SQLite databases & runtime state
+*.db
+*.db-wal
+*.db-shm
+data/*.bin
+!data/.gitkeep
+
+# Environment & editor files
+.env
+.env.*
+.DS_Store
+*.swp
