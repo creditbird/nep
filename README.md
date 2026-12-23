@@ -123,8 +123,47 @@ NEP_LLM_API_KEY="$OPENAI_API_KEY" ./build/nepd serve \
 Rul `v1.3.1` enforces a hard static limit of **64 regions** (`0..63`) per linked `.rl` executable.
 
 - Instead of linking the 16-region generic `stdlib/http.rul`, NEP uses a dedicated 3-region wire parser (`src/server/http_wire.rul`), saving 13 static slots.
-- `./scripts/build.sh build` reads `region_count` directly from `rul link --json` and enforces both the Wave 3 ceiling (`<= 55`) and the hard static limit (`<= 64`).
-- Current linked `build/nepd.rl` uses **54 / 64 regions** (build budget: `<= 60`), leaving **10 slots** for future waves.
+- `./scripts/build.sh build` reads `region_count` directly from `rul link --json` and enforces both the build budget (`REGION_BUDGET`, default `<= 60`) and the hard static limit (`<= 64`).
+- Current linked `build/nepd.rl` uses **54 / 64 regions** (build budget: `<= 60`), leaving **10 slots** for future work.
+- `build/libnep_core.rl` is a separate shared-library link (9 regions, `Cap=0x0`) and consumes no `nepd.rl` regions.
+
+## MCP Server (Wave 4)
+
+`nepd` speaks the Model Context Protocol (JSON-RPC 2.0, protocol methods `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) over two transports that share one codec (`src/server/mcp_proto.rul`):
+
+- **stdio**: `nepd mcp --db ~/.local/share/nep/memory.db` reads newline-delimited JSON-RPC from stdin and writes responses to stdout only; logs go to stderr. Over-long lines return `-32700` and the loop continues; EOF exits `0`.
+- **Streamable HTTP**: `POST /mcp` on the regular HTTP listener (keep-alive). Notifications return `202`, non-JSON content types return `415`, oversized bodies return `413`, `GET /mcp` is rejected.
+
+| Tool | Maps to | Purpose |
+| --- | --- | --- |
+| `memory_get_context_bundle` | `GET /v1/context/{entity_id}` | Hot summary plus top active memories, rendered as escaped XML. |
+| `memory_recall` | `POST /v1/recall` | Hybrid recall (FTS5 + vector + graph, RRF); honours the embed deadline, circuit breaker and Qdrant adapter. |
+| `memory_save` | `POST /v1/ingest` | Save a conversation turn or pre-extracted facts; PII is rejected. |
+| `memory_record_feedback` | `POST /v1/feedback` | Reward signal in `[-1, 1]` for recalled memories. |
+| `memory_invalidate_fact` | `POST /v1/invalidate` | Close the validity window of one fact. |
+
+Every tool validates `entity_id` exactly like the REST routes (no `..`, `/` or control characters) and accepts an optional `tenant_id`, which must match `X-Tenant-Id` when both are given. Standard errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params.
+
+## C-ABI Shared Library (Wave 4)
+
+`./scripts/build.sh shared` links the `CAP_NONE` core into an `RLFX v1` shared library, `build/libnep_core.so`, plus a generated header, `build/nep_core.h`. Exports:
+
+`nep_normalize_vi`, `nep_route_query`, `nep_check_pii`, `nep_check_luhn`, `nep_assign_vec_ranks`, `nep_score_final`, `nep_cosine_blob`, `nep_ema_update`, `nep_check_valid_window`.
+
+Each call returns a `rul_abi_result_t`. Boundary violations fail closed with a status code instead of crashing the host: NULL descriptor (`-1`), NULL pointer with non-zero length (`-2`), length above the declared capacity (`-3`), overlapping buffers (`-4`), and invalid UTF-8 input to the text functions (`70`, strict RFC 3629). `tests/cabi/cabi_test.c` exercises the happy path and every fail-closed boundary (83 checks).
+
+## Release Binaries (Wave 4)
+
+`./scripts/build.sh cross` AOT-compiles the same verified `build/nepd.rl` for four targets:
+
+| Target | Output |
+| --- | --- |
+| Linux x86_64 (ELF64) | `build/nepd-x86_64` |
+| Linux aarch64 (ELF64) | `build/nepd-aarch64` |
+| macOS Apple Silicon (Mach-O 64) | `build/nepd-aarch64-macos` |
+| Windows x86_64 (PE32+) | `build/nepd-x86_64-windows.exe` |
+
+`./scripts/build.sh all` runs `check`, `test-core`, `build`, `cross` and `shared`. CI uploads the four binaries, `libnep_core.so` and `nep_core.h` as build artifacts. The integration suite runs on Linux x86_64; the other targets are verified by format only.
 
 ## Lifecycle Hooks (Wave 4)
 
