@@ -113,6 +113,8 @@ import func tenant_pool::close_all 15
 import func debounce::init 16
 import func debounce::start 17
 import func debounce::shutdown 18
+# --- WAVE4: MCP --- Stdio transport entry point
+import func nep_server::serve_stdio 33
 
 # Exported entrypoint (last local function)
 export func nep::main 32
@@ -124,6 +126,7 @@ ffi 2 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=tr
 
 data seg 0 {
   ARG_SERVE = "serve"
+  ARG_MCP = "mcp"
   ARG_SYNC = "sync-canonical"
   ARG_DB = "--db"
   ARG_DATA_DIR = "--data-dir"
@@ -180,7 +183,7 @@ data seg 0 {
   DEFAULT_DB = "./nep.db"
   LOCALHOST = "localhost"
   TXT_VERSION = "nepd 0.1.0\n"
-  TXT_USAGE = "Usage:\n  nepd serve [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd --help\n  nepd --version\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n"
+  TXT_USAGE = "Usage:\n  nepd serve [options]\n  nepd mcp [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd --help\n  nepd --version\n\nMCP: `nepd mcp` accepts the serve options below (--listen is ignored) and speaks line-delimited\nJSON-RPC 2.0 on stdin/stdout (diagnostics on stderr); the same tools are served over HTTP at POST /mcp.\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n"
   ERR_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
   ERR_LISTEN = "nepd: invalid --listen address (expected <ipv4|localhost>:<port>)\n"
   ERR_URL = "nepd: invalid or SSRF-blocked upstream URL\n"
@@ -268,6 +271,7 @@ proof auto rule=func_sig target=15 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=16 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=17 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=18 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=33 lo=2 hi=i64,i64 witness=i64
 
 # Local helper signatures (19..31) and entrypoint (32)
 proof auto rule=func_sig target=19 lo=3 hi=i64,i64,i64 witness=i64
@@ -305,6 +309,7 @@ func_region_effect func=15 slots=35,13 pre=owned post=owned
 func_region_effect func=16 slots=37,38 pre=owned post=owned
 func_region_effect func=17 slots=34,37,38 pre=owned post=owned
 func_region_effect func=18 slot=none pre=owned post=owned
+func_region_effect func=33 slots=1..=27,34..=47 pre=owned post=owned
 
 # Local function region effects
 func_region_effect func=19 slot=0 pre=owned post=owned
@@ -1061,6 +1066,7 @@ local %v = 24
 local %matched = 25
 local %saw_db = 26
 local %saw_dir = 27
+local %is_mcp = 28
 
 RegionNew u8x1 0 CLI_ARG_CAP
 Call nep_repo::init()
@@ -1108,7 +1114,15 @@ End
 
 $f32_is_srv = Call 20(%alen, ARG_SERVE.off, ARG_SERVE.len)
 $f32_tsrv = CmpEq $f32_is_srv 1
-$f32_not_srv = MaskNot $f32_tsrv
+# --- WAVE4: MCP --- `nepd mcp` shares the serve options and runs the Stdio transport
+$w4_is_mcp = Call 20(%alen, ARG_MCP.off, ARG_MCP.len)
+$w4_tmcp = CmpEq $w4_is_mcp 1
+%is_mcp = 0
+If $w4_tmcp
+  %is_mcp = 1
+End
+$w4_mode = MaskOr $f32_tsrv $w4_tmcp
+$f32_not_srv = MaskNot $w4_mode
 If $f32_not_srv
   Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
   SysExit 2
@@ -2033,7 +2047,13 @@ If $f32_dfail
 End
 
 # Run non-blocking HTTP/1.1 epoll server
-%rc = Call nep_server::serve(%ipv4, %port, %writer_evfd, %deb_evfd)
+# --- WAVE4: MCP --- Stdio mode returns on stdin EOF
+$w4_run_mcp = CmpEq %is_mcp 1
+If $w4_run_mcp
+  %rc = Call nep_server::serve_stdio(%writer_evfd, %deb_evfd)
+Else
+  %rc = Call nep_server::serve(%ipv4, %port, %writer_evfd, %deb_evfd)
+End
 Call debounce::shutdown()
 Call writer_worker::shutdown()
 SysClose %deb_evfd
