@@ -18,7 +18,7 @@ const DEFAULT_IPV4 = 2130706433
 const DEFAULT_PORT = 8080
 
 # Frozen ext.buf Config Block offsets
-const CFG_BYTES = 4096
+const CFG_BYTES = 8192
 const CFG_LLM_PROV = 0
 const CFG_EMB_PROV = 8
 const CFG_EMB_CODEC = 16
@@ -37,6 +37,15 @@ const CFG_EMB_MODEL = 1920
 const CFG_EMB_KEY = 2176
 const CFG_CA_FILE = 2688
 const CFG_DB_DIR = 3200
+# --- WAVE4: QDRANT/BREAKER config (ext.buf free slots; second INIT block is [4096..8192)) ---
+const CFG_RECALL_DL = 80
+const CFG_BRK_CD = 88
+const CFG_QD_EN = 96
+const CFG_QD_TO = 104
+const CFG_QD_URL = 7472
+const CFG_QD_COL = 7728
+const CFG_QD_KEY = 7792
+# --- END WAVE4 config ---
 
 const TP_DIR_OFF = 0
 const TP_SINGLE_OFF = 4096
@@ -92,6 +101,12 @@ import region tls.slots 44
 import region tls.cipher 45
 import region tls.plain 46
 import region tls.str 47
+# --- WAVE4: HOOKS --- regions used by `nepd hook` (existing regions, +0 new)
+import region nep.bt_buf 48
+import region time_iso.src 49
+import region time_iso.out 50
+import region time_iso.meta 51
+# --- /WAVE4: HOOKS ---
 
 # Imported functions (0..18)
 import func nep_repo::init 0
@@ -113,9 +128,15 @@ import func tenant_pool::close_all 15
 import func debounce::init 16
 import func debounce::start 17
 import func debounce::shutdown 18
+# --- WAVE4: MCP --- Stdio transport entry point
+import func nep_server::serve_stdio 35
+
+# --- WAVE4: HOOKS --- hook entrypoint (src/bin/hook.rul)
+import func hook::run 36
+# --- /WAVE4: HOOKS ---
 
 # Exported entrypoint (last local function)
-export func nep::main 32
+export func nep::main 34
 
 # libc FFI for environment variable reads (worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getenv" params=ptr_nul ret=i64 worker_safe=true
@@ -124,7 +145,9 @@ ffi 2 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=tr
 
 data seg 0 {
   ARG_SERVE = "serve"
+  ARG_MCP = "mcp"
   ARG_SYNC = "sync-canonical"
+  ARG_HOOK = "hook"
   ARG_DB = "--db"
   ARG_DATA_DIR = "--data-dir"
   ARG_POOL_SZ = "--tenant-pool-size"
@@ -142,6 +165,11 @@ data seg 0 {
   ARG_CONN_TO = "--connect-timeout-ms"
   ARG_HTTP_TO = "--http-timeout-ms"
   ARG_CA_FILE = "--ca-file"
+  ARG_RECALL_DL = "--recall-embed-deadline-ms"
+  ARG_BRK_CD = "--breaker-cooldown-ms"
+  ARG_QD_URL = "--qdrant-url"
+  ARG_QD_COL = "--qdrant-collection"
+  ARG_QD_TO = "--qdrant-timeout-ms"
   ARG_HELP = "--help"
   ARG_H = "-h"
   ARG_VERSION = "--version"
@@ -163,6 +191,11 @@ data seg 0 {
   ENV_CONN_TO = "NEP_CONNECT_TIMEOUT_MS"
   ENV_HTTP_TO = "NEP_HTTP_TIMEOUT_MS"
   ENV_CA_FILE = "NEP_CA_FILE"
+  ENV_QD_KEY = "NEP_QDRANT_API_KEY"
+  ENV_QD_URL = "NEP_QDRANT_URL"
+  ENV_QD_COL = "NEP_QDRANT_COLLECTION"
+  ERR_CRLF = "nepd: invalid API key: environment variable contains CR or LF: "
+  TXT_NL = "\n"
 
   P_OPENAI = "openai"
   P_GEMINI = "gemini"
@@ -180,10 +213,11 @@ data seg 0 {
   DEFAULT_DB = "./nep.db"
   LOCALHOST = "localhost"
   TXT_VERSION = "nepd 0.1.0\n"
-  TXT_USAGE = "Usage:\n  nepd serve [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd --help\n  nepd --version\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n"
+  TXT_USAGE = "Usage:\n  nepd serve [options]\n  nepd mcp [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd hook <session-start|pre-invocation|on-stop> [--db <path>] [--data-dir <dir>] [--entity <id>]\n  nepd --help\n  nepd --version\n\nMCP: `nepd mcp` accepts the serve options below (--listen is ignored) and speaks line-delimited\nJSON-RPC 2.0 on stdin/stdout (diagnostics on stderr); the same tools are served over HTTP at POST /mcp.\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n  --recall-embed-deadline-ms <ms>  Per-request recall query-embedding deadline; slower recalls fall back to FTS5 (default: 800)\n  --breaker-cooldown-ms <ms>  Embedder circuit-breaker open time before a half-open retry (default: 30000)\n  --qdrant-url <url>          Optional Qdrant REST base URL (env: NEP_QDRANT_URL, key: NEP_QDRANT_API_KEY)\n  --qdrant-collection <name>  Qdrant collection name (env: NEP_QDRANT_COLLECTION)\n  --qdrant-timeout-ms <ms>    Qdrant request timeout (default: 2000)\n"
   ERR_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
   ERR_LISTEN = "nepd: invalid --listen address (expected <ipv4|localhost>:<port>)\n"
   ERR_URL = "nepd: invalid or SSRF-blocked upstream URL\n"
+  ERR_QD = "nepd: invalid Qdrant configuration (need both --qdrant-url and --qdrant-collection; name [A-Za-z0-9_.-], max 62)\n"
   ERR_OPT = "nepd: invalid option value\n"
   ERR_DB = "nepd: failed to open or initialize SQLite database / data-dir\n"
   ERR_WRITER = "nepd: failed to start single-writer worker thread\n"
@@ -247,6 +281,12 @@ proof auto rule=region_decl target=44 lo=0 hi=256 witness=i64:plain
 proof auto rule=region_decl target=45 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=46 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=47 lo=0 hi=8192 witness=u8:plain
+# --- WAVE4: HOOKS ---
+proof auto rule=region_decl target=48 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=49 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=50 lo=0 hi=64 witness=u8:plain
+proof auto rule=region_decl target=51 lo=0 hi=16 witness=i64:plain
+# --- /WAVE4: HOOKS ---
 
 # Imported function signatures (0..18)
 proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -268,6 +308,7 @@ proof auto rule=func_sig target=15 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=16 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=17 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=18 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=35 lo=2 hi=i64,i64 witness=i64
 
 # Local helper signatures (19..31) and entrypoint (32)
 proof auto rule=func_sig target=19 lo=3 hi=i64,i64,i64 witness=i64
@@ -283,7 +324,12 @@ proof auto rule=func_sig target=28 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=29 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=30 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=32 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=33 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
+# --- WAVE4: HOOKS ---
+proof auto rule=func_sig target=36 lo=1 hi=i64 witness=i64
+# --- /WAVE4: HOOKS ---
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=12..=25 pre=owned post=owned
@@ -305,6 +351,10 @@ func_region_effect func=15 slots=35,13 pre=owned post=owned
 func_region_effect func=16 slots=37,38 pre=owned post=owned
 func_region_effect func=17 slots=34,37,38 pre=owned post=owned
 func_region_effect func=18 slot=none pre=owned post=owned
+func_region_effect func=35 slots=1..=27,34..=47 pre=owned post=owned
+# --- WAVE4: HOOKS ---
+func_region_effect func=36 slots=5..=25,48..=51 pre=owned post=owned
+# --- /WAVE4: HOOKS ---
 
 # Local function region effects
 func_region_effect func=19 slot=0 pre=owned post=owned
@@ -320,7 +370,9 @@ func_region_effect func=28 slot=34 pre=owned post=owned
 func_region_effect func=29 slot=0 pre=owned post=owned
 func_region_effect func=30 slots=0,12..=18,28..=33 pre=owned post=owned
 func_region_effect func=31 slots=17,18,34 pre=owned post=owned
-func_region_effect func=nep::main slots=0..=47 pre=owned post=owned
+func_region_effect func=32 slot=0 pre=owned post=owned
+func_region_effect func=33 slot=34 pre=owned post=owned
+func_region_effect func=nep::main slots=0..=51 pre=owned post=owned
 
 # Func 19: write_seg(fd, seg_off, seg_len) -> 0
 Func 19
@@ -1031,7 +1083,119 @@ End
 %rc = Call nep_codec::validate_url_ssrf(0, %ulen, 0)
 End %rc
 
-# Func 32: nep::main() -> exit code
+# --- WAVE4: CR/LF KEY CHECK ---
+# Func 32: key_crlf_check(alen, name_off, name_len) -> 0; exits rc=2 if srv.cli_arg[0..alen) holds CR or LF.
+# Only the variable NAME is printed, never the value.
+Func 32
+local %alen = 0
+local %noff = 1
+local %nlen = 2
+local %i = 3
+local %ch = 4
+%i = 0
+Block
+  Loop
+    $f32c_lt = CmpLt %i %alen
+    $f32c_dn = MaskNot $f32c_lt
+    BrIf $f32c_dn 1
+    $f32c_b = RegionLoad u8x1 0 %i
+    %ch = Cast $f32c_b
+    $f32c_cr = CmpEq %ch 13
+    $f32c_lf = CmpEq %ch 10
+    $f32c_bad = MaskOr $f32c_cr $f32c_lf
+    If $f32c_bad
+      Call 19(2, ERR_CRLF.off, ERR_CRLF.len)
+      Call 19(2, %noff, %nlen)
+      Call 19(2, TXT_NL.off, TXT_NL.len)
+      SysExit 2
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+# --- END WAVE4: CR/LF KEY CHECK ---
+
+# --- WAVE4: QDRANT COLLECTION NAME CHECK ---
+# Func 33: qd_col_ok() -> 1 if ext.buf[CFG_QD_COL] holds 1..62 chars of [A-Za-z0-9_.-] (excluding "." and ".."), else 0
+Func 33
+local %clen = 0
+local %i = 1
+local %ch = 2
+$f33_lo = RegionLoad u8x1 34 CFG_QD_COL
+$f33_p1 = ConstI64 7729
+$f33_hi = RegionLoad u8x1 34 $f33_p1
+$f33_loi = Cast $f33_lo
+$f33_hii = Cast $f33_hi
+$f33_hs = Shl $f33_hii 8
+%clen = BitOr $f33_loi $f33_hs
+$f33_s = CmpLt %clen 1
+$f33_b = CmpGt %clen 62
+$f33_bad = MaskOr $f33_s $f33_b
+If $f33_bad
+  Return 0
+End
+$f33_p0 = ConstI64 7730
+$f33_b0 = RegionLoad u8x1 34 $f33_p0
+$f33_c0 = Cast $f33_b0
+$f33_isdot0 = CmpEq $f33_c0 46
+$f33_len1 = CmpEq %clen 1
+$f33_dot1 = MaskAnd $f33_len1 $f33_isdot0
+If $f33_dot1
+  Return 0
+End
+$f33_len2 = CmpEq %clen 2
+$f33_chk2 = MaskAnd $f33_len2 $f33_isdot0
+If $f33_chk2
+  $f33_p2 = ConstI64 7731
+  $f33_b1 = RegionLoad u8x1 34 $f33_p2
+  $f33_c1 = Cast $f33_b1
+  $f33_dot2 = CmpEq $f33_c1 46
+  If $f33_dot2
+    Return 0
+  End
+End
+%i = 0
+Block
+  Loop
+    $f33_lt = CmpLt %i %clen
+    $f33_dn = MaskNot $f33_lt
+    BrIf $f33_dn 1
+    $f33_sp = Add 7730 %i
+    $f33_cb = RegionLoad u8x1 34 $f33_sp
+    %ch = Cast $f33_cb
+    $f33_d0 = CmpLt %ch 48
+    $f33_d1 = CmpGt %ch 57
+    $f33_dn2 = MaskOr $f33_d0 $f33_d1
+    $f33_isd = MaskNot $f33_dn2
+    $f33_u0 = CmpLt %ch 65
+    $f33_u1 = CmpGt %ch 90
+    $f33_un2 = MaskOr $f33_u0 $f33_u1
+    $f33_isu = MaskNot $f33_un2
+    $f33_l0 = CmpLt %ch 97
+    $f33_l1 = CmpGt %ch 122
+    $f33_ln2 = MaskOr $f33_l0 $f33_l1
+    $f33_isl = MaskNot $f33_ln2
+    $f33_e1 = CmpEq %ch 95
+    $f33_e2 = CmpEq %ch 46
+    $f33_e3 = CmpEq %ch 45
+    $f33_m1 = MaskOr $f33_isd $f33_isu
+    $f33_m2 = MaskOr $f33_isl $f33_e1
+    $f33_m3 = MaskOr $f33_e2 $f33_e3
+    $f33_m4 = MaskOr $f33_m1 $f33_m2
+    $f33_ok = MaskOr $f33_m4 $f33_m3
+    $f33_nok = MaskNot $f33_ok
+    If $f33_nok
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+# --- END WAVE4: QDRANT COLLECTION NAME CHECK ---
+
+# Func 34: nep::main() -> exit code
 Func nep::main
 local %argc = 0
 local %alen = 1
@@ -1061,6 +1225,14 @@ local %v = 24
 local %matched = 25
 local %saw_db = 26
 local %saw_dir = 27
+local %is_mcp = 28
+local %recall_dl = 29
+local %brk_cd = 30
+local %qd_to = 31
+local %qd_url_set = 32
+local %qd_col_set = 33
+local %qd_key_set = 34
+local %qd_en = 35
 
 RegionNew u8x1 0 CLI_ARG_CAP
 Call nep_repo::init()
@@ -1106,9 +1278,26 @@ If $f32_eq_sync
   SysExit %rc
 End
 
+# --- WAVE4: HOOKS --- `nepd hook <mode>` dispatch
+$f32_is_hook = Call 20(%alen, ARG_HOOK.off, ARG_HOOK.len)
+$f32_eq_hook = CmpEq $f32_is_hook 1
+If $f32_eq_hook
+  %rc = Call hook::run(%argc)
+  SysExit %rc
+End
+# --- /WAVE4: HOOKS ---
+
 $f32_is_srv = Call 20(%alen, ARG_SERVE.off, ARG_SERVE.len)
 $f32_tsrv = CmpEq $f32_is_srv 1
-$f32_not_srv = MaskNot $f32_tsrv
+# --- WAVE4: MCP --- `nepd mcp` shares the serve options and runs the Stdio transport
+$w4_is_mcp = Call 20(%alen, ARG_MCP.off, ARG_MCP.len)
+$w4_tmcp = CmpEq $w4_is_mcp 1
+%is_mcp = 0
+If $w4_tmcp
+  %is_mcp = 1
+End
+$w4_mode = MaskOr $f32_tsrv $w4_tmcp
+$f32_not_srv = MaskNot $w4_mode
 If $f32_not_srv
   Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
   SysExit 2
@@ -1129,6 +1318,12 @@ Call nep_ext::init()
 %deb_max = 6
 %conn_to = 10000
 %http_to = 30000
+%recall_dl = 800
+%brk_cd = 30000
+%qd_to = 2000
+%qd_url_set = 0
+%qd_col_set = 0
+%qd_key_set = 0
 %has_llm_url = 0
 %has_llm_model = 0
 %has_emb_url = 0
@@ -1257,6 +1452,7 @@ End
 %alen = Call 29(ENV_LLM_KEY.off, ENV_LLM_KEY.len, 500)
 $f32_elk = CmpGt %alen 0
 If $f32_elk
+  Call 32(%alen, ENV_LLM_KEY.off, ENV_LLM_KEY.len)
   Call 27(CFG_LLM_KEY, 500, %alen)
 End
 
@@ -1333,6 +1529,7 @@ End
 %alen = Call 29(ENV_EMB_KEY.off, ENV_EMB_KEY.len, 500)
 $f32_eek = CmpGt %alen 0
 If $f32_eek
+  Call 32(%alen, ENV_EMB_KEY.off, ENV_EMB_KEY.len)
   Call 27(CFG_EMB_KEY, 500, %alen)
 End
 
@@ -1341,6 +1538,28 @@ $f32_eca = CmpGt %alen 0
 If $f32_eca
   Call 27(CFG_CA_FILE, 500, %alen)
 End
+
+# --- WAVE4: Qdrant env ---
+%alen = Call 29(ENV_QD_URL.off, ENV_QD_URL.len, 254)
+$f32_equ = CmpGt %alen 0
+If $f32_equ
+  Call 27(CFG_QD_URL, 254, %alen)
+  %qd_url_set = 1
+End
+%alen = Call 29(ENV_QD_COL.off, ENV_QD_COL.len, 62)
+$f32_eqc = CmpGt %alen 0
+If $f32_eqc
+  Call 27(CFG_QD_COL, 62, %alen)
+  %qd_col_set = 1
+End
+%alen = Call 29(ENV_QD_KEY.off, ENV_QD_KEY.len, 380)
+$f32_eqk = CmpGt %alen 0
+If $f32_eqk
+  Call 32(%alen, ENV_QD_KEY.off, ENV_QD_KEY.len)
+  Call 27(CFG_QD_KEY, 380, %alen)
+  %qd_key_set = 1
+End
+# --- END WAVE4: Qdrant env ---
 
 # Parse serve CLI flags (overrides env vars)
 %saw_db = 0
@@ -1842,6 +2061,148 @@ Block
       End
     End
 
+    # --- WAVE4: breaker/Qdrant flags ---
+    # ARG_RECALL_DL
+    $f32_um41 = CmpEq %matched 0
+    If $f32_um41
+      $f32_f41 = Call 20(%alen, ARG_RECALL_DL.off, ARG_RECALL_DL.len)
+      $f32_m41 = CmpEq $f32_f41 1
+      If $f32_m41
+        %idx = Add %idx 1
+        $f32_nx41 = CmpLt %idx %argc
+        $f32_ms41 = MaskNot $f32_nx41
+        If $f32_ms41
+          Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
+          SysExit 2
+        End
+        %alen = SysArgv %idx 0 0 16
+        %v = Call 22(%alen)
+        $f32_v41a = CmpLt %v 50
+        $f32_v41b = CmpGt %v 60000
+        $f32_v41bad = MaskOr $f32_v41a $f32_v41b
+        If $f32_v41bad
+          Call 19(2, ERR_OPT.off, ERR_OPT.len)
+          SysExit 2
+        End
+        %recall_dl = %v
+        %idx = Add %idx 1
+        %matched = 1
+      End
+    End
+
+    # ARG_BRK_CD
+    $f32_um42 = CmpEq %matched 0
+    If $f32_um42
+      $f32_f42 = Call 20(%alen, ARG_BRK_CD.off, ARG_BRK_CD.len)
+      $f32_m42 = CmpEq $f32_f42 1
+      If $f32_m42
+        %idx = Add %idx 1
+        $f32_nx42 = CmpLt %idx %argc
+        $f32_ms42 = MaskNot $f32_nx42
+        If $f32_ms42
+          Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
+          SysExit 2
+        End
+        %alen = SysArgv %idx 0 0 16
+        %v = Call 22(%alen)
+        $f32_v42a = CmpLt %v 1000
+        $f32_v42b = CmpGt %v 3600000
+        $f32_v42bad = MaskOr $f32_v42a $f32_v42b
+        If $f32_v42bad
+          Call 19(2, ERR_OPT.off, ERR_OPT.len)
+          SysExit 2
+        End
+        %brk_cd = %v
+        %idx = Add %idx 1
+        %matched = 1
+      End
+    End
+
+    # ARG_QD_TO
+    $f32_um43 = CmpEq %matched 0
+    If $f32_um43
+      $f32_f43 = Call 20(%alen, ARG_QD_TO.off, ARG_QD_TO.len)
+      $f32_m43 = CmpEq $f32_f43 1
+      If $f32_m43
+        %idx = Add %idx 1
+        $f32_nx43 = CmpLt %idx %argc
+        $f32_ms43 = MaskNot $f32_nx43
+        If $f32_ms43
+          Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
+          SysExit 2
+        End
+        %alen = SysArgv %idx 0 0 16
+        %v = Call 22(%alen)
+        $f32_v43a = CmpLt %v 50
+        $f32_v43b = CmpGt %v 30000
+        $f32_v43bad = MaskOr $f32_v43a $f32_v43b
+        If $f32_v43bad
+          Call 19(2, ERR_OPT.off, ERR_OPT.len)
+          SysExit 2
+        End
+        %qd_to = %v
+        %idx = Add %idx 1
+        %matched = 1
+      End
+    End
+
+    # ARG_QD_URL
+    $f32_um44 = CmpEq %matched 0
+    If $f32_um44
+      $f32_f44 = Call 20(%alen, ARG_QD_URL.off, ARG_QD_URL.len)
+      $f32_m44 = CmpEq $f32_f44 1
+      If $f32_m44
+        %idx = Add %idx 1
+        $f32_nx44 = CmpLt %idx %argc
+        $f32_ms44 = MaskNot $f32_nx44
+        If $f32_ms44
+          Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
+          SysExit 2
+        End
+        %alen = SysArgv %idx 0 0 255
+        $f32_b44a = CmpLt %alen 1
+        $f32_b44b = CmpGt %alen 254
+        $f32_b44 = MaskOr $f32_b44a $f32_b44b
+        If $f32_b44
+          Call 19(2, ERR_OPT.off, ERR_OPT.len)
+          SysExit 2
+        End
+        Call 27(CFG_QD_URL, 254, %alen)
+        %qd_url_set = 1
+        %idx = Add %idx 1
+        %matched = 1
+      End
+    End
+
+    # ARG_QD_COL
+    $f32_um45 = CmpEq %matched 0
+    If $f32_um45
+      $f32_f45 = Call 20(%alen, ARG_QD_COL.off, ARG_QD_COL.len)
+      $f32_m45 = CmpEq $f32_f45 1
+      If $f32_m45
+        %idx = Add %idx 1
+        $f32_nx45 = CmpLt %idx %argc
+        $f32_ms45 = MaskNot $f32_nx45
+        If $f32_ms45
+          Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
+          SysExit 2
+        End
+        %alen = SysArgv %idx 0 0 63
+        $f32_b45a = CmpLt %alen 1
+        $f32_b45b = CmpGt %alen 62
+        $f32_b45 = MaskOr $f32_b45a $f32_b45b
+        If $f32_b45
+          Call 19(2, ERR_OPT.off, ERR_OPT.len)
+          SysExit 2
+        End
+        Call 27(CFG_QD_COL, 62, %alen)
+        %qd_col_set = 1
+        %idx = Add %idx 1
+        %matched = 1
+      End
+    End
+    # --- END WAVE4 flags ---
+
     $f32_unk = CmpEq %matched 0
     If $f32_unk
       Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
@@ -1917,6 +2278,39 @@ If $f32_u2bad
   Call 19(2, ERR_URL.off, ERR_URL.len)
   SysExit 2
 End
+
+# --- WAVE4: Qdrant validation (both url+collection or neither; SSRF-check the URL) ---
+$f32_w4qa = CmpEq %qd_url_set 1
+$f32_w4qb = CmpEq %qd_col_set 1
+$f32_w4qany = MaskOr $f32_w4qa $f32_w4qb
+$f32_w4qall = MaskAnd $f32_w4qa $f32_w4qb
+$f32_w4qpart = MaskNot $f32_w4qall
+$f32_w4qbad1 = MaskAnd $f32_w4qany $f32_w4qpart
+If $f32_w4qbad1
+  Call 19(2, ERR_QD.off, ERR_QD.len)
+  SysExit 2
+End
+%qd_en = 0
+If $f32_w4qall
+  $f32_w4qcol = Call 33()
+  $f32_w4qcbad = CmpEq $f32_w4qcol 0
+  If $f32_w4qcbad
+    Call 19(2, ERR_QD.off, ERR_QD.len)
+    SysExit 2
+  End
+  %rc = Call 31(CFG_QD_URL)
+  $f32_w4qubad = CmpLt %rc 0
+  If $f32_w4qubad
+    Call 19(2, ERR_URL.off, ERR_URL.len)
+    SysExit 2
+  End
+  %qd_en = 1
+End
+Call 26(CFG_RECALL_DL, %recall_dl)
+Call 26(CFG_BRK_CD, %brk_cd)
+Call 26(CFG_QD_EN, %qd_en)
+Call 26(CFG_QD_TO, %qd_to)
+# --- END WAVE4 validation ---
 
 # Finalize ext.buf[0..80) scalar config block
 Call 26(CFG_LLM_PROV, %llm_prov)
@@ -2033,7 +2427,13 @@ If $f32_dfail
 End
 
 # Run non-blocking HTTP/1.1 epoll server
-%rc = Call nep_server::serve(%ipv4, %port, %writer_evfd, %deb_evfd)
+# --- WAVE4: MCP --- Stdio mode returns on stdin EOF
+$w4_run_mcp = CmpEq %is_mcp 1
+If $w4_run_mcp
+  %rc = Call nep_server::serve_stdio(%writer_evfd, %deb_evfd)
+Else
+  %rc = Call nep_server::serve(%ipv4, %port, %writer_evfd, %deb_evfd)
+End
 Call debounce::shutdown()
 Call writer_worker::shutdown()
 SysClose %deb_evfd

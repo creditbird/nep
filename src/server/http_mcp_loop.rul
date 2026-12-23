@@ -38,6 +38,15 @@ const TAIL_TOT_REQ = 328
 const TAIL_BODY_OFF = 336
 const TAIL_BODY_LEN = 344
 const TAIL_FLAGS = 352
+# --- WAVE4: MCP --- per-slot MCP response context (tail), Stdio framing limits
+const TAIL_MCP_FLAG = 512
+const TAIL_MCP_IDLEN = 520
+const TAIL_MCP_KA = 528
+const TAIL_MCP_ID = 536
+const MCP_ID_OFF = 788480
+const MCP_LINE_BUF = 524288
+const MCP_LINE_CAP = 500000
+const MCP_PUMP_MAX = 1200
 const CONN_META_STRIDE = 8
 const IO_EV_OFF = 256
 
@@ -226,8 +235,15 @@ import func nep_vec::decode_blob_to_cand 30
 import func debounce::try_enqueue 31
 import func debounce::try_recv_resp 32
 
+# --- WAVE4: MCP --- imported functions (74..77)
+import func mcp_proto::rewrite_path 74
+import func mcp_proto::prepare 75
+import func mcp_proto::wrap_result 76
+import func mcp_proto::deframe_stdio 77
+
 # Exported server entrypoint
 export func nep_server::serve 73
+export func nep_server::serve_stdio 80
 
 data seg 0 {
   K_TENANT_ID = "tenant_id"
@@ -296,6 +312,9 @@ data seg 0 {
   V_EXPLICIT = "explicit"
   V_IMPLICIT = "implicit"
   LOG_LISTEN = "nepd: listening\n"
+  LOG_MCP = "nepd: mcp stdio ready\n"
+  MCP_REQ_PRE = "POST /mcp HTTP/1.1\r\nHost: stdio\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: "
+  MCP_REQ_END = "\r\n\r\n"
   S_HEX = "0123456789abcdef"
   S_U00 = "\\u00"
   J_ING_PRE = "{\"status\":\"accepted\",\"entity_id\":\""
@@ -442,6 +461,14 @@ proof auto rule=func_sig target=70 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=71 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=72 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_server::serve lo=4 hi=i64,i64,i64,i64 witness=i64
+# --- WAVE4: MCP --- signatures (74..80)
+proof auto rule=func_sig target=74 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=75 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=76 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=77 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=78 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=79 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_server::serve_stdio lo=2 hi=i64,i64 witness=i64
 
 # Imported function region effects (exact match)
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -477,6 +504,10 @@ func_region_effect func=29 slots=28,29,16,11,12..=15 pre=owned post=owned
 func_region_effect func=30 slots=16,19 pre=owned post=owned
 func_region_effect func=31 slot=30 pre=owned post=owned
 func_region_effect func=32 slot=30 pre=owned post=owned
+func_region_effect func=74 slot=4 pre=owned post=owned
+func_region_effect func=75 slots=4..=10 pre=owned post=owned
+func_region_effect func=76 slots=4,5,6 pre=owned post=owned
+func_region_effect func=77 slots=5,6 pre=owned post=owned
 
 # Local function region effects
 func_region_effect func=33 slot=10 pre=owned post=owned
@@ -496,13 +527,13 @@ func_region_effect func=46 slot=5 pre=owned post=owned
 func_region_effect func=47 slots=2,5 pre=owned post=owned
 func_region_effect func=48 slots=5,26 pre=owned post=owned
 func_region_effect func=49 slot=0 pre=owned post=owned
-func_region_effect func=50 slots=0,5,6 pre=owned post=owned
-func_region_effect func=51 slot=3 pre=owned post=owned
+func_region_effect func=50 slots=0,2..=6 pre=owned post=owned
+func_region_effect func=51 slots=2,3 pre=owned post=owned
 func_region_effect func=52 slots=4..=9 pre=owned post=owned
 func_region_effect func=53 slots=2..=25,27..=30 pre=owned post=owned
 func_region_effect func=54 slots=2..=10,16,19,25,27,29,30 pre=owned post=owned
 func_region_effect func=55 slots=2..=10,16,25,27,29 pre=owned post=owned
-func_region_effect func=56 slots=2..=10,16,25,27,29 pre=owned post=owned
+func_region_effect func=56 slots=2..=10,16,25,27,29,30 pre=owned post=owned
 func_region_effect func=57 slots=0..=40 pre=owned post=owned
 func_region_effect func=58 slots=0,2..=40 pre=owned post=owned
 func_region_effect func=59 slot=27 pre=owned post=owned
@@ -520,6 +551,9 @@ func_region_effect func=70 slots=0,2..=30,32..=40 pre=owned post=owned
 func_region_effect func=71 slots=2,3 pre=owned post=owned
 func_region_effect func=72 slots=0..=40 pre=owned post=owned
 func_region_effect func=nep_server::serve slots=0..=40 pre=owned post=owned
+func_region_effect func=78 slots=2..=6 pre=owned post=owned
+func_region_effect func=79 slots=0..=40 pre=owned post=owned
+func_region_effect func=nep_server::serve_stdio slots=0..=40 pre=owned post=owned
 
 # Func 33: put_json_key(seg_off, seg_len) -> seg_len (copies key into json.out[0..seg_len])
 Func 33
@@ -1094,6 +1128,8 @@ local %n = 5
 local %t0 = 6
 local %now = 7
 
+# --- WAVE4: MCP --- wrap tools/call results and frame Stdio output before writing
+Call 78(%cfd)
 %start = RegionLoad i64x1 6 META_TX_START
 %total = RegionLoad i64x1 6 META_TX_LEN
 %sent = 0
@@ -1178,6 +1214,8 @@ RegionStore i64x1 3 $f44_p4 0
 RegionStore i64x1 3 $f44_p5 0
 RegionStore i64x1 3 $f44_p6 0
 RegionStore i64x1 3 $f44_p7 0
+# --- WAVE4: MCP --- drop any pending MCP response context for this slot
+Call 64(%slot, TAIL_MCP_FLAG, 0)
 End 0
 
 # Func 52: parse_json_body() -> 0 if valid JSON object in json.tape, -1 on 400 error
@@ -1262,7 +1300,9 @@ local %nlen = 26
 local %rmode = 27
 local %mbase = 28
 local %erc = 29
+local %qdn = 30
 
+%qdn = 0
 %boff = RegionLoad i64x1 6 META_BODY_OFF
 %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
 %mbase = Mul %slot CONN_META_STRIDE
@@ -1534,7 +1574,44 @@ If $f46_chk_emb
           Br 0
         End
       End
-      $f46_qpkt = Add 24 %qlen
+      # --- WAVE4: append entity + tenant after the query (optional Qdrant search); [20..24) = ent_len | tid_len<<16 ---
+      $wq_th = Shl %tid_len 16
+      $wq_pk = BitOr %elen $wq_th
+      Call 63(20, $wq_pk)
+      %i = 0
+      Block
+        Loop
+          $wq_el = CmpLt %i %elen
+          $wq_ed = MaskNot $wq_el
+          BrIf $wq_ed 1
+          $wq_esp = Add OFF_ENT %i
+          $wq_eb = RegionLoad u8x1 11 $wq_esp
+          $wq_edp0 = Add 24 %qlen
+          $wq_edp = Add $wq_edp0 %i
+          RegionStore u8x1 30 $wq_edp $wq_eb
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      %i = 0
+      Block
+        Loop
+          $wq_tl = CmpLt %i %tid_len
+          $wq_td = MaskNot $wq_tl
+          BrIf $wq_td 1
+          $wq_tsp = Add TP_TID_OFF %i
+          $wq_tb = RegionLoad u8x1 29 $wq_tsp
+          $wq_tdp0 = Add 24 %qlen
+          $wq_tdp1 = Add $wq_tdp0 %elen
+          $wq_tdp = Add $wq_tdp1 %i
+          RegionStore u8x1 30 $wq_tdp $wq_tb
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      $wq_p0 = Add 24 %qlen
+      $wq_p1 = Add $wq_p0 %elen
+      $f46_qpkt = Add $wq_p1 %tid_len
       %erc = Call debounce::try_enqueue($f46_qpkt)
       $f46_qok = CmpEq %erc 0
       If $f46_qok
@@ -1559,6 +1636,21 @@ $f46_ns = SysClockGettime CLOCK_REALTIME
 %now_sec = Div $f46_ns 1000000000
 $f46_sh = Shl %top_k 16
 %packed = BitOr %q_dim $f46_sh
+# --- WAVE4: Qdrant hit list handed over by the async worker (replay only): count in nep.top_k[511] -> packed bits 32.. ---
+$wq_rd = CmpEq %skip_emb 1
+If $wq_rd
+  %qdn = RegionLoad i64x1 23 511
+End
+RegionStore i64x1 23 511 0
+$wq_qpos = CmpGt %q_dim 0
+$wq_qn1 = CmpGt %qdn 0
+$wq_qn2 = CmpLt %qdn 65
+$wq_qa = MaskAnd $wq_qn1 $wq_qn2
+$wq_qok = MaskAnd $wq_qa $wq_qpos
+If $wq_qok
+  $wq_qsh = Shl %qdn 32
+  %packed = BitOr %packed $wq_qsh
+End
 
 %resp_len = Call nep_repo::recall(%elen, %qlen, %packed, %now_sec)
 $f46_err = CmpLt %resp_len 0
@@ -3507,6 +3599,39 @@ Call 67(OP_INVALIDATE, %req_id, $f49_plen, %tid_len)
 %erc = Call writer_worker::try_enqueue(%wp)
 $f49_qok = CmpEq %erc 0
 If $f49_qok
+  # --- WAVE4: best-effort Qdrant is_active=false (op 7 -> async worker); never affects the response ---
+  %i = 0
+  Block
+    Loop
+      $wd_zl = CmpLt %i 24
+      $wd_zd = MaskNot $wd_zl
+      BrIf $wd_zd 1
+      $wd_z = Cast u8x1 0
+      RegionStore u8x1 30 %i $wd_z
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $wd_op = Cast u8x1 7
+  RegionStore u8x1 30 0 $wd_op
+  Call 61(8, %mid)
+  Call 63(16, %tid_len)
+  %i = 0
+  Block
+    Loop
+      $wd_tl = CmpLt %i %tid_len
+      $wd_td = MaskNot $wd_tl
+      BrIf $wd_td 1
+      $wd_tsp = Add TP_TID_OFF %i
+      $wd_tb = RegionLoad u8x1 29 $wd_tsp
+      $wd_tdp = Add 24 %i
+      RegionStore u8x1 30 $wd_tdp $wd_tb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $wd_len = Add 24 %tid_len
+  Call debounce::try_enqueue($wd_len)
   $f49_m1 = Add %mbase 1
   $f49_m3 = Add %mbase 3
   $f49_m4 = Add %mbase 4
@@ -4681,12 +4806,16 @@ local %now = 18
 local %rem = 19
 local %tid_len = 20
 local %sr_rc = 21
+local %delta = 22
+local %mcp_rt = 23
+local %idl = 24
 
 %mbase = Mul %slot CONN_META_STRIDE
 %cbase = Mul %slot CONN_RX_STRIDE
 %cfd = RegionLoad i64x1 3 %mbase
 $f70_p1 = Add %mbase 1
 $f70_p2 = Add %mbase 2
+$f70_p4 = Add %mbase 4
 $f70_p5 = Add %mbase 5
 $f70_p7 = Add %mbase 7
 
@@ -4720,7 +4849,10 @@ Block
       End
     End
 
-    %st = Call http_wire::parse_request(%rx_len)
+    # --- WAVE4: MCP --- POST /mcp is parsed as a flush request, then re-routed by prepare
+    %delta = Call 74(%rx_len)
+    $w4_prx = Add %rx_len %delta
+    %st = Call http_wire::parse_request($w4_prx)
     $f70_inc = CmpEq %st -1
     If $f70_inc
       $f70_at_max = CmpEq %rx_len MAX_CONN_DATA
@@ -4741,98 +4873,136 @@ Block
       Return %next_req_id
     End
 
+    # --- WAVE4: MCP --- adopt a rewritten POST /mcp request (route 8 = response already framed)
+    Call 64(%slot, TAIL_MCP_FLAG, 0)
+    $w4_hasd = CmpGt %delta 0
+    If $w4_hasd
+      $w4_tr = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+      $w4_tr2 = Sub $w4_tr %delta
+      RegionStore i64x1 6 META_TOTAL_REQ_LEN $w4_tr2
+      %mcp_rt = Call 75()
+    End
     %route = RegionLoad i64x1 6 META_ROUTE
     %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
     %tot_req = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
     %queued = 0
-
-    $f70_r1 = CmpEq %route ROUTE_HEALTH
-    If $f70_r1
-      Call http_wire::write_health(%ka)
-    Else
-      $f70_r2 = CmpEq %route ROUTE_CONTEXT
-      If $f70_r2
-        %tid_len = Call 66(0)
-        $f70_tok = CmpLt %tid_len 0
-        $f70_tv = MaskNot $f70_tok
-        If $f70_tv
-          %sr_rc = Call tenant_pool::select_reader(%tid_len)
-          $f70_srok = CmpEq %sr_rc 0
-          If $f70_srok
-            %eoff = RegionLoad i64x1 6 META_ENTITY_OFF
-            %elen = RegionLoad i64x1 6 META_ENTITY_LEN
-            %i = 0
-            Block
-              Loop
-                $f70_ltc = CmpLt %i %elen
-                $f70_dnc = MaskNot $f70_ltc
-                BrIf $f70_dnc 1
-                $f70_rp = Add %eoff %i
-                $f70_bc = RegionLoad u8x1 4 $f70_rp
-                $f70_dp = Add OFF_ENT %i
-                RegionStore u8x1 11 $f70_dp $f70_bc
-                %i = Add %i 1
-                Br 0
+    $w4_isr = CmpLt %route 8
+    $w4_mc = MaskAnd $w4_hasd $w4_isr
+    If $w4_mc
+      Call 64(%slot, TAIL_MCP_FLAG, 1)
+      %idl = RegionLoad i64x1 6 20
+      Call 64(%slot, TAIL_MCP_IDLEN, %idl)
+      Call 64(%slot, TAIL_MCP_KA, %ka)
+      $w4_tb0 = Mul %slot CONN_RX_STRIDE
+      $w4_tb1 = Add $w4_tb0 TAIL_OFF
+      $w4_tb = Add $w4_tb1 TAIL_MCP_ID
+      %i = 0
+      Block
+        Loop
+          $w4_lt = CmpLt %i %idl
+          $w4_dn = MaskNot $w4_lt
+          BrIf $w4_dn 1
+          $w4_sp = Add MCP_ID_OFF %i
+          $w4_ib = RegionLoad u8x1 4 $w4_sp
+          $w4_dp = Add $w4_tb %i
+          RegionStore u8x1 2 $w4_dp $w4_ib
+          %i = Add %i 1
+          Br 0
+        End
+      End
+    End
+    $w4_fin = CmpEq %route 8
+    $w4_run = MaskNot $w4_fin
+    If $w4_run
+      $f70_r1 = CmpEq %route ROUTE_HEALTH
+      If $f70_r1
+        Call http_wire::write_health(%ka)
+      Else
+        $f70_r2 = CmpEq %route ROUTE_CONTEXT
+        If $f70_r2
+          %tid_len = Call 66(0)
+          $f70_tok = CmpLt %tid_len 0
+          $f70_tv = MaskNot $f70_tok
+          If $f70_tv
+            %sr_rc = Call tenant_pool::select_reader(%tid_len)
+            $f70_srok = CmpEq %sr_rc 0
+            If $f70_srok
+              %eoff = RegionLoad i64x1 6 META_ENTITY_OFF
+              %elen = RegionLoad i64x1 6 META_ENTITY_LEN
+              %i = 0
+              Block
+                Loop
+                  $f70_ltc = CmpLt %i %elen
+                  $f70_dnc = MaskNot $f70_ltc
+                  BrIf $f70_dnc 1
+                  $f70_rp = Add %eoff %i
+                  $f70_bc = RegionLoad u8x1 4 $f70_rp
+                  $f70_dp = Add OFF_ENT %i
+                  RegionStore u8x1 11 $f70_dp $f70_bc
+                  %i = Add %i 1
+                  Br 0
+                End
               End
-            End
-            %resp_len = Call nep_repo::get_context_bundle(%elen)
-            $f70_dberr = CmpLt %resp_len 0
-            If $f70_dberr
-              Call http_wire::write_error(500, 5)
-            Else
-              $f70_fin = Call http_wire::finalize_json_ok(%resp_len, %ka)
-              $f70_fbad = CmpLt $f70_fin 0
-              If $f70_fbad
-                Call http_wire::write_error(500, 6)
-              End
-            End
-          Else
-            $f70_sr400 = CmpEq %sr_rc -400
-            If $f70_sr400
-              Call http_wire::write_error(400, 17)
-            Else
-              $f70_sr403 = CmpEq %sr_rc -403
-              If $f70_sr403
-                Call http_wire::write_error(403, 17)
-              Else
+              %resp_len = Call nep_repo::get_context_bundle(%elen)
+              $f70_dberr = CmpLt %resp_len 0
+              If $f70_dberr
                 Call http_wire::write_error(500, 5)
+              Else
+                $f70_fin = Call http_wire::finalize_json_ok(%resp_len, %ka)
+                $f70_fbad = CmpLt $f70_fin 0
+                If $f70_fbad
+                  Call http_wire::write_error(500, 6)
+                End
+              End
+            Else
+              $f70_sr400 = CmpEq %sr_rc -400
+              If $f70_sr400
+                Call http_wire::write_error(400, 17)
+              Else
+                $f70_sr403 = CmpEq %sr_rc -403
+                If $f70_sr403
+                  Call http_wire::write_error(403, 17)
+                Else
+                  Call http_wire::write_error(500, 5)
+                End
               End
             End
           End
-        End
-      Else
-        $f70_r3 = CmpEq %route ROUTE_RECALL
-        If $f70_r3
-          %next_req_id = Add %next_req_id 1
-          %queued = Call 53(%slot, %next_req_id, 0, 0)
         Else
-          $f70_r4 = CmpEq %route ROUTE_INGEST
-          If $f70_r4
+          $f70_r3 = CmpEq %route ROUTE_RECALL
+          If $f70_r3
             %next_req_id = Add %next_req_id 1
-            %queued = Call 54(%slot, %next_req_id, 0)
+            %queued = Call 53(%slot, %next_req_id, 0, 0)
           Else
-            $f70_r5 = CmpEq %route ROUTE_FEEDBACK
-            If $f70_r5
+            $f70_r4 = CmpEq %route ROUTE_INGEST
+            If $f70_r4
               %next_req_id = Add %next_req_id 1
-              %queued = Call 55(%slot, %next_req_id)
+              %queued = Call 54(%slot, %next_req_id, 0)
             Else
-              $f70_r6 = CmpEq %route ROUTE_INVALIDATE
-              If $f70_r6
+              $f70_r5 = CmpEq %route ROUTE_FEEDBACK
+              If $f70_r5
                 %next_req_id = Add %next_req_id 1
-                %queued = Call 56(%slot, %next_req_id)
+                %queued = Call 55(%slot, %next_req_id)
               Else
-                $f70_r7 = CmpEq %route ROUTE_FLUSH
-                If $f70_r7
+                $f70_r6 = CmpEq %route ROUTE_INVALIDATE
+                If $f70_r6
                   %next_req_id = Add %next_req_id 1
-                  %queued = Call 68(%slot, %next_req_id)
+                  %queued = Call 56(%slot, %next_req_id)
                 Else
-                  Call http_wire::write_error(404, 0)
+                  $f70_r7 = CmpEq %route ROUTE_FLUSH
+                  If $f70_r7
+                    %next_req_id = Add %next_req_id 1
+                    %queued = Call 68(%slot, %next_req_id)
+                  Else
+                    Call http_wire::write_error(404, 0)
+                  End
                 End
               End
             End
           End
         End
       End
+
     End
 
     # Async request enqueued: detach cfd from epoll until worker responds
@@ -4882,6 +5052,8 @@ Block
       End
       %now = SysClockGettime CLOCK_MONOTONIC
       RegionStore i64x1 3 $f70_p2 %rem
+      # -1 marks a keep-alive connection that has served a request (preferred eviction victim when the table is full)
+      RegionStore i64x1 3 $f70_p4 -1
       RegionStore i64x1 3 $f70_p5 %now
       If $f70_has_rem
         RegionStore i64x1 3 $f70_p7 %now
@@ -4913,6 +5085,7 @@ local %tot_req = 9
 local %rem = 10
 local %i = 11
 local %now = 12
+local %mf = 13
 
 %mbase = Mul %slot CONN_META_STRIDE
 %cbase = Mul %slot CONN_RX_STRIDE
@@ -4926,6 +5099,24 @@ $f71_p6 = Add %mbase 6
 $f71_p7 = Add %mbase 7
 %rx_len = RegionLoad i64x1 3 $f71_p2
 %ka = RegionLoad i64x1 3 $f71_p3
+
+# --- WAVE4: MCP --- a wrapped tools/call answer (flag 2) is HTTP 200 for keep-alive purposes
+%mf = Call 65(%slot, TAIL_MCP_FLAG)
+$w4_wr = CmpEq %mf 2
+If $w4_wr
+  %http_st = 200
+  Call 64(%slot, TAIL_MCP_FLAG, 0)
+End
+
+# --- WAVE4: MCP --- Stdio session (fd 1) stays open: reset the slot and wait for the next line
+$w4_std = CmpEq %cfd 1
+If $w4_std
+  RegionStore i64x1 3 $f71_p1 STATE_READING
+  RegionStore i64x1 3 $f71_p2 0
+  RegionStore i64x1 3 $f71_p3 0
+  RegionStore i64x1 3 $f71_p4 0
+  Return 0
+End
 
 $f71_wok = CmpEq %wrc 0
 $f71_ka1 = CmpEq %ka 1
@@ -4961,7 +5152,8 @@ If $f71_keep
   %now = SysClockGettime CLOCK_MONOTONIC
   RegionStore i64x1 3 $f71_p1 STATE_READING
   RegionStore i64x1 3 $f71_p2 %rem
-  RegionStore i64x1 3 $f71_p4 0
+  # -1 marks a keep-alive connection that has served a request (preferred eviction victim when the table is full)
+  RegionStore i64x1 3 $f71_p4 -1
   RegionStore i64x1 3 $f71_p5 %now
   RegionStore i64x1 3 $f71_p6 0
   If $f71_has_rem
@@ -5033,6 +5225,10 @@ local %http_st = 24
 local %has_more = 25
 local %queued = 26
 local %final_dim = 27
+local %qd_off = 28
+local %qd_n = 29
+local %rdelta = 30
+local %mfl = 31
 
 # Drain 8-byte eventfd counter
 SysRead %deb_evfd 1 0 8
@@ -5147,9 +5343,23 @@ Block
               Br 0
             End
           End
-          $f72_pst = Call http_wire::parse_request(%tot_req)
+          # --- WAVE4: MCP --- a tools/call replays the rewritten REST request, not the framed POST /mcp
+          %rdelta = 0
+          %mfl = Call 65(%found, TAIL_MCP_FLAG)
+          $f72_cmcp = CmpEq %mfl 1
+          If $f72_cmcp
+            %rdelta = Call 74(%tot_req)
+          End
+          $f72_cprx = Add %tot_req %rdelta
+          $f72_pst = Call http_wire::parse_request($f72_cprx)
           $f72_pok = CmpEq $f72_pst 0
           If $f72_pok
+            If $f72_cmcp
+              $f72_ctr = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+              $f72_ctr2 = Sub $f72_ctr %rdelta
+              RegionStore i64x1 6 META_TOTAL_REQ_LEN $f72_ctr2
+              Call 75()
+            End
             %queued = Call 54(%found, %req_id, 1)
           Else
             Call http_wire::write_error(500, 5)
@@ -5199,6 +5409,8 @@ Block
         If $f72_is_qe
           # Async recall query embedding completed on Worker 4 (status=dim, err_or_fl=blob_len, [32..]=0x03 f64 blob)
           %final_dim = 0
+          %qd_n = 0
+          RegionStore i64x1 23 511 0
           $f72_d0 = CmpGt %status 0
           $f72_d1 = CmpGt %status MAX_VEC_DIM
           $f72_d1ok = MaskNot $f72_d1
@@ -5245,6 +5457,48 @@ Block
                 End
               End
               %final_dim = $f72_ddim
+              # --- WAVE4: Qdrant hits follow the blob: [qn][(id, score*1e6) * qn] -> nep.top_k[511], [512..], [576..] ---
+              $wq_a0 = Add 32 %err_or_fl
+              $wq_a1 = Add $wq_a0 7
+              $wq_a2 = Div $wq_a1 8
+              %qd_off = Mul $wq_a2 8
+              $wq_c0 = Add %qd_off 8
+              $wq_c1 = CmpGt $wq_c0 DEB_PKT_CAP
+              $wq_c1ok = MaskNot $wq_c1
+              If $wq_c1ok
+                %qd_n = Call 60(%qd_off)
+                $wq_n0 = CmpLt %qd_n 1
+                $wq_n1 = CmpGt %qd_n 64
+                $wq_n2 = Mul %qd_n 16
+                $wq_n3 = Add $wq_c0 $wq_n2
+                $wq_n4 = CmpGt $wq_n3 DEB_PKT_CAP
+                $wq_n01 = MaskOr $wq_n0 $wq_n1
+                $wq_nbad = MaskOr $wq_n01 $wq_n4
+                If $wq_nbad
+                  %qd_n = 0
+                End
+              End
+              %i = 0
+              Block
+                Loop
+                  $wq_hlt = CmpLt %i %qd_n
+                  $wq_hdn = MaskNot $wq_hlt
+                  BrIf $wq_hdn 1
+                  $wq_h0 = Mul %i 16
+                  $wq_h1 = Add $wq_c0 $wq_h0
+                  $wq_hid0 = Call 60($wq_h1)
+                  $wq_hid = BitAnd $wq_hid0 4294967295
+                  $wq_h2 = Add $wq_h1 8
+                  $wq_hsc = Call 60($wq_h2)
+                  $wq_ip = Add 512 %i
+                  $wq_sp = Add 576 %i
+                  RegionStore i64x1 23 $wq_ip $wq_hid
+                  RegionStore i64x1 23 $wq_sp $wq_hsc
+                  %i = Add %i 1
+                  Br 0
+                End
+              End
+              RegionStore i64x1 23 511 %qd_n
             End
           End
 
@@ -5264,9 +5518,23 @@ Block
             End
           End
           %http_st = 200
-          $f72_rpst = Call http_wire::parse_request(%tot_req)
+          # --- WAVE4: MCP --- a tools/call replays the rewritten REST request, not the framed POST /mcp
+          %rdelta = 0
+          %mfl = Call 65(%found, TAIL_MCP_FLAG)
+          $f72_rcmcp = CmpEq %mfl 1
+          If $f72_rcmcp
+            %rdelta = Call 74(%tot_req)
+          End
+          $f72_rprx = Add %tot_req %rdelta
+          $f72_rpst = Call http_wire::parse_request($f72_rprx)
           $f72_rpok = CmpEq $f72_rpst 0
           If $f72_rpok
+            If $f72_rcmcp
+              $f72_rctr = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+              $f72_rctr2 = Sub $f72_rctr %rdelta
+              RegionStore i64x1 6 META_TOTAL_REQ_LEN $f72_rctr2
+              Call 75()
+            End
             Call 53(%found, 0, 1, %final_dim)
             $f72_ka_after = RegionLoad i64x1 6 META_KEEP_ALIVE
             $f72_was_ka = CmpEq %ka 1
@@ -5315,6 +5583,8 @@ local %next_req_id = 16
 local %now = 17
 local %evict_slot = 18
 local %evict_ns = 19
+local %evict_cls = 20
+local %evict_cv = 21
 
 RegionNew i64x1 0 EPOLL_EV_CAP
 RegionNew u8x1 1 ADDR_CAP
@@ -5519,6 +5789,8 @@ Block
               If $f52_full_c0
                 %evict_slot = -1
                 %evict_ns = 0
+                %evict_cls = 0
+                %evict_cv = 0
                 %s = 0
                 Block
                   Loop
@@ -5529,19 +5801,34 @@ Block
                     $f52_evp1 = Add %mbase 1
                     $f52_evp2 = Add %mbase 2
                     $f52_evp5 = Add %mbase 5
+                    $f52_evp4 = Add %mbase 4
                     $f52_est = RegionLoad i64x1 3 $f52_evp1
                     $f52_erx = RegionLoad i64x1 3 $f52_evp2
                     $f52_ens = RegionLoad i64x1 3 $f52_evp5
+                    $f52_emk = RegionLoad i64x1 3 $f52_evp4
                     $f52_erd = CmpEq $f52_est STATE_READING
                     $f52_ez = CmpEq $f52_erx 0
                     $f52_eok = MaskAnd $f52_erd $f52_ez
                     If $f52_eok
+                      # Class 1 = keep-alive connection that already served a request (idle or closed by the peer);
+                      # class 0 = accepted but never read. A class-0 connection may already hold an unread request in
+                      # the kernel buffer, so it is only evicted when no class-1 victim exists.
+                      $f52_ecls = CmpEq $f52_emk -1
+                      %evict_cv = 0
+                      If $f52_ecls
+                        %evict_cv = 1
+                      End
                       $f52_efirst = CmpLt %evict_slot 0
+                      $f52_ebetter = CmpGt %evict_cv %evict_cls
+                      $f52_esame = CmpEq %evict_cv %evict_cls
                       $f52_eold = CmpLt $f52_ens %evict_ns
-                      $f52_epick = MaskOr $f52_efirst $f52_eold
+                      $f52_esold = MaskAnd $f52_esame $f52_eold
+                      $f52_epk1 = MaskOr $f52_efirst $f52_ebetter
+                      $f52_epick = MaskOr $f52_epk1 $f52_esold
                       If $f52_epick
                         %evict_slot = %s
                         %evict_ns = $f52_ens
+                        %evict_cls = %evict_cv
                       End
                     End
                     %s = Add %s 1
@@ -5705,4 +5992,450 @@ End
 SysClose %io_ep
 SysClose %epfd
 SysClose %lfd
+End 0
+
+# --- WAVE4: MCP --- Stdio transport and response hook
+# Func 78: mcp_out_hook(cfd) -> 0. Wraps a pending MCP tools/call response and frames Stdio output (Wave 4)
+Func 78
+local %cfd = 0
+local %slot = 1
+local %s = 2
+local %i = 3
+local %fl = 4
+local %idlen = 5
+local %ka = 6
+%slot = -1
+$f78_t1 = CmpEq %cfd 1
+If $f78_t1
+  %slot = 0
+Else
+  %s = 0
+  Block
+    Loop
+      $f78_t2 = CmpLt %s MAX_CONNS
+      $f78_t3 = MaskNot $f78_t2
+      BrIf $f78_t3 1
+      $f78_t4 = Mul %s CONN_META_STRIDE
+      $f78_t5 = RegionLoad i64x1 3 $f78_t4
+      $f78_t6 = Add $f78_t4 1
+      $f78_t7 = RegionLoad i64x1 3 $f78_t6
+      $f78_t8 = CmpEq $f78_t5 %cfd
+      $f78_t9 = CmpGt $f78_t7 0
+      $f78_t10 = MaskAnd $f78_t8 $f78_t9
+      If $f78_t10
+        %slot = Add %s 0
+        Br 2
+      End
+      %s = Add %s 1
+      Br 0
+    End
+  End
+End
+$f78_t11 = CmpLt %slot 0
+$f78_t12 = MaskNot $f78_t11
+If $f78_t12
+  %fl = Call 65(%slot, TAIL_MCP_FLAG)
+  $f78_t13 = CmpEq %fl 1
+  If $f78_t13
+    Call 64(%slot, TAIL_MCP_FLAG, 2)
+    %idlen = Call 65(%slot, TAIL_MCP_IDLEN)
+    %ka = Call 65(%slot, TAIL_MCP_KA)
+    %i = 0
+    $f78_t14 = Mul %slot CONN_RX_STRIDE
+    $f78_t15 = Add $f78_t14 TAIL_OFF
+    $f78_t16 = Add $f78_t15 TAIL_MCP_ID
+    Block
+      Loop
+        $f78_t17 = CmpLt %i %idlen
+        $f78_t18 = MaskNot $f78_t17
+        BrIf $f78_t18 1
+        $f78_t19 = Add $f78_t16 %i
+        $f78_t20 = RegionLoad u8x1 2 $f78_t19
+        $f78_t21 = Add MCP_ID_OFF %i
+        RegionStore u8x1 4 $f78_t21 $f78_t20
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    Call 76(%idlen, %ka)
+    RegionStore i64x1 6 META_KEEP_ALIVE %ka
+  End
+End
+$f78_t22 = CmpEq %cfd 1
+If $f78_t22
+  Call 77()
+End
+End 0
+
+# Func 79: mcp_stdio_req(epfd, io_ep, next_req_id, len) -> next_req_id; line offset and eventfds are passed in conn_meta words 504..506. Frames one Stdio line as a POST /mcp request in conn slot 0, runs it, and pumps async completions
+Func 79
+local %epfd = 0
+local %io_ep = 1
+local %nrid = 2
+local %len = 3
+local %pos = 4
+local %i = 5
+local %nd = 6
+local %t = 7
+local %v = 8
+local %p = 9
+local %it = 10
+local %nev = 11
+local %j = 12
+local %tok = 13
+local %now = 14
+local %off = 15
+local %wevfd = 16
+local %devfd = 17
+%off = RegionLoad i64x1 3 506
+%wevfd = RegionLoad i64x1 3 504
+%devfd = RegionLoad i64x1 3 505
+%pos = 0
+%i = 0
+Block
+  Loop
+    $f79_t1 = CmpLt %i MCP_REQ_PRE.len
+    $f79_t2 = MaskNot $f79_t1
+    BrIf $f79_t2 1
+    $f79_t3 = Add MCP_REQ_PRE.off %i
+    $f79_t4 = ConstDataLoad u8x1 0 $f79_t3
+    $f79_t5 = Add %pos %i
+    RegionStore u8x1 2 $f79_t5 $f79_t4
+    %i = Add %i 1
+    Br 0
+  End
+End
+%pos = Add %pos MCP_REQ_PRE.len
+%nd = 1
+%t = Add %len 0
+Block
+  Loop
+    $f79_t6 = CmpLt %t 10
+    BrIf $f79_t6 1
+    %t = Div %t 10
+    %nd = Add %nd 1
+    Br 0
+  End
+End
+%v = Add %len 0
+$f79_t7 = Add %pos %nd
+%p = Sub $f79_t7 1
+%i = 0
+Block
+  Loop
+    $f79_t8 = CmpLt %i %nd
+    $f79_t9 = MaskNot $f79_t8
+    BrIf $f79_t9 1
+    $f79_t10 = Rem %v 10
+    $f79_t11 = Add $f79_t10 48
+    $f79_t12 = Cast u8x1 $f79_t11
+    RegionStore u8x1 2 %p $f79_t12
+    %v = Div %v 10
+    %p = Sub %p 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+%pos = Add %pos %nd
+%i = 0
+Block
+  Loop
+    $f79_t13 = CmpLt %i MCP_REQ_END.len
+    $f79_t14 = MaskNot $f79_t13
+    BrIf $f79_t14 1
+    $f79_t15 = Add MCP_REQ_END.off %i
+    $f79_t16 = ConstDataLoad u8x1 0 $f79_t15
+    $f79_t17 = Add %pos %i
+    RegionStore u8x1 2 $f79_t17 $f79_t16
+    %i = Add %i 1
+    Br 0
+  End
+End
+%pos = Add %pos MCP_REQ_END.len
+%i = 0
+Block
+  Loop
+    $f79_t18 = CmpLt %i %len
+    $f79_t19 = MaskNot $f79_t18
+    BrIf $f79_t19 1
+    $f79_t20 = Add %off %i
+    $f79_t21 = RegionLoad u8x1 2 $f79_t20
+    $f79_t22 = Add %pos %i
+    RegionStore u8x1 2 $f79_t22 $f79_t21
+    %i = Add %i 1
+    Br 0
+  End
+End
+%pos = Add %pos %len
+%now = SysClockGettime CLOCK_MONOTONIC
+RegionStore i64x1 3 0 1
+RegionStore i64x1 3 1 STATE_READING
+RegionStore i64x1 3 2 %pos
+RegionStore i64x1 3 3 0
+RegionStore i64x1 3 4 0
+RegionStore i64x1 3 5 %now
+RegionStore i64x1 3 6 0
+RegionStore i64x1 3 7 0
+Call 64(0, TAIL_MCP_FLAG, 0)
+%nrid = Call 70(%epfd, %io_ep, 0, %nrid)
+%it = 0
+Block
+  Loop
+    $f79_t23 = RegionLoad i64x1 3 1
+    $f79_t24 = CmpGt $f79_t23 1
+    $f79_t25 = MaskNot $f79_t24
+    BrIf $f79_t25 1
+    $f79_t26 = CmpLt %it MCP_PUMP_MAX
+    $f79_t27 = MaskNot $f79_t26
+    If $f79_t27
+      Call http_wire::write_error(500, 5)
+      Call 50(%io_ep, 1)
+      Call 51(%epfd, 0)
+      Br 2
+    End
+    $f79_t28 = ConstI64 64
+    $f79_t29 = ConstI64 MAIN_EPOLL_TMO_MS
+    $f79_t30 = LocalGet 0
+    $f79_t31 = ConstI64 0
+    CallArg $f79_t28 $f79_t29
+    %nev = SysEpollWait $f79_t30 0 $f79_t31
+    %j = 0
+    Block
+      Loop
+        $f79_t32 = CmpLt %j %nev
+        $f79_t33 = MaskNot $f79_t32
+        BrIf $f79_t33 1
+        $f79_t34 = Mul %j 2
+        $f79_t35 = Add $f79_t34 1
+        $f79_t36 = RegionLoad i64x1 0 $f79_t35
+        $f79_t37 = CmpEq $f79_t36 1
+        If $f79_t37
+          %nrid = Call 57(%epfd, %io_ep, %wevfd, %nrid)
+        Else
+          $f79_t38 = CmpEq $f79_t36 2
+          If $f79_t38
+            %nrid = Call 72(%epfd, %io_ep, %devfd, %nrid)
+          End
+        End
+        %j = Add %j 1
+        Br 0
+      End
+    End
+    %it = Add %it 1
+    Br 0
+  End
+End
+End %nrid
+
+# Func 80: nep_server::serve_stdio(writer_evfd, deb_evfd) -> 0 on EOF, negative errno on setup failure. Line-delimited JSON-RPC 2.0 over stdin/stdout; diagnostics go to stderr only (Wave 4)
+Func nep_server::serve_stdio
+local %wevfd = 0
+local %devfd = 1
+local %epfd = 2
+local %io_ep = 3
+local %rc = 4
+local %have = 5
+local %start = 6
+local %scan = 7
+local %nl = 8
+local %i = 9
+local %n = 10
+local %skip = 11
+local %nrid = 12
+local %ln = 13
+local %lb = 14
+RegionNew i64x1 0 EPOLL_EV_CAP
+RegionNew u8x1 1 ADDR_CAP
+RegionNew u8x1 2 CONN_RX_CAP
+RegionNew i64x1 3 CONN_META_CAP
+Call http_wire::init()
+Call json::init()
+%epfd = SysEpollCreate 0
+$f80_t1 = CmpLt %epfd 0
+If $f80_t1
+  Return %epfd
+End
+%io_ep = SysEpollCreate 0
+$f80_t2 = CmpLt %io_ep 0
+If $f80_t2
+  SysClose %epfd
+  Return %io_ep
+End
+$f80_t3 = ConstI64 EPOLLIN
+$f80_t4 = ConstI64 1
+$f80_t5 = LocalGet 2
+$f80_t6 = ConstI64 EPOLL_CTL_ADD
+$f80_t7 = LocalGet 0
+CallArg $f80_t3 $f80_t4
+%rc = SysEpollCtl $f80_t5 $f80_t6 $f80_t7
+$f80_t8 = CmpLt %rc 0
+If $f80_t8
+  SysClose %io_ep
+  SysClose %epfd
+  Return %rc
+End
+$f80_t9 = ConstI64 EPOLLIN
+$f80_t10 = ConstI64 2
+$f80_t11 = LocalGet 2
+$f80_t12 = ConstI64 EPOLL_CTL_ADD
+$f80_t13 = LocalGet 1
+CallArg $f80_t9 $f80_t10
+%rc = SysEpollCtl $f80_t11 $f80_t12 $f80_t13
+$f80_t14 = CmpLt %rc 0
+If $f80_t14
+  SysClose %io_ep
+  SysClose %epfd
+  Return %rc
+End
+RegionStore i64x1 3 504 %wevfd
+RegionStore i64x1 3 505 %devfd
+%i = 0
+Block
+  Loop
+    $f80_t15 = CmpLt %i LOG_MCP.len
+    $f80_t16 = MaskNot $f80_t15
+    BrIf $f80_t16 1
+    $f80_t17 = Add LOG_MCP.off %i
+    $f80_t18 = ConstDataLoad u8x1 0 $f80_t17
+    RegionStore u8x1 1 %i $f80_t18
+    %i = Add %i 1
+    Br 0
+  End
+End
+SysWrite 2 1 0 LOG_MCP.len
+%nrid = 0
+%have = 0
+%start = 0
+%scan = 0
+%skip = 0
+Block
+  Loop
+    %nl = -1
+    %i = Add %scan 0
+    Block
+      Loop
+        $f80_t19 = CmpLt %i %have
+        $f80_t20 = MaskNot $f80_t19
+        BrIf $f80_t20 1
+        $f80_t21 = Add MCP_LINE_BUF %i
+        $f80_t22 = RegionLoad u8x1 2 $f80_t21
+        $f80_t23 = Cast $f80_t22
+        $f80_t24 = CmpEq $f80_t23 10
+        If $f80_t24
+          %nl = Add %i 0
+          Br 2
+        End
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %scan = Add %i 0
+    $f80_t25 = CmpLt %nl 0
+    $f80_t26 = MaskNot $f80_t25
+    If $f80_t26
+      %ln = Sub %nl %start
+      $f80_t27 = CmpEq %skip 1
+      If $f80_t27
+        %skip = 0
+      Else
+        $f80_t28 = Add MCP_LINE_BUF %start
+        $f80_t29 = CmpGt %ln 0
+        If $f80_t29
+          $f80_t30 = Sub %ln 1
+          $f80_t31 = Add $f80_t28 $f80_t30
+          $f80_t32 = RegionLoad u8x1 2 $f80_t31
+          $f80_t33 = Cast $f80_t32
+          $f80_t34 = CmpEq $f80_t33 13
+          If $f80_t34
+            %ln = Sub %ln 1
+          End
+        End
+        $f80_t35 = CmpGt %ln 0
+        If $f80_t35
+          RegionStore i64x1 3 506 $f80_t28
+          %nrid = Call 79(%epfd, %io_ep, %nrid, %ln)
+        End
+      End
+      %start = Add %nl 1
+      %scan = Add %start 0
+      Br 1
+    End
+    $f80_t36 = CmpGt %start 0
+    If $f80_t36
+      $f80_t37 = Sub %have %start
+      %i = 0
+      Block
+        Loop
+          $f80_t38 = CmpLt %i $f80_t37
+          $f80_t39 = MaskNot $f80_t38
+          BrIf $f80_t39 1
+          $f80_t40 = Add %start %i
+          $f80_t41 = Add MCP_LINE_BUF $f80_t40
+          $f80_t42 = RegionLoad u8x1 2 $f80_t41
+          $f80_t43 = Add MCP_LINE_BUF %i
+          RegionStore u8x1 2 $f80_t43 $f80_t42
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      %have = Sub %have %start
+      %scan = Sub %scan %start
+      %start = 0
+    End
+    $f80_t44 = CmpLt %have MCP_LINE_CAP
+    $f80_t45 = MaskNot $f80_t44
+    If $f80_t45
+      $f80_t46 = CmpEq %skip 0
+      If $f80_t46
+        $f80_t47 = Cast u8x1 120
+        RegionStore u8x1 2 MCP_LINE_BUF $f80_t47
+        RegionStore i64x1 3 506 MCP_LINE_BUF
+        %nrid = Call 79(%epfd, %io_ep, %nrid, 1)
+        %skip = 1
+      End
+      %have = 0
+      %scan = 0
+      %start = 0
+    End
+    $f80_t48 = Sub MCP_LINE_CAP %have
+    $f80_t49 = Add MCP_LINE_BUF %have
+    %n = SysRead 0 2 $f80_t49 $f80_t48
+    $f80_t50 = CmpEq %n 0
+    If $f80_t50
+      $f80_t51 = CmpEq %skip 0
+      If $f80_t51
+        %ln = Add %have 0
+        $f80_t52 = CmpGt %ln 0
+        If $f80_t52
+          $f80_t53 = Sub %ln 1
+          $f80_t54 = Add MCP_LINE_BUF $f80_t53
+          $f80_t55 = RegionLoad u8x1 2 $f80_t54
+          $f80_t56 = Cast $f80_t55
+          $f80_t57 = CmpEq $f80_t56 13
+          If $f80_t57
+            %ln = Sub %ln 1
+          End
+        End
+        $f80_t58 = CmpGt %ln 0
+        If $f80_t58
+          RegionStore i64x1 3 506 MCP_LINE_BUF
+          %nrid = Call 79(%epfd, %io_ep, %nrid, %ln)
+        End
+      End
+      Br 2
+    End
+    $f80_t59 = CmpLt %n 0
+    If $f80_t59
+      $f80_t60 = CmpEq %n ERR_EINTR
+      If $f80_t60
+        Br 2
+      End
+      Br 2
+    End
+    %have = Add %have %n
+    Br 0
+  End
+End
+SysClose %io_ep
+SysClose %epfd
 End 0

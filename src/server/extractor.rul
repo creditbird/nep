@@ -56,6 +56,21 @@ const CFG_EMB_KEY = 2176
 const CFG_CA_FILE = 2688
 const CFG_DB_DIR = 3200
 
+const CFG_RECALL_DL = 80
+const CFG_BRK_CD = 88
+const CFG_QD_EN = 96
+const CFG_QD_TO = 104
+const CFG_QD_URL = 7472
+const CFG_QD_COL = 7728
+const CFG_QD_KEY = 7792
+const OFF_QD_UNTIL = 7440
+const OFF_QD_FAILS = 7448
+const OFF_QD_DIM = 7456
+const OFF_QD_TEN = 8704
+const KIND_QD_SEARCH = 6
+const KIND_QD_UPSERT = 7
+const KIND_QD_PAYLOAD = 8
+
 const OFF_STATS_MIRROR = 4096
 const OFF_AI_RES = 4176
 const OFF_AI_CUR = 4184
@@ -103,6 +118,7 @@ const EINPROGRESS = 115
 const SQLITE_ROW = 100
 const STMT_EXT_SUM = 40
 const STMT_EXT_MEMS = 41
+const STMT_EXT_EMB = 42
 
 const KIND_OPENAI_LLM = 1
 const KIND_GEMINI_LLM = 2
@@ -137,7 +153,7 @@ import region sqlitx.buf 20
 import region sqlitx.null 21
 import region srv.writer_pkt 22
 
-# Imported functions (0..34)
+# Imported functions (0..41)
 import func httpc::init 0
 import func httpc::span 1
 import func httpc::req_begin 2
@@ -173,13 +189,28 @@ import func sqlitx::step 31
 import func sqlitx::finalize 32
 import func sqlitx::column_text 33
 import func sqlitx::column_int64 34
+import func nep_codec::qd_encode_search 35
+import func nep_codec::qd_encode_upsert 36
+import func nep_codec::qd_encode_deactivate 37
+import func nep_codec::qd_parse_search 38
+import func nep_codec::qd_point_id 39
+import func nep_codec::brk_allow 40
+import func nep_codec::brk_open_until 41
+import func sqlitx::bind_int64 81
+import func sqlitx::column_blob 82
+import func nep_vec::decode_blob_to_cand 83
 
 # Exported functions (61..65, exact frozen ABI)
-export func nep_ext::init 61
-export func nep_ext::embed_text 62
-export func nep_ext::embed_query 63
-export func nep_ext::extract_and_pack 64
-export func nep_ext::embed_and_pack_update 65
+export func nep_ext::init 68
+export func nep_ext::embed_text 69
+export func nep_ext::embed_query 70
+export func nep_ext::extract_and_pack 71
+export func nep_ext::embed_and_pack_update 72
+export func nep_ext::qd_search 77
+export func nep_ext::qd_upsert 78
+export func nep_ext::qd_deactivate 79
+export func nep_ext::apply_deadline 80
+export func nep_ext::qd_mirror_mem 84
 
 # libc FFI imports (all worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getaddrinfo" params=ptr_nul,ptr_nul,ptr_ro,ptr_mut ret=i64 worker_safe=true
@@ -201,6 +232,11 @@ data seg 0 {
   HDR_AUTH_NAME = "Authorization"
   HDR_BEARER = "Bearer "
   HDR_GOOG_KEY = "x-goog-api-key"
+  HDR_QD_KEY = "api-key"
+  PATH_QD_COL = "/collections/"
+  PATH_QD_SEARCH = "/points/search"
+  PATH_QD_UPSERT = "/points?wait=true"
+  PATH_QD_PAYLOAD = "/points/payload?wait=true"
   PATH_OAI_CHAT = "/v1/chat/completions"
   PATH_OAI_EMB = "/v1/embeddings"
   PATH_OLL_EMB = "/api/embeddings"
@@ -212,6 +248,7 @@ data seg 0 {
   DEF_GEM_EMB = "text-embedding-004"
   Q_EXT_SUM = "SELECT summary_text FROM entity_summaries WHERE entity_id = ?1"
   Q_EXT_MEMS = "SELECT id, tier, fact_text FROM memories WHERE entity_id = ?1 AND valid_until IS NULL ORDER BY id DESC LIMIT 20"
+  Q_EXT_EMB = "SELECT embedding FROM memories WHERE id = ?1 AND embedding IS NOT NULL"
   S_HEX = "0123456789abcdef"
   S_U00 = "\\u00"
   J_MODEL_PFX = "{\"model\":\""
@@ -299,34 +336,44 @@ proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=32 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=33 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=34 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_encode_search lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_encode_upsert lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_encode_deactivate lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_parse_search lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_point_id lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::brk_allow lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::brk_open_until lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=81 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=82 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=83 lo=3 hi=i64,i64,i64 witness=i64
 
 # Local helper signatures (35..60)
-proof auto rule=func_sig target=35 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=36 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=37 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=38 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=39 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=40 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=41 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=42 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=43 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=44 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=45 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=44 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=45 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=46 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=47 lo=0 hi=0 witness=i64
-proof auto rule=func_sig target=48 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=47 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=48 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=49 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=50 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=51 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=52 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=53 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=54 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=55 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=56 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=57 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=58 lo=4 hi=i64,i64,i64,i64 witness=i64
-proof auto rule=func_sig target=59 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=60 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=51 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=52 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=53 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=54 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=55 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=56 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=57 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=58 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=59 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=60 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=61 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=62 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=63 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=64 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=65 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=66 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=67 lo=1 hi=i64 witness=i64
 
 # Exported function signatures (61..65)
 proof auto rule=func_sig target=nep_ext::init lo=0 hi=0 witness=i64
@@ -334,6 +381,15 @@ proof auto rule=func_sig target=nep_ext::embed_text lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_ext::embed_query lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_ext::extract_and_pack lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_ext::embed_and_pack_update lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=73 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=74 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=75 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=76 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=nep_ext::qd_search lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_ext::qd_upsert lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_ext::qd_deactivate lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=nep_ext::apply_deadline lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_ext::qd_mirror_mem lo=3 hi=i64,i64,i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=5 pre=owned post=owned
@@ -371,34 +427,44 @@ func_region_effect func=31 slot=18 pre=owned post=owned
 func_region_effect func=32 slot=18 pre=owned post=owned
 func_region_effect func=33 slots=18,20 pre=owned post=owned
 func_region_effect func=34 slot=18 pre=owned post=owned
+func_region_effect func=nep_codec::qd_encode_search slots=14,15,16 pre=owned post=owned
+func_region_effect func=nep_codec::qd_encode_upsert slots=14,15,16 pre=owned post=owned
+func_region_effect func=nep_codec::qd_encode_deactivate slot=15 pre=owned post=owned
+func_region_effect func=nep_codec::qd_parse_search slots=10..=13,15,16 pre=owned post=owned
+func_region_effect func=nep_codec::qd_point_id slot=14 pre=owned post=owned
+func_region_effect func=nep_codec::brk_allow slot=none pre=owned post=owned
+func_region_effect func=nep_codec::brk_open_until slot=none pre=owned post=owned
+func_region_effect func=81 slot=18 pre=owned post=owned
+func_region_effect func=82 slots=18,20 pre=owned post=owned
+func_region_effect func=83 slots=14,16 pre=owned post=owned
 
 # Local helper region effects (35..60)
-func_region_effect func=35 slot=none pre=owned post=owned
-func_region_effect func=36 slot=0 pre=owned post=owned
-func_region_effect func=37 slot=0 pre=owned post=owned
-func_region_effect func=38 slot=0 pre=owned post=owned
-func_region_effect func=39 slot=0 pre=owned post=owned
-func_region_effect func=40 slot=0 pre=owned post=owned
-func_region_effect func=41 slot=15 pre=owned post=owned
-func_region_effect func=42 slot=15 pre=owned post=owned
-func_region_effect func=43 slot=15 pre=owned post=owned
-func_region_effect func=44 slot=22 pre=owned post=owned
-func_region_effect func=45 slot=22 pre=owned post=owned
-func_region_effect func=46 slot=22 pre=owned post=owned
+func_region_effect func=42 slot=none pre=owned post=owned
+func_region_effect func=43 slot=0 pre=owned post=owned
+func_region_effect func=44 slot=0 pre=owned post=owned
+func_region_effect func=45 slot=0 pre=owned post=owned
+func_region_effect func=46 slot=0 pre=owned post=owned
 func_region_effect func=47 slot=0 pre=owned post=owned
-func_region_effect func=48 slot=0 pre=owned post=owned
-func_region_effect func=49 slot=1 pre=owned post=owned
-func_region_effect func=50 slot=4 pre=owned post=owned
-func_region_effect func=51 slot=8 pre=owned post=owned
-func_region_effect func=52 slot=3 pre=owned post=owned
-func_region_effect func=53 slots=3,14 pre=owned post=owned
-func_region_effect func=54 slots=0,3 pre=owned post=owned
+func_region_effect func=48 slot=15 pre=owned post=owned
+func_region_effect func=49 slot=15 pre=owned post=owned
+func_region_effect func=50 slot=15 pre=owned post=owned
+func_region_effect func=51 slot=22 pre=owned post=owned
+func_region_effect func=52 slot=22 pre=owned post=owned
+func_region_effect func=53 slot=22 pre=owned post=owned
+func_region_effect func=54 slot=0 pre=owned post=owned
 func_region_effect func=55 slot=0 pre=owned post=owned
-func_region_effect func=56 slots=0,14 pre=owned post=owned
-func_region_effect func=57 slots=0,6,7 pre=owned post=owned
-func_region_effect func=58 slots=0..=10,14,15 pre=owned post=owned
-func_region_effect func=59 slots=0,18..=21 pre=owned post=owned
-func_region_effect func=60 slot=22 pre=owned post=owned
+func_region_effect func=56 slot=1 pre=owned post=owned
+func_region_effect func=57 slot=4 pre=owned post=owned
+func_region_effect func=58 slot=8 pre=owned post=owned
+func_region_effect func=59 slot=3 pre=owned post=owned
+func_region_effect func=60 slots=3,14 pre=owned post=owned
+func_region_effect func=61 slots=0,3 pre=owned post=owned
+func_region_effect func=62 slot=0 pre=owned post=owned
+func_region_effect func=63 slots=0,14 pre=owned post=owned
+func_region_effect func=64 slots=0,6,7 pre=owned post=owned
+func_region_effect func=65 slots=0..=10,14,15 pre=owned post=owned
+func_region_effect func=66 slots=0,18..=21 pre=owned post=owned
+func_region_effect func=67 slot=22 pre=owned post=owned
 
 # Exported function region effects (exact frozen ABI)
 func_region_effect func=nep_ext::init slots=0..=13 pre=owned post=owned
@@ -406,13 +472,22 @@ func_region_effect func=nep_ext::embed_text slots=0..=16 pre=owned post=owned
 func_region_effect func=nep_ext::embed_query slots=0..=17 pre=owned post=owned
 func_region_effect func=nep_ext::extract_and_pack slots=0..=16,18..=22 pre=owned post=owned
 func_region_effect func=nep_ext::embed_and_pack_update slots=0..=16,22 pre=owned post=owned
+func_region_effect func=73 slot=none pre=owned post=owned
+func_region_effect func=74 slot=0 pre=owned post=owned
+func_region_effect func=75 slot=0 pre=owned post=owned
+func_region_effect func=76 slots=0..=10,14,15 pre=owned post=owned
+func_region_effect func=nep_ext::qd_search slots=0..=16 pre=owned post=owned
+func_region_effect func=nep_ext::qd_upsert slots=0..=16 pre=owned post=owned
+func_region_effect func=nep_ext::qd_deactivate slots=0..=16 pre=owned post=owned
+func_region_effect func=nep_ext::apply_deadline slot=0 pre=owned post=owned
+func_region_effect func=nep_ext::qd_mirror_mem slots=0..=16,18..=21 pre=owned post=owned
 
 # ============================================================================
 # Local Helpers (35..60)
 # ============================================================================
 
 # Func 35: sext32(v) -> sign-extended 32-bit C int
-Func 35
+Func 42
 local %v = 0
 $f35_s1 = Shl %v 32
 $f35_s2 = ShrS $f35_s1 32
@@ -420,7 +495,7 @@ Return $f35_s2
 End
 
 # Func 36: load_u16_ext(off) -> u16 LE from ext.buf
-Func 36
+Func 43
 local %off = 0
 $f36_u0 = RegionLoad u8x1 0 %off
 $f36_p1 = Add %off 1
@@ -433,7 +508,7 @@ Return $f36_r
 End
 
 # Func 37: load_u32_ext(off) -> u32 LE from ext.buf
-Func 37
+Func 44
 local %off = 0
 local %i = 1
 local %acc = 2
@@ -458,7 +533,7 @@ Return %acc
 End
 
 # Func 38: load_i64_ext(off) -> i64 LE from ext.buf
-Func 38
+Func 45
 local %off = 0
 local %i = 1
 local %acc = 2
@@ -483,7 +558,7 @@ Return %acc
 End
 
 # Func 39: store_i32_ext(off, val) -> 0 LE into ext.buf
-Func 39
+Func 46
 local %off = 0
 local %val = 1
 local %i = 2
@@ -507,7 +582,7 @@ Return 0
 End
 
 # Func 40: store_i64_ext(off, val) -> 0 LE into ext.buf
-Func 40
+Func 47
 local %off = 0
 local %val = 1
 local %i = 2
@@ -531,7 +606,7 @@ Return 0
 End
 
 # Func 41: load_u16_b(off) -> u16 LE from nep.scratch_b
-Func 41
+Func 48
 local %off = 0
 $f41_u0 = RegionLoad u8x1 15 %off
 $f41_p1 = Add %off 1
@@ -544,7 +619,7 @@ Return $f41_r
 End
 
 # Func 42: load_u32_b(off) -> u32 LE from nep.scratch_b
-Func 42
+Func 49
 local %off = 0
 local %i = 1
 local %acc = 2
@@ -569,7 +644,7 @@ Return %acc
 End
 
 # Func 43: load_i64_b(off) -> i64 LE from nep.scratch_b
-Func 43
+Func 50
 local %off = 0
 local %i = 1
 local %acc = 2
@@ -594,7 +669,7 @@ Return %acc
 End
 
 # Func 44: store_u16_pkt(off, val) -> 0 LE into srv.writer_pkt
-Func 44
+Func 51
 local %off = 0
 local %val = 1
 $f44_b0 = BitAnd %val 255
@@ -609,7 +684,7 @@ Return 0
 End
 
 # Func 45: store_u32_pkt(off, val) -> 0 LE into srv.writer_pkt
-Func 45
+Func 52
 local %off = 0
 local %val = 1
 local %i = 2
@@ -633,7 +708,7 @@ Return 0
 End
 
 # Func 46: store_i64_pkt(off, val) -> 0 LE into srv.writer_pkt
-Func 46
+Func 53
 local %off = 0
 local %val = 1
 local %i = 2
@@ -657,7 +732,7 @@ Return 0
 End
 
 # Func 47: get_errno() -> signed errno (i64)
-Func 47
+Func 54
 local %ep = 0
 %ep = FfiCall i64x1 a=9 b=none c=none d=none
 $f47_z = CmpEq %ep 0
@@ -668,13 +743,13 @@ $f47_off = ConstI64 OFF_ERRNO
 $f47_c4 = ConstI64 4
 $f47_dst = FfiBuf i64x1 a=0 b=ptr_mut c=$f47_off d=$f47_c4
 _ = FfiCall i64x1 a=10 b=$f47_dst c=%ep d=$f47_c4
-$f47_raw = Call 37(OFF_ERRNO)
-$f47_sext = Call 35($f47_raw)
+$f47_raw = Call 44(OFF_ERRNO)
+$f47_sext = Call 42($f47_raw)
 Return $f47_sext
 End
 
 # Func 48: poll_fd(fd, events, deadline_ns) -> 1 ready | 0 timeout | -1 err
-Func 48
+Func 55
 local %fd = 0
 local %events = 1
 local %deadline = 2
@@ -699,7 +774,7 @@ Block
     End
 
     # struct pollfd { int fd (4B); short events (2B); short revents (2B); }
-    _ = Call 39(OFF_POLLFD, %fd)
+    _ = Call 46(OFF_POLLFD, %fd)
     $f48_e0 = BitAnd %events 255
     $f48_e1 = ShrU %events 8
     $f48_e1m = BitAnd $f48_e1 255
@@ -720,7 +795,7 @@ Block
     $f48_nfds = ConstI64 1
     $f48_pbuf = FfiBuf i64x1 a=0 b=ptr_mut c=$f48_po d=$f48_p8
     $f48_raw = FfiCall i64x1 a=4 b=$f48_pbuf c=$f48_nfds d=%rem_ms
-    %rc = Call 35($f48_raw)
+    %rc = Call 42($f48_raw)
     $f48_gt0 = CmpGt %rc 0
     If $f48_gt0
       Return 1
@@ -729,7 +804,7 @@ Block
     If $f48_eq0
       Return 0
     End
-    %err = Call 47()
+    %err = Call 54()
     $f48_intr = CmpEq %err EINTR
     $f48_nintr = MaskNot $f48_intr
     If $f48_nintr
@@ -742,7 +817,7 @@ Return -1
 End
 
 # Func 49: zeroize_httpc_tx(len) -> 0
-Func 49
+Func 56
 local %len = 0
 local %cap = 1
 local %i = 2
@@ -767,7 +842,7 @@ Return 0
 End
 
 # Func 50: zeroize_httpc_scratch(len) -> 0
-Func 50
+Func 57
 local %len = 0
 local %cap = 1
 local %i = 2
@@ -792,7 +867,7 @@ Return 0
 End
 
 # Func 51: zeroize_tls_plain(len) -> 0
-Func 51
+Func 58
 local %len = 0
 local %cap = 1
 local %i = 2
@@ -817,7 +892,7 @@ Return 0
 End
 
 # Func 52: body_append_seg0(wp, seg_off, seg_len) -> new_wp | -1
-Func 52
+Func 59
 local %wp = 0
 local %soff = 1
 local %slen = 2
@@ -867,7 +942,7 @@ Return $f52_need
 End
 
 # Func 53: body_append_json_esc_a(wp, a_off, len) -> new_wp | -1
-Func 53
+Func 60
 local %wp = 0
 local %aoff = 1
 local %len = 2
@@ -938,7 +1013,7 @@ Block
               RegionStore u8x1 3 %wp $f53_ch_t
               %wp = Add %wp 1
             Else
-              %wp = Call 52(%wp, S_U00.off, S_U00.len)
+              %wp = Call 59(%wp, S_U00.off, S_U00.len)
               $f53_hi = ShrU %c 4
               $f53_lo = BitAnd %c 15
               $f53_ho = Add S_HEX.off $f53_hi
@@ -965,7 +1040,7 @@ Return %wp
 End
 
 # Func 54: body_append_json_esc_ext(wp, e_off, len) -> new_wp | -1
-Func 54
+Func 61
 local %wp = 0
 local %eoff = 1
 local %len = 2
@@ -1036,7 +1111,7 @@ Block
               RegionStore u8x1 3 %wp $f54_ch_t
               %wp = Add %wp 1
             Else
-              %wp = Call 52(%wp, S_U00.off, S_U00.len)
+              %wp = Call 59(%wp, S_U00.off, S_U00.len)
               $f54_hi = ShrU %c 4
               $f54_lo = BitAnd %c 15
               $f54_ho = Add S_HEX.off $f54_hi
@@ -1063,7 +1138,7 @@ Return %wp
 End
 
 # Func 55: fmt_u64_ext(val, dst_off) -> digits_len (writes ASCII decimal into ext.buf[dst_off..])
-Func 55
+Func 62
 local %val = 0
 local %dst = 1
 local %n = 2
@@ -1118,7 +1193,7 @@ End
 # Resolves via getaddrinfo, checks EVERY returned IP with check_ipv4_ssrf/check_ipv6_ssrf
 # (fail-closed if ANY is blocked), always calls freeaddrinfo, and performs non-blocking
 # connect with connect_timeout_ms + getsockopt(SO_ERROR).
-Func 56
+Func 63
 local %hlen = 0
 local %plen = 1
 local %to_ms = 2
@@ -1187,7 +1262,7 @@ $f56_one = Cast u8x1 1
 RegionStore u8x1 14 296 $f56_one
 
 # Zero 8B res_ptr at ext.buf[OFF_AI_RES..+8)
-_ = Call 40(OFF_AI_RES, 0)
+_ = Call 47(OFF_AI_RES, 0)
 
 # Call getaddrinfo(host_nul, port_nul, hints, &res_ptr)
 $f56_hl1 = Add %hlen 1
@@ -1207,8 +1282,8 @@ _ = CallArg i64x1 proof=1 a=$f56_bres b=none c=none
 $f56_grc_raw = FfiCall i64x1 a=0 b=$f56_bh c=$f56_bp d=$f56_bhi
 RegionEndLease u8x1 a=14 b=0
 
-$f56_grc = Call 35($f56_grc_raw)
-%res_ptr = Call 38(OFF_AI_RES)
+$f56_grc = Call 42($f56_grc_raw)
+%res_ptr = Call 45(OFF_AI_RES)
 $f56_gbad = CmpEq $f56_grc 0
 $f56_gnok = MaskNot $f56_gbad
 $f56_rnull = CmpEq %res_ptr 0
@@ -1249,13 +1324,13 @@ Block
     $f56_l_o = Add OFF_AI_CUR 16
     $f56_a_o = Add OFF_AI_CUR 24
     $f56_n_o = Add OFF_AI_CUR 40
-    $f56_fam_r = Call 37($f56_f_o)
-    $f56_fam = Call 35($f56_fam_r)
-    $f56_pro_r = Call 37($f56_p_o)
-    $f56_pro = Call 35($f56_pro_r)
-    $f56_alen = Call 37($f56_l_o)
-    $f56_aptr = Call 38($f56_a_o)
-    $f56_next = Call 38($f56_n_o)
+    $f56_fam_r = Call 44($f56_f_o)
+    $f56_fam = Call 42($f56_fam_r)
+    $f56_pro_r = Call 44($f56_p_o)
+    $f56_pro = Call 42($f56_pro_r)
+    $f56_alen = Call 44($f56_l_o)
+    $f56_aptr = Call 45($f56_a_o)
+    $f56_next = Call 45($f56_n_o)
 
     $f56_is4 = CmpEq $f56_fam AF_INET
     $f56_apok = CmpEq $f56_aptr 0
@@ -1390,7 +1465,7 @@ End
 # Open non-blocking socket(cand_fam, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC, cand_proto)
 $f56_st = ConstI64 SOCK_FLAGS
 $f56_fd_raw = FfiCall i64x1 a=2 b=%cand_fam c=$f56_st d=%cand_proto
-%fd = Call 35($f56_fd_raw)
+%fd = Call 42($f56_fd_raw)
 $f56_fbad = CmpLt %fd 0
 If $f56_fbad
   Return -22
@@ -1403,10 +1478,10 @@ $f56_cbuf = FfiBuf i64x1 a=0 b=ptr_ro c=$f56_co d=%cand_alen
 $f56_crc_raw = FfiCall i64x1 a=3 b=%fd c=$f56_cbuf d=%cand_alen
 RegionEndLease u8x1 a=0 b=0
 
-%rc = Call 35($f56_crc_raw)
+%rc = Call 42($f56_crc_raw)
 $f56_cneg = CmpLt %rc 0
 If $f56_cneg
-  %err = Call 47()
+  %err = Call 54()
   $f56_inp = CmpEq %err EINPROGRESS
   $f56_ninp = MaskNot $f56_inp
   If $f56_ninp
@@ -1418,7 +1493,7 @@ If $f56_cneg
   $f56_t0 = SysClockGettime CLOCK_MONOTONIC
   $f56_tons = Mul %to_ms 1000000
   %deadline = Add $f56_t0 $f56_tons
-  $f56_pr = Call 48(%fd, POLLOUT, %deadline)
+  $f56_pr = Call 55(%fd, POLLOUT, %deadline)
   $f56_pok = CmpEq $f56_pr 1
   $f56_pnok = MaskNot $f56_pok
   If $f56_pnok
@@ -1427,7 +1502,7 @@ If $f56_cneg
   End
 
   # Check getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err(ext.buf), &optlen(scratch_a))
-  _ = Call 39(OFF_SO_ERR, 0)
+  _ = Call 46(OFF_SO_ERR, 0)
   $f56_u4 = Cast u8x1 4
   RegionStore u8x1 14 0 $f56_u4
   RegionStore u8x1 14 1 $f56_z
@@ -1443,9 +1518,9 @@ If $f56_cneg
   $f56_bl = FfiBuf i64x1 a=14 b=ptr_mut c=$f56_c0b d=$f56_c4
   _ = CallArg i64x1 proof=1 a=$f56_be b=$f56_bl c=none
   $f56_gs_raw = FfiCall i64x1 a=5 b=$f56_fdv c=$f56_sol d=$f56_soe
-  $f56_gs = Call 35($f56_gs_raw)
-  $f56_ev_r = Call 37(OFF_SO_ERR)
-  $f56_ev = Call 35($f56_ev_r)
+  $f56_gs = Call 42($f56_gs_raw)
+  $f56_ev_r = Call 44(OFF_SO_ERR)
+  $f56_ev = Call 42($f56_ev_r)
   $f56_gsb = CmpEq $f56_gs 0
   $f56_evb = CmpEq $f56_ev 0
   $f56_gok = MaskAnd $f56_gsb $f56_evb
@@ -1460,7 +1535,7 @@ Return %fd
 End
 
 # Func 57: tls_drain_and_send(fd, sess_id, deadline_ns) -> 0 ok | <0 err
-Func 57
+Func 64
 local %fd = 0
 local %sid = 1
 local %deadline = 2
@@ -1500,7 +1575,7 @@ Block
         If $f57_gt0
           %sent = Add %sent %n
         Else
-          %err = Call 47()
+          %err = Call 54()
           $f57_ei = CmpEq %err EINTR
           $f57_ea = CmpEq %err EAGAIN
           $f57_ret = MaskOr $f57_ei $f57_ea
@@ -1508,7 +1583,7 @@ Block
           If $f57_fatal
             Return -34
           End
-          $f57_pr = Call 48(%fd, POLLOUT, %deadline)
+          $f57_pr = Call 55(%fd, POLLOUT, %deadline)
           $f57_pok = CmpEq $f57_pr 1
           $f57_pnok = MaskNot $f57_pok
           If $f57_pnok
@@ -1528,7 +1603,7 @@ End
 # Request body is already written in httpc.body[0..body_len).
 # Copies HTTP 2xx response body to json.src[0..resp_len).
 # Zeroizes httpc.scratch, httpc.tx, and tls.plain on every exit path.
-Func 58
+Func 65
 local %url_off = 0
 local %key_off = 1
 local %kind = 2
@@ -1562,8 +1637,11 @@ local %tv_arg = 29
 local %wchunk = 30
 local %eof_mode = 31
 local %eof_boff = 32
+local %mth = 33
+local %hn_off = 34
+local %hn_len = 35
 
-%url_len = Call 36(%url_off)
+%url_len = Call 43(%url_off)
 $f58_ul0 = CmpLt %url_len 8
 $f58_ul1 = CmpGt %url_len 510
 $f58_ulb = MaskOr $f58_ul0 $f58_ul1
@@ -1593,13 +1671,13 @@ If $f58_vbad
   Return %rc
 End
 
-%scheme = Call 43(0)
-%host_off = Call 43(8)
-%host_len = Call 43(16)
-%port = Call 43(24)
-%path_off = Call 43(32)
-%path_len = Call 43(40)
-%host_kind = Call 43(48)
+%scheme = Call 50(0)
+%host_off = Call 50(8)
+%host_len = Call 50(16)
+%port = Call 50(24)
+%path_off = Call 50(32)
+%path_len = Call 50(40)
+%host_kind = Call 50(48)
 
 $f58_hlb = CmpGt %host_len 254
 If $f58_hlb
@@ -1626,7 +1704,7 @@ $f58_hnul = Add OFF_HOST_NUL %host_len
 RegionStore u8x1 0 $f58_hnul $f58_z
 
 # Format port decimal string to ext.buf[OFF_PORT_NUL..] + NUL
-%plen = Call 55(%port, OFF_PORT_NUL)
+%plen = Call 62(%port, OFF_PORT_NUL)
 $f58_pnul = Add OFF_PORT_NUL %plen
 RegionStore u8x1 0 $f58_pnul $f58_z
 
@@ -1644,6 +1722,12 @@ If $f58_p_is1
   If $f58_p_sl
     %is_auto = 1
   End
+End
+# WAVE4: Qdrant kinds (>=6) always use a forced /collections/<col>/points/... path
+$f58_qk = CmpGt %kind 5
+If $f58_qk
+  %path_len = Call 75(%kind)
+  %is_auto = 2
 End
 $f58_auto = CmpEq %is_auto 1
 If $f58_auto
@@ -1720,7 +1804,7 @@ If $f58_auto
         End
         $f58_k2 = CmpEq %kind KIND_GEMINI_LLM
         If $f58_k2
-          $f58_ml = Call 36(CFG_LLM_MODEL)
+          $f58_ml = Call 43(CFG_LLM_MODEL)
           $f58_mh = CmpGt $f58_ml 0
           If $f58_mh
             %i = 0
@@ -1772,7 +1856,7 @@ If $f58_auto
             End
           End
         Else
-          $f58_eml = Call 36(CFG_EMB_MODEL)
+          $f58_eml = Call 43(CFG_EMB_MODEL)
           $f58_emh = CmpGt $f58_eml 0
           If $f58_emh
             %i = 0
@@ -1828,7 +1912,9 @@ If $f58_auto
     End
   End
 Else
-  # Copy caller path from scratch_a[path_off..+path_len)
+  # Copy caller path from scratch_a[path_off..+path_len) (not for Qdrant kinds: path already built)
+  $f58_nq0 = CmpLt %kind 6
+  If $f58_nq0
   $f58_pbig = CmpGt %path_len 2040
   If $f58_pbig
     Return -12
@@ -1846,6 +1932,7 @@ Else
       %i = Add %i 1
       Br 0
     End
+  End
   End
 End
 
@@ -1910,12 +1997,16 @@ If $f58_ndp
 End
 
 # DNS + SSRF audit + non-blocking connect
-%cto_ms = Call 38(CFG_CONN_TO)
+%cto_ms = Call 45(CFG_CONN_TO)
+$f58_qt0 = CmpGt %kind 5
+If $f58_qt0
+  %cto_ms = Call 45(CFG_QD_TO)
+End
 $f58_ctz = CmpLt %cto_ms 1
 If $f58_ctz
   %cto_ms = 10000
 End
-%fd = Call 56(%host_len, %plen, %cto_ms)
+%fd = Call 63(%host_len, %plen, %cto_ms)
 $f58_fbad = CmpLt %fd 0
 If $f58_fbad
   Return %fd
@@ -1958,10 +2049,15 @@ End
 
 $f58_pspan = Call httpc::span(0, %path_len)
 $f58_hspan = Call httpc::span(2048, %hh_len)
-%rc = Call httpc::req_begin(2, $f58_pspan, $f58_hspan)
+%mth = 2
+$f58_isput = CmpEq %kind KIND_QD_UPSERT
+If $f58_isput
+  %mth = 3
+End
+%rc = Call httpc::req_begin(%mth, $f58_pspan, $f58_hspan)
 $f58_rb1 = CmpLt %rc 0
 If $f58_rb1
-  _ = Call 50(4096)
+  _ = Call 57(4096)
   _ = FfiCall i64x1 a=8 b=%fd c=none d=none
   Return -26
 End
@@ -2012,22 +2108,30 @@ End
 _ = Call httpc::req_add_header(0, HDR_ACC_NAME.len, 256, HDR_CT_VAL.len)
 
 # Optional Auth header (Bearer for OpenAI/Ollama, x-goog-api-key for Gemini)
-%key_len = Call 36(%key_off)
+%key_len = Call 43(%key_off)
 $f58_kh = CmpGt %key_len 0
 $f58_kl = CmpLt %key_len 511
 $f58_kuse = MaskAnd $f58_kh $f58_kl
+%hn_off = HDR_GOOG_KEY.off
+%hn_len = HDR_GOOG_KEY.len
+$f58_isqd = CmpGt %kind 5
+If $f58_isqd
+  %hn_off = HDR_QD_KEY.off
+  %hn_len = HDR_QD_KEY.len
+End
 If $f58_kuse
   $f58_ig1 = CmpEq %kind KIND_GEMINI_LLM
   $f58_ig2 = CmpEq %kind KIND_GEMINI_EMB
-  $f58_isgem = MaskOr $f58_ig1 $f58_ig2
+  $f58_isgem0 = MaskOr $f58_ig1 $f58_ig2
+  $f58_isgem = MaskOr $f58_isgem0 $f58_isqd
   If $f58_isgem
     %i = 0
     Block
       Loop
-        $f58_l8 = CmpLt %i HDR_GOOG_KEY.len
+        $f58_l8 = CmpLt %i %hn_len
         $f58_d8 = MaskNot $f58_l8
         BrIf $f58_d8 1
-        $f58_s8 = Add HDR_GOOG_KEY.off %i
+        $f58_s8 = Add %hn_off %i
         $f58_b8 = ConstDataLoad u8x1 0 $f58_s8
         RegionStore u8x1 4 %i $f58_b8
         %i = Add %i 1
@@ -2049,10 +2153,10 @@ If $f58_kuse
         Br 0
       End
     End
-    $f58_ah1 = Call httpc::req_add_header(0, HDR_GOOG_KEY.len, 256, %key_len)
+    $f58_ah1 = Call httpc::req_add_header(0, %hn_len, 256, %key_len)
     $f58_ah1b = CmpLt $f58_ah1 0
     If $f58_ah1b
-      _ = Call 50(4096)
+      _ = Call 57(4096)
       _ = FfiCall i64x1 a=8 b=%fd c=none d=none
       Return -27
     End
@@ -2104,7 +2208,7 @@ If $f58_kuse
     $f58_ah2 = Call httpc::req_add_header(0, HDR_AUTH_NAME.len, 256, $f58_bvlen)
     $f58_ah2b = CmpLt $f58_ah2 0
     If $f58_ah2b
-      _ = Call 50(4096)
+      _ = Call 57(4096)
       _ = FfiCall i64x1 a=8 b=%fd c=none d=none
       Return -27
     End
@@ -2113,17 +2217,21 @@ End
 
 %tx_len = Call httpc::req_finish(0, %body_len, 0)
 # Immediately zeroize httpc.scratch (contains API key)
-_ = Call 50(4096)
+_ = Call 57(4096)
 
 $f58_txb = CmpLt %tx_len 1
 If $f58_txb
-  _ = Call 49(4096)
+  _ = Call 56(4096)
   _ = FfiCall i64x1 a=8 b=%fd c=none d=none
   Return -27
 End
 
 # Compute monotonic deadline for read_timeout_ms
-%rto_ms = Call 38(CFG_READ_TO)
+%rto_ms = Call 45(CFG_READ_TO)
+$f58_qt1 = CmpGt %kind 5
+If $f58_qt1
+  %rto_ms = Call 45(CFG_QD_TO)
+End
 $f58_rtz = CmpLt %rto_ms 1
 If $f58_rtz
   %rto_ms = 30000
@@ -2159,7 +2267,7 @@ If $f58_plain_http
       If $f58_sgt
         %sent = Add %sent $f58_sn
       Else
-        %err = Call 47()
+        %err = Call 54()
         $f58_ei = CmpEq %err EINTR
         $f58_ea = CmpEq %err EAGAIN
         $f58_ret = MaskOr $f58_ei $f58_ea
@@ -2168,7 +2276,7 @@ If $f58_plain_http
           %rc = -28
           Br 3
         End
-        $f58_pr = Call 48(%fd, POLLOUT, %deadline)
+        $f58_pr = Call 55(%fd, POLLOUT, %deadline)
         $f58_pok = CmpEq $f58_pr 1
         $f58_pnok = MaskNot $f58_pok
         If $f58_pnok
@@ -2180,7 +2288,7 @@ If $f58_plain_http
     End
   End
   # Immediately zeroize httpc.tx regardless of send outcome
-  _ = Call 49(%tx_len)
+  _ = Call 56(%tx_len)
   $f58_sfail = CmpLt %rc 0
   If $f58_sfail
     _ = FfiCall i64x1 a=8 b=%fd c=none d=none
@@ -2190,7 +2298,7 @@ If $f58_plain_http
   # ---- Plain HTTP/1.1 recv ----
   Block
     Loop
-      $f58_pr2 = Call 48(%fd, POLLIN, %deadline)
+      $f58_pr2 = Call 55(%fd, POLLIN, %deadline)
       $f58_p2ok = CmpEq $f58_pr2 1
       $f58_p2nok = MaskNot $f58_p2ok
       If $f58_p2nok
@@ -2274,7 +2382,7 @@ If $f58_plain_http
           End
           Br 3
         End
-        %err = Call 47()
+        %err = Call 54()
         $f58_ei2 = CmpEq %err EINTR
         $f58_ea2 = CmpEq %err EAGAIN
         $f58_ret2 = MaskOr $f58_ei2 $f58_ea2
@@ -2299,7 +2407,7 @@ Else
   %plain_used = 0
   %rc = 0
 
-  $f58_tv = Call 38(CFG_TLS_VER)
+  $f58_tv = Call 45(CFG_TLS_VER)
   %tv_arg = 1
   $f58_tv0 = CmpEq $f58_tv 0
   If $f58_tv0
@@ -2308,13 +2416,13 @@ Else
   %ctx_id = Call tls::ctx_client_new(%tv_arg)
   $f58_cbad = CmpLt %ctx_id 0
   If $f58_cbad
-    _ = Call 49(%tx_len)
+    _ = Call 56(%tx_len)
     _ = FfiCall i64x1 a=8 b=%fd c=none d=none
     Return -30
   End
 
   # Optional custom CA file from CFG_CA_FILE
-  $f58_cal = Call 36(CFG_CA_FILE)
+  $f58_cal = Call 43(CFG_CA_FILE)
   $f58_cah = CmpGt $f58_cal 0
   If $f58_cah
     %i = 0
@@ -2334,7 +2442,7 @@ Else
     $f58_carc = Call tls::ctx_load_ca_file(%ctx_id, 0, $f58_cal)
     $f58_cab = CmpLt $f58_carc 0
     If $f58_cab
-      _ = Call 49(%tx_len)
+      _ = Call 56(%tx_len)
       _ = Call tls::ctx_free(%ctx_id)
       _ = FfiCall i64x1 a=8 b=%fd c=none d=none
       Return -31
@@ -2358,7 +2466,7 @@ Else
   %sess_id = Call tls::session_new(%ctx_id, 0, 0, %host_len)
   $f58_sbad = CmpLt %sess_id 0
   If $f58_sbad
-    _ = Call 49(%tx_len)
+    _ = Call 56(%tx_len)
     _ = Call tls::ctx_free(%ctx_id)
     _ = FfiCall i64x1 a=8 b=%fd c=none d=none
     Return -32
@@ -2368,7 +2476,7 @@ Else
   Block
     Loop
       $f58_hs_rc = Call tls::handshake_step(%sess_id)
-      $f58_dr = Call 57(%fd, %sess_id, %deadline)
+      $f58_dr = Call 64(%fd, %sess_id, %deadline)
       $f58_drb = CmpLt $f58_dr 0
       If $f58_drb
         %rc = $f58_dr
@@ -2385,7 +2493,7 @@ Else
         Br 2
       End
       # WANT_READ -> poll and feed ciphertext
-      $f58_hp_rc = Call 48(%fd, POLLIN, %deadline)
+      $f58_hp_rc = Call 55(%fd, POLLIN, %deadline)
       $f58_hpok = CmpEq $f58_hp_rc 1
       $f58_hpnok = MaskNot $f58_hpok
       If $f58_hpnok
@@ -2412,7 +2520,7 @@ Else
           %rc = -36
           Br 3
         End
-        %err = Call 47()
+        %err = Call 54()
         $f58_hei = CmpEq %err EINTR
         $f58_hea = CmpEq %err EAGAIN
         $f58_hret = MaskOr $f58_hei $f58_hea
@@ -2459,7 +2567,7 @@ Else
           End
         End
         $f58_wn = Call tls::write_plain(%sess_id, 0, %wchunk)
-        $f58_wdr = Call 57(%fd, %sess_id, %deadline)
+        $f58_wdr = Call 64(%fd, %sess_id, %deadline)
         $f58_wdrb = CmpLt $f58_wdr 0
         If $f58_wdrb
           %rc = $f58_wdr
@@ -2477,8 +2585,8 @@ Else
   End
 
   # IMMEDIATELY zeroize httpc.tx AND tls.plain (contains API key!) before reading response
-  _ = Call 49(%tx_len)
-  _ = Call 51(%plain_used)
+  _ = Call 56(%tx_len)
+  _ = Call 58(%plain_used)
 
   # TLS Read HTTP response
   $f58_wrok = CmpEq %rc 0
@@ -2576,13 +2684,13 @@ Else
             Br 3
           End
           # WANT_IO: drain any pending TLS records, then recv ciphertext
-          $f58_rdr = Call 57(%fd, %sess_id, %deadline)
+          $f58_rdr = Call 64(%fd, %sess_id, %deadline)
           $f58_rdrb = CmpLt $f58_rdr 0
           If $f58_rdrb
             %rc = $f58_rdr
             Br 3
           End
-          $f58_rp = Call 48(%fd, POLLIN, %deadline)
+          $f58_rp = Call 55(%fd, POLLIN, %deadline)
           $f58_rpok = CmpEq $f58_rp 1
           $f58_rpnok = MaskNot $f58_rpok
           If $f58_rpnok
@@ -2620,7 +2728,7 @@ Else
               End
               Br 4
             End
-            %err = Call 47()
+            %err = Call 54()
             $f58_rei = CmpEq %err EINTR
             $f58_rea = CmpEq %err EAGAIN
             $f58_rret = MaskOr $f58_rei $f58_rea
@@ -2637,7 +2745,7 @@ Else
   End
 
   # ALWAYS cleanup TLS resources & wipe tls.plain + close fd
-  _ = Call 51(TLS_CHUNK)
+  _ = Call 58(TLS_CHUNK)
   _ = Call tls::shutdown(%sess_id)
   _ = Call tls::session_free(%sess_id)
   _ = Call tls::ctx_free(%ctx_id)
@@ -2723,7 +2831,7 @@ End
 # Func 59: fetch_entity_context_sql(ent_off, ent_len) -> 0
 # Reads current_summary (stmt 40) into ext.buf[OFF_CTX_SUMMARY..] and up to 20 active
 # memories (stmt 41) into ext.buf[OFF_CTX_MEMS..]. Always finalizes stmt 40 and 41.
-Func 59
+Func 66
 local %eoff = 0
 local %elen = 1
 local %i = 2
@@ -2736,8 +2844,8 @@ local %tlen = 8
 local %flen = 9
 local %nlen = 10
 
-_ = Call 40(OFF_CUR_SUM_LEN, 0)
-_ = Call 40(OFF_CUR_MEMS_LEN, 0)
+_ = Call 47(OFF_CUR_SUM_LEN, 0)
+_ = Call 47(OFF_CUR_MEMS_LEN, 0)
 
 $f59_hl = RegionLen 18
 $f59_h0 = CmpLt $f59_hl 42
@@ -2818,7 +2926,7 @@ If $f59_p1ok
           Br 0
         End
       End
-      _ = Call 40(OFF_CUR_SUM_LEN, %slen)
+      _ = Call 47(OFF_CUR_SUM_LEN, %slen)
     End
   End
   _ = Call sqlitx::finalize(STMT_EXT_SUM)
@@ -2868,7 +2976,7 @@ If $f59_p2ok
       BrIf $f59_nr2 1
 
       %mid = Call sqlitx::column_int64(STMT_EXT_MEMS, 0)
-      %nlen = Call 55(%mid, OFF_NUM_TMP)
+      %nlen = Call 62(%mid, OFF_NUM_TMP)
       # Append "- [id=" + id + "|tier=" + tier + "] " + fact_text + "\n" (cap 48000B)
       $f59_mfull = CmpGt %mlen 44000
       If $f59_mfull
@@ -2988,7 +3096,7 @@ If $f59_p2ok
       Br 0
     End
   End
-  _ = Call 40(OFF_CUR_MEMS_LEN, %mlen)
+  _ = Call 47(OFF_CUR_MEMS_LEN, %mlen)
   _ = Call sqlitx::finalize(STMT_EXT_MEMS)
 End
 
@@ -2996,7 +3104,7 @@ Return 0
 End
 
 # Func 60: pkt_ensure(need) -> 0 ok | -1 overflow
-Func 60
+Func 67
 local %need = 0
 local %cur = 1
 $f60_ov = CmpGt %need WRITER_PKT_CAP
@@ -3025,16 +3133,16 @@ _ = Call json::init()
 _ = Call httpc::set_max_body(MAX_BODY_CAP)
 
 # Write Frozen Config Block defaults in ext.buf[0..80)
-_ = Call 40(CFG_LLM_PROV, 0)
-_ = Call 40(CFG_EMB_PROV, 0)
-_ = Call 40(CFG_EMB_CODEC, 1)
-_ = Call 40(CFG_CONN_TO, 10000)
-_ = Call 40(CFG_READ_TO, 30000)
-_ = Call 40(CFG_DEB_MS, 30000)
-_ = Call 40(CFG_DEB_MAX, 6)
-_ = Call 40(CFG_TLS_VER, 1)
-_ = Call 40(CFG_TEN_MODE, 0)
-_ = Call 40(CFG_TEN_POOL, 16)
+_ = Call 47(CFG_LLM_PROV, 0)
+_ = Call 47(CFG_EMB_PROV, 0)
+_ = Call 47(CFG_EMB_CODEC, 1)
+_ = Call 47(CFG_CONN_TO, 10000)
+_ = Call 47(CFG_READ_TO, 30000)
+_ = Call 47(CFG_DEB_MS, 30000)
+_ = Call 47(CFG_DEB_MAX, 6)
+_ = Call 47(CFG_TLS_VER, 1)
+_ = Call 47(CFG_TEN_MODE, 0)
+_ = Call 47(CFG_TEN_POOL, 16)
 Return 0
 End
 
@@ -3053,7 +3161,7 @@ local %i = 9
 local %resp_len = 10
 local %dim = 11
 
-%prov = Call 38(CFG_EMB_PROV)
+%prov = Call 45(CFG_EMB_PROV)
 $f62_p0 = CmpLt %prov 1
 $f62_p3 = CmpGt %prov 3
 $f62_pbad = MaskOr $f62_p0 $f62_p3
@@ -3073,14 +3181,14 @@ If $f62_nb
 End
 
 %wp = 0
-%mlen = Call 36(CFG_EMB_MODEL)
+%mlen = Call 43(CFG_EMB_MODEL)
 $f62_is_gem = CmpEq %prov 3
 If $f62_is_gem
   # Gemini: {"content":{"parts":[{"text":"<escaped>"}]}}
   %kind = KIND_GEMINI_EMB
-  %wp = Call 52(%wp, J_GEM_EMB_0.off, J_GEM_EMB_0.len)
-  %wp = Call 53(%wp, %aoff, %tlen)
-  %wp = Call 52(%wp, J_GEM_EMB_1.off, J_GEM_EMB_1.len)
+  %wp = Call 59(%wp, J_GEM_EMB_0.off, J_GEM_EMB_0.len)
+  %wp = Call 60(%wp, %aoff, %tlen)
+  %wp = Call 59(%wp, J_GEM_EMB_1.off, J_GEM_EMB_1.len)
 Else
   # Ollama (1) or OpenAI/TEI (2): {"model":"<m>","input|prompt":"<escaped>"}
   %use_input = 1
@@ -3089,7 +3197,7 @@ Else
     %kind = KIND_OLLAMA_EMB
     %use_input = 0
     # Check if embed_url path (before '?') ends with "/api/embed" (10 bytes)
-    %ulen = Call 36(CFG_EMB_URL)
+    %ulen = Call 43(CFG_EMB_URL)
     %uend = %ulen
     %i = 0
     Block
@@ -3141,17 +3249,17 @@ Else
     %kind = KIND_OPENAI_EMB
   End
 
-  %wp = Call 52(%wp, J_MODEL_PFX.off, J_MODEL_PFX.len)
+  %wp = Call 59(%wp, J_MODEL_PFX.off, J_MODEL_PFX.len)
   $f62_mo = Add CFG_EMB_MODEL 2
-  %wp = Call 54(%wp, $f62_mo, %mlen)
+  %wp = Call 61(%wp, $f62_mo, %mlen)
   $f62_ui1 = CmpEq %use_input 1
   If $f62_ui1
-    %wp = Call 52(%wp, J_INPUT_KEY.off, J_INPUT_KEY.len)
+    %wp = Call 59(%wp, J_INPUT_KEY.off, J_INPUT_KEY.len)
   Else
-    %wp = Call 52(%wp, J_PROMPT_KEY.off, J_PROMPT_KEY.len)
+    %wp = Call 59(%wp, J_PROMPT_KEY.off, J_PROMPT_KEY.len)
   End
-  %wp = Call 53(%wp, %aoff, %tlen)
-  %wp = Call 52(%wp, J_OBJ_END.off, J_OBJ_END.len)
+  %wp = Call 60(%wp, %aoff, %tlen)
+  %wp = Call 59(%wp, J_OBJ_END.off, J_OBJ_END.len)
 End
 
 $f62_wbad = CmpLt %wp 1
@@ -3159,7 +3267,7 @@ If $f62_wbad
   Return -13
 End
 
-%resp_len = Call 58(CFG_EMB_URL, CFG_EMB_KEY, %kind, %wp)
+%resp_len = Call 65(CFG_EMB_URL, CFG_EMB_KEY, %kind, %wp)
 $f62_rbad = CmpLt %resp_len 2
 If $f62_rbad
   Return %resp_len
@@ -3251,22 +3359,22 @@ local %str_len = 33
 local %lkind = 34
 
 # Reset counters at frozen [8192..8224) and mirror [4096..4128)
-_ = Call 40(OFF_STATS_FROZEN, 0)
+_ = Call 47(OFF_STATS_FROZEN, 0)
 $f64_s8 = Add OFF_STATS_FROZEN 8
-_ = Call 40($f64_s8, 0)
+_ = Call 47($f64_s8, 0)
 $f64_s16 = Add OFF_STATS_FROZEN 16
-_ = Call 40($f64_s16, 0)
+_ = Call 47($f64_s16, 0)
 $f64_s24 = Add OFF_STATS_FROZEN 24
-_ = Call 40($f64_s24, 0)
-_ = Call 40(OFF_STATS_MIRROR, 0)
+_ = Call 47($f64_s24, 0)
+_ = Call 47(OFF_STATS_MIRROR, 0)
 $f64_m8 = Add OFF_STATS_MIRROR 8
-_ = Call 40($f64_m8, 0)
+_ = Call 47($f64_m8, 0)
 $f64_m16 = Add OFF_STATS_MIRROR 16
-_ = Call 40($f64_m16, 0)
+_ = Call 47($f64_m16, 0)
 $f64_m24 = Add OFF_STATS_MIRROR 24
-_ = Call 40($f64_m24, 0)
+_ = Call 47($f64_m24, 0)
 
-%llm_prov = Call 38(CFG_LLM_PROV)
+%llm_prov = Call 45(CFG_LLM_PROV)
 $f64_no_llm = CmpEq %llm_prov 0
 If $f64_no_llm
   Return 0
@@ -3290,21 +3398,21 @@ If $f64_bb
 End
 
 $f64_o16 = Add %boff 16
-%now_sec = Call 38($f64_o16)
+%now_sec = Call 45($f64_o16)
 $f64_o92 = Add %boff 92
-%ent_len = Call 36($f64_o92)
+%ent_len = Call 43($f64_o92)
 %ent_off = Add %boff 94
 $f64_o350 = Add %boff 350
-%sess_len = Call 36($f64_o350)
+%sess_len = Call 43($f64_o350)
 %sess_off = Add %boff 352
 $f64_o608 = Add %boff 608
-%src_len = Call 36($f64_o608)
+%src_len = Call 43($f64_o608)
 %src_off = Add %boff 610
 $f64_o674 = Add %boff 674
-%ref_len = Call 36($f64_o674)
+%ref_len = Call 43($f64_o674)
 %ref_off = Add %boff 676
 $f64_o740 = Add %boff 740
-%txt_len = Call 37($f64_o740)
+%txt_len = Call 44($f64_o740)
 %txt_off = Add %boff 744
 
 $f64_el0 = CmpLt %ent_len 1
@@ -3326,49 +3434,49 @@ If $f64_hbad
 End
 
 # Fetch current_summary & up to 20 active memories via sqlitx (stmts 40 & 41, finalized)
-_ = Call 59(%ent_off, %ent_len)
-$f64_csum_len = Call 38(OFF_CUR_SUM_LEN)
-$f64_cmem_len = Call 38(OFF_CUR_MEMS_LEN)
+_ = Call 66(%ent_off, %ent_len)
+$f64_csum_len = Call 45(OFF_CUR_SUM_LEN)
+$f64_cmem_len = Call 45(OFF_CUR_MEMS_LEN)
 
 # Build 1-call 3-in-1 LLM JSON request in httpc.body[0..wp)
 %wp = 0
 $f64_is_oai = CmpEq %llm_prov 1
 If $f64_is_oai
-  %wp = Call 52(%wp, J_OAI_LLM_0.off, J_OAI_LLM_0.len)
-  $f64_mlen = Call 36(CFG_LLM_MODEL)
+  %wp = Call 59(%wp, J_OAI_LLM_0.off, J_OAI_LLM_0.len)
+  $f64_mlen = Call 43(CFG_LLM_MODEL)
   $f64_moff = Add CFG_LLM_MODEL 2
-  %wp = Call 54(%wp, $f64_moff, $f64_mlen)
-  %wp = Call 52(%wp, J_OAI_LLM_1.off, J_OAI_LLM_1.len)
-  %wp = Call 52(%wp, SYS_PROMPT.off, SYS_PROMPT.len)
-  %wp = Call 52(%wp, J_OAI_LLM_2.off, J_OAI_LLM_2.len)
+  %wp = Call 61(%wp, $f64_moff, $f64_mlen)
+  %wp = Call 59(%wp, J_OAI_LLM_1.off, J_OAI_LLM_1.len)
+  %wp = Call 59(%wp, SYS_PROMPT.off, SYS_PROMPT.len)
+  %wp = Call 59(%wp, J_OAI_LLM_2.off, J_OAI_LLM_2.len)
 Else
-  %wp = Call 52(%wp, J_GEM_LLM_0.off, J_GEM_LLM_0.len)
-  %wp = Call 52(%wp, SYS_PROMPT.off, SYS_PROMPT.len)
-  %wp = Call 52(%wp, J_GEM_LLM_1.off, J_GEM_LLM_1.len)
+  %wp = Call 59(%wp, J_GEM_LLM_0.off, J_GEM_LLM_0.len)
+  %wp = Call 59(%wp, SYS_PROMPT.off, SYS_PROMPT.len)
+  %wp = Call 59(%wp, J_GEM_LLM_1.off, J_GEM_LLM_1.len)
 End
 
 # User prompt content (JSON-escaped): summary + active memories + batch messages
-%wp = Call 52(%wp, P_HDR_SUM.off, P_HDR_SUM.len)
+%wp = Call 59(%wp, P_HDR_SUM.off, P_HDR_SUM.len)
 $f64_hcs = CmpGt $f64_csum_len 0
 If $f64_hcs
-  %wp = Call 54(%wp, OFF_CTX_SUMMARY, $f64_csum_len)
+  %wp = Call 61(%wp, OFF_CTX_SUMMARY, $f64_csum_len)
 Else
-  %wp = Call 52(%wp, P_NONE.off, P_NONE.len)
+  %wp = Call 59(%wp, P_NONE.off, P_NONE.len)
 End
-%wp = Call 52(%wp, P_HDR_MEMS.off, P_HDR_MEMS.len)
+%wp = Call 59(%wp, P_HDR_MEMS.off, P_HDR_MEMS.len)
 $f64_hcm = CmpGt $f64_cmem_len 0
 If $f64_hcm
-  %wp = Call 54(%wp, OFF_CTX_MEMS, $f64_cmem_len)
+  %wp = Call 61(%wp, OFF_CTX_MEMS, $f64_cmem_len)
 Else
-  %wp = Call 52(%wp, P_NONE.off, P_NONE.len)
+  %wp = Call 59(%wp, P_NONE.off, P_NONE.len)
 End
-%wp = Call 52(%wp, P_HDR_MSGS.off, P_HDR_MSGS.len)
-%wp = Call 54(%wp, %txt_off, %txt_len)
+%wp = Call 59(%wp, P_HDR_MSGS.off, P_HDR_MSGS.len)
+%wp = Call 61(%wp, %txt_off, %txt_len)
 
 If $f64_is_oai
-  %wp = Call 52(%wp, J_OAI_LLM_3.off, J_OAI_LLM_3.len)
+  %wp = Call 59(%wp, J_OAI_LLM_3.off, J_OAI_LLM_3.len)
 Else
-  %wp = Call 52(%wp, J_GEM_LLM_2.off, J_GEM_LLM_2.len)
+  %wp = Call 59(%wp, J_GEM_LLM_2.off, J_GEM_LLM_2.len)
 End
 
 $f64_wpb = CmpLt %wp 1
@@ -3380,7 +3488,7 @@ End
 If $f64_is_oai
   %lkind = KIND_OPENAI_LLM
 End
-%resp_len = Call 58(CFG_LLM_URL, CFG_LLM_KEY, %lkind, %wp)
+%resp_len = Call 65(CFG_LLM_URL, CFG_LLM_KEY, %lkind, %wp)
 $f64_rbad = CmpLt %resp_len 2
 If $f64_rbad
   Return %resp_len
@@ -3393,25 +3501,25 @@ If $f64_pbad
   Return -50
 End
 
-%kept = Call 43(PARSED_B_OFF)
+%kept = Call 50(PARSED_B_OFF)
 $f64_pb8 = Add PARSED_B_OFF 8
-%pii_f = Call 43($f64_pb8)
+%pii_f = Call 50($f64_pb8)
 $f64_pb16 = Add PARSED_B_OFF 16
-%has_sum = Call 43($f64_pb16)
+%has_sum = Call 50($f64_pb16)
 $f64_pb24 = Add PARSED_B_OFF 24
-%pii_s = Call 43($f64_pb24)
+%pii_s = Call 50($f64_pb24)
 $f64_pb32 = Add PARSED_B_OFF 32
-%sum_len = Call 42($f64_pb32)
+%sum_len = Call 49($f64_pb32)
 
 # Write 4 LE i64 counters to frozen ext.buf[8192..8224) and mirror ext.buf[4096..4128)
-_ = Call 40(OFF_STATS_FROZEN, %kept)
-_ = Call 40($f64_s8, %pii_f)
-_ = Call 40($f64_s16, %has_sum)
-_ = Call 40($f64_s24, %pii_s)
-_ = Call 40(OFF_STATS_MIRROR, %kept)
-_ = Call 40($f64_m8, %pii_f)
-_ = Call 40($f64_m16, %has_sum)
-_ = Call 40($f64_m24, %pii_s)
+_ = Call 47(OFF_STATS_FROZEN, %kept)
+_ = Call 47($f64_s8, %pii_f)
+_ = Call 47($f64_s16, %has_sum)
+_ = Call 47($f64_s24, %pii_s)
+_ = Call 47(OFF_STATS_MIRROR, %kept)
+_ = Call 47($f64_m8, %pii_f)
+_ = Call 47($f64_m16, %has_sum)
+_ = Call 47($f64_m24, %pii_s)
 
 # Nothing clean -> return 0
 $f64_zk = CmpEq %kept 0
@@ -3422,30 +3530,30 @@ If $f64_nothing
 End
 
 # Pack bitemporal::exec_ingest payload at srv.writer_pkt[96..)
-%emb_prov = Call 38(CFG_EMB_PROV)
-%emb_codec = Call 38(CFG_EMB_CODEC)
+%emb_prov = Call 45(CFG_EMB_PROV)
+%emb_codec = Call 45(CFG_EMB_CODEC)
 $f64_ec_lo = CmpLt %emb_codec 1
 $f64_ec_hi = CmpGt %emb_codec 3
 $f64_ec_bad = MaskOr $f64_ec_lo $f64_ec_hi
 If $f64_ec_bad
   %emb_codec = 1
 End
-%em_len = Call 36(CFG_EMB_MODEL)
+%em_len = Call 43(CFG_EMB_MODEL)
 
 %pwp = WRITER_PAYLOAD_OFF
 $f64_hneed = Add %pwp 1024
-$f64_pe0 = Call 60($f64_hneed)
+$f64_pe0 = Call 67($f64_hneed)
 $f64_pe0b = CmpLt $f64_pe0 0
 If $f64_pe0b
   Return -52
 End
 
 # now_sec (i64 LE)
-_ = Call 46(%pwp, %now_sec)
+_ = Call 53(%pwp, %now_sec)
 %pwp = Add %pwp 8
 
 # entity_id (u16 + B)
-_ = Call 44(%pwp, %ent_len)
+_ = Call 51(%pwp, %ent_len)
 %pwp = Add %pwp 2
 %i = 0
 Block
@@ -3463,7 +3571,7 @@ Block
 End
 
 # session_id (u16 + B)
-_ = Call 44(%pwp, %sess_len)
+_ = Call 51(%pwp, %sess_len)
 %pwp = Add %pwp 2
 %i = 0
 Block
@@ -3481,7 +3589,7 @@ Block
 End
 
 # source_type (u16 + B)
-_ = Call 44(%pwp, %src_len)
+_ = Call 51(%pwp, %src_len)
 %pwp = Add %pwp 2
 %i = 0
 Block
@@ -3499,7 +3607,7 @@ Block
 End
 
 # reference_time (u16 + B)
-_ = Call 44(%pwp, %ref_len)
+_ = Call 51(%pwp, %ref_len)
 %pwp = Add %pwp 2
 %i = 0
 Block
@@ -3517,7 +3625,7 @@ Block
 End
 
 # raw_content_len = 0 (u32 LE)
-_ = Call 45(%pwp, 0)
+_ = Call 52(%pwp, 0)
 %pwp = Add %pwp 4
 
 # has_summary (u8) + optional entity_type(u16=0) + summary_text(u32+B)
@@ -3530,15 +3638,15 @@ $f64_hs1 = CmpEq %has_sum 1
 If $f64_hs1
   $f64_sneed = Add %pwp 16
   $f64_sneed2 = Add $f64_sneed %sum_len
-  $f64_pes = Call 60($f64_sneed2)
+  $f64_pes = Call 67($f64_sneed2)
   $f64_pesb = CmpLt $f64_pes 0
   If $f64_pesb
     Return -52
   End
   # entity_type len = 0 (default "customer")
-  _ = Call 44(%pwp, 0)
+  _ = Call 51(%pwp, 0)
   %pwp = Add %pwp 2
-  _ = Call 45(%pwp, %sum_len)
+  _ = Call 52(%pwp, %sum_len)
   %pwp = Add %pwp 4
   %i = 0
   Block
@@ -3558,12 +3666,12 @@ End
 
 # n_facts (u16 LE)
 $f64_nfneed = Add %pwp 2
-$f64_penf = Call 60($f64_nfneed)
+$f64_penf = Call 67($f64_nfneed)
 $f64_penfb = CmpLt $f64_penf 0
 If $f64_penfb
   Return -52
 End
-_ = Call 44(%pwp, %kept)
+_ = Call 51(%pwp, %kept)
 %pwp = Add %pwp 2
 
 # Loop over kept_facts in nep.scratch_b[rp..)
@@ -3579,14 +3687,14 @@ Block
     %rp = Add %rp 1
     $f64_tr = RegionLoad u8x1 15 %rp
     %rp = Add %rp 1
-    $f64_sup = Call 43(%rp)
+    $f64_sup = Call 50(%rp)
     %rp = Add %rp 8
-    %flen = Call 42(%rp)
+    %flen = Call 49(%rp)
     %rp = Add %rp 4
 
     $f64_fneed = Add %pwp 32
     $f64_fneed2 = Add $f64_fneed %flen
-    $f64_pef = Call 60($f64_fneed2)
+    $f64_pef = Call 67($f64_fneed2)
     $f64_pefb = CmpLt $f64_pef 0
     If $f64_pefb
       Return -52
@@ -3596,9 +3704,9 @@ Block
     %pwp = Add %pwp 1
     RegionStore u8x1 22 %pwp $f64_tr
     %pwp = Add %pwp 1
-    _ = Call 46(%pwp, $f64_sup)
+    _ = Call 53(%pwp, $f64_sup)
     %pwp = Add %pwp 8
-    _ = Call 45(%pwp, %flen)
+    _ = Call 52(%pwp, %flen)
     %pwp = Add %pwp 4
 
     # Copy fact_bytes to BOTH srv.writer_pkt AND nep.scratch_a[0..flen) (for embedding)
@@ -3619,16 +3727,16 @@ Block
     End
 
     # valid_from (u16 + B)
-    %vflen = Call 41(%rp)
+    %vflen = Call 48(%rp)
     %rp = Add %rp 2
     $f64_vfn = Add %pwp 2
     $f64_vfn2 = Add $f64_vfn %vflen
-    $f64_pev = Call 60($f64_vfn2)
+    $f64_pev = Call 67($f64_vfn2)
     $f64_pevb = CmpLt $f64_pev 0
     If $f64_pevb
       Return -52
     End
-    _ = Call 44(%pwp, %vflen)
+    _ = Call 51(%pwp, %vflen)
     %pwp = Add %pwp 2
     %i = 0
     Block
@@ -3665,12 +3773,12 @@ Block
       $f64_bn0 = Add %pwp 6
       $f64_bn1 = Add $f64_bn0 %blob_len
       $f64_bn2 = Add $f64_bn1 %em_len
-      $f64_peb = Call 60($f64_bn2)
+      $f64_peb = Call 67($f64_bn2)
       $f64_pebb = CmpLt $f64_peb 0
       If $f64_pebb
         Return -52
       End
-      _ = Call 45(%pwp, %blob_len)
+      _ = Call 52(%pwp, %blob_len)
       %pwp = Add %pwp 4
       %i = 0
       Block
@@ -3685,7 +3793,7 @@ Block
           Br 0
         End
       End
-      _ = Call 44(%pwp, %em_len)
+      _ = Call 51(%pwp, %em_len)
       %pwp = Add %pwp 2
       %i = 0
       Block
@@ -3704,27 +3812,27 @@ Block
       End
     Else
       $f64_bnz = Add %pwp 6
-      $f64_pebz = Call 60($f64_bnz)
+      $f64_pebz = Call 67($f64_bnz)
       $f64_pebzb = CmpLt $f64_pebz 0
       If $f64_pebzb
         Return -52
       End
-      _ = Call 45(%pwp, 0)
+      _ = Call 52(%pwp, 0)
       %pwp = Add %pwp 4
-      _ = Call 44(%pwp, 0)
+      _ = Call 51(%pwp, 0)
       %pwp = Add %pwp 2
     End
 
     # n_edges (u16) + edges (u16+subj, u16+pred, u16+obj)
-    %n_edges = Call 41(%rp)
+    %n_edges = Call 48(%rp)
     %rp = Add %rp 2
     $f64_nen = Add %pwp 2
-    $f64_pene = Call 60($f64_nen)
+    $f64_pene = Call 67($f64_nen)
     $f64_peneb = CmpLt $f64_pene 0
     If $f64_peneb
       Return -52
     End
-    _ = Call 44(%pwp, %n_edges)
+    _ = Call 51(%pwp, %n_edges)
     %pwp = Add %pwp 2
 
     %ei = 0
@@ -3735,16 +3843,16 @@ Block
         BrIf $f64_edn 1
 
         # Copy 3 u16-prefixed strings (subject, predicate, object)
-        %str_len = Call 41(%rp)
+        %str_len = Call 48(%rp)
         %rp = Add %rp 2
         $f64_e1n = Add %pwp 2
         $f64_e1n2 = Add $f64_e1n %str_len
-        $f64_pee1 = Call 60($f64_e1n2)
+        $f64_pee1 = Call 67($f64_e1n2)
         $f64_pee1b = CmpLt $f64_pee1 0
         If $f64_pee1b
           Return -52
         End
-        _ = Call 44(%pwp, %str_len)
+        _ = Call 51(%pwp, %str_len)
         %pwp = Add %pwp 2
         %i = 0
         Block
@@ -3761,16 +3869,16 @@ Block
           End
         End
 
-        %str_len = Call 41(%rp)
+        %str_len = Call 48(%rp)
         %rp = Add %rp 2
         $f64_e2n = Add %pwp 2
         $f64_e2n2 = Add $f64_e2n %str_len
-        $f64_pee2 = Call 60($f64_e2n2)
+        $f64_pee2 = Call 67($f64_e2n2)
         $f64_pee2b = CmpLt $f64_pee2 0
         If $f64_pee2b
           Return -52
         End
-        _ = Call 44(%pwp, %str_len)
+        _ = Call 51(%pwp, %str_len)
         %pwp = Add %pwp 2
         %i = 0
         Block
@@ -3787,16 +3895,16 @@ Block
           End
         End
 
-        %str_len = Call 41(%rp)
+        %str_len = Call 48(%rp)
         %rp = Add %rp 2
         $f64_e3n = Add %pwp 2
         $f64_e3n2 = Add $f64_e3n %str_len
-        $f64_pee3 = Call 60($f64_e3n2)
+        $f64_pee3 = Call 67($f64_e3n2)
         $f64_pee3b = CmpLt $f64_pee3 0
         If $f64_pee3b
           Return -52
         End
-        _ = Call 44(%pwp, %str_len)
+        _ = Call 51(%pwp, %str_len)
         %pwp = Add %pwp 2
         %i = 0
         Block
@@ -3859,8 +3967,10 @@ $f65_db = CmpLt %dim 1
 If $f65_db
   Return %dim
 End
+# WAVE4: remember the embedding dimension for the optional Qdrant mirror (best effort)
+_ = Call 47(OFF_QD_DIM, %dim)
 
-%codec = Call 38(CFG_EMB_CODEC)
+%codec = Call 45(CFG_EMB_CODEC)
 $f65_c0 = CmpLt %codec 1
 $f65_c1 = CmpGt %codec 3
 $f65_cb = MaskOr $f65_c0 $f65_c1
@@ -3874,12 +3984,12 @@ If $f65_bb
   Return -51
 End
 
-%em_len = Call 36(CFG_EMB_MODEL)
+%em_len = Call 43(CFG_EMB_MODEL)
 $f65_need0 = Add WRITER_PAYLOAD_OFF 16
 $f65_need1 = Add $f65_need0 %ent_len
 $f65_need2 = Add $f65_need1 %blob_len
 $f65_need3 = Add $f65_need2 %em_len
-$f65_pe = Call 60($f65_need3)
+$f65_pe = Call 67($f65_need3)
 $f65_peb = CmpLt $f65_pe 0
 If $f65_peb
   Return -52
@@ -3887,11 +3997,11 @@ End
 
 %pwp = WRITER_PAYLOAD_OFF
 # mem_id (i64 LE)
-_ = Call 46(%pwp, %mem_id)
+_ = Call 53(%pwp, %mem_id)
 %pwp = Add %pwp 8
 
 # entity_id (u16 + B) from ext.buf[8192..+ent_len)
-_ = Call 44(%pwp, %ent_len)
+_ = Call 51(%pwp, %ent_len)
 %pwp = Add %pwp 2
 %i = 0
 Block
@@ -3909,7 +4019,7 @@ Block
 End
 
 # emb_blob (u32 + B) from nep.scratch_a[0..+blob_len)
-_ = Call 45(%pwp, %blob_len)
+_ = Call 52(%pwp, %blob_len)
 %pwp = Add %pwp 4
 %i = 0
 Block
@@ -3926,7 +4036,7 @@ Block
 End
 
 # embedding_model (u16 + B) from ext.buf[CFG_EMB_MODEL+2..+em_len)
-_ = Call 44(%pwp, %em_len)
+_ = Call 51(%pwp, %em_len)
 %pwp = Add %pwp 2
 %i = 0
 Block
@@ -3946,4 +4056,410 @@ End
 
 $f65_out = Sub %pwp WRITER_PAYLOAD_OFF
 Return $f65_out
+End
+
+# ============================================================================
+# --- WAVE4: Qdrant REST client helpers (73..76 local, 77..79 exported) ---
+# ============================================================================
+
+# Func 73: qd_now_ms() -> CLOCK_MONOTONIC in milliseconds
+Func 73
+$f73_t = SysClockGettime CLOCK_MONOTONIC
+$f73_ms = Div $f73_t 1000000
+Return $f73_ms
+End
+
+# Func 74: qd_cp_seg(dst_off, seg_off, seg_len) -> dst_off + seg_len (copies a data literal into ext.buf)
+Func 74
+local %dst = 0
+local %so = 1
+local %sl = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $f74_lt = CmpLt %i %sl
+    $f74_dn = MaskNot $f74_lt
+    BrIf $f74_dn 1
+    $f74_sp = Add %so %i
+    $f74_dp = Add %dst %i
+    $f74_b = ConstDataLoad u8x1 0 $f74_sp
+    RegionStore u8x1 0 $f74_dp $f74_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f74_e = Add %dst %sl
+Return $f74_e
+End
+
+# Func 75: qd_path(kind) -> path_len; writes /collections/<col><suffix> into ext.buf[OFF_PATH_BUF..]
+Func 75
+local %kind = 0
+local %wp = 1
+local %cl = 2
+local %i = 3
+%wp = Call 74(OFF_PATH_BUF, PATH_QD_COL.off, PATH_QD_COL.len)
+%cl = Call 43(CFG_QD_COL)
+$f75_cb = CmpGt %cl 62
+If $f75_cb
+  %cl = 62
+End
+%i = 0
+Block
+  Loop
+    $f75_lt = CmpLt %i %cl
+    $f75_dn = MaskNot $f75_lt
+    BrIf $f75_dn 1
+    $f75_sp0 = Add CFG_QD_COL 2
+    $f75_sp = Add $f75_sp0 %i
+    $f75_dp = Add %wp %i
+    $f75_b = RegionLoad u8x1 0 $f75_sp
+    RegionStore u8x1 0 $f75_dp $f75_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+%wp = Add %wp %cl
+$f75_k6 = CmpEq %kind KIND_QD_SEARCH
+If $f75_k6
+  %wp = Call 74(%wp, PATH_QD_SEARCH.off, PATH_QD_SEARCH.len)
+Else
+  $f75_k7 = CmpEq %kind KIND_QD_UPSERT
+  If $f75_k7
+    %wp = Call 74(%wp, PATH_QD_UPSERT.off, PATH_QD_UPSERT.len)
+  Else
+    %wp = Call 74(%wp, PATH_QD_PAYLOAD.off, PATH_QD_PAYLOAD.len)
+  End
+End
+$f75_len = Sub %wp OFF_PATH_BUF
+Return $f75_len
+End
+
+# Func 76: qd_call(kind, body_len) -> resp_len (JSON in json.src) | <0
+# Copies the request body from nep.scratch_b[0..body_len) into httpc.body and performs the Qdrant call.
+Func 76
+local %kind = 0
+local %blen = 1
+local %cur = 2
+local %i = 3
+$f76_b0 = CmpLt %blen 2
+$f76_b1 = CmpGt %blen MAX_BODY_CAP
+$f76_bad = MaskOr $f76_b0 $f76_b1
+If $f76_bad
+  Return -1
+End
+%cur = RegionLen 3
+$f76_sm = CmpLt %cur %blen
+If $f76_sm
+  $f76_gr = Sub %blen %cur
+  RegionGrow 3 $f76_gr
+End
+%i = 0
+Block
+  Loop
+    $f76_lt = CmpLt %i %blen
+    $f76_dn = MaskNot $f76_lt
+    BrIf $f76_dn 1
+    $f76_b = RegionLoad u8x1 15 %i
+    RegionStore u8x1 3 %i $f76_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f76_rc = Call 65(CFG_QD_URL, CFG_QD_KEY, %kind, %blen)
+Return $f76_rc
+End
+
+# Func 77: nep_ext::qd_search(dim, limit, ent_len, ten_len) -> hit count (>=0) | <0
+# Inputs: entity bytes at nep.scratch_a[0..ent_len), tenant bytes at scratch_a[ent_len..+ten_len),
+# query vector in nep.vec_cand[0..dim). Output: 16-byte records [id i64 LE][score*1e6 i64 LE] in nep.scratch_b.
+Func nep_ext::qd_search
+local %dim = 0
+local %limit = 1
+local %el = 2
+local %tl = 3
+local %n = 4
+local %rc = 5
+$f77_en = Call 45(CFG_QD_EN)
+$f77_off_e = CmpEq $f77_en 1
+$f77_off = MaskNot $f77_off_e
+If $f77_off
+  Return -9
+End
+%n = Call nep_codec::qd_encode_search(%dim, %limit, %el, %tl)
+$f77_nb = CmpLt %n 2
+If $f77_nb
+  Return -7
+End
+%rc = Call 76(KIND_QD_SEARCH, %n)
+$f77_rb = CmpLt %rc 2
+If $f77_rb
+  Return -8
+End
+$f77_cnt = Call nep_codec::qd_parse_search(%rc)
+Return $f77_cnt
+End
+
+# Func 78: nep_ext::qd_upsert(mem_id, dim, ent_len, tid_len) -> 0 (skipped/ok) | 1 (sent) | <0
+# Best-effort mirror of one memory vector. Entity at ext.buf[OFF_UPD_ENT..], tenant at ext.buf[OFF_QD_TEN..],
+# vector in nep.vec_cand. Guarded by a local circuit breaker kept in ext.buf[OFF_QD_UNTIL/OFF_QD_FAILS].
+Func nep_ext::qd_upsert
+local %mem_id = 0
+local %dim = 1
+local %el = 2
+local %tl = 3
+local %now = 4
+local %until = 5
+local %fails = 6
+local %pid = 7
+local %n = 8
+local %rc = 9
+local %i = 10
+$f78_en = Call 45(CFG_QD_EN)
+$f78_off_e = CmpEq $f78_en 1
+$f78_off = MaskNot $f78_off_e
+If $f78_off
+  Return 0
+End
+%now = Call 73()
+%until = Call 45(OFF_QD_UNTIL)
+$f78_al = Call nep_codec::brk_allow(%until, %now)
+$f78_cl = CmpEq $f78_al 0
+If $f78_cl
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $f78_lt = CmpLt %i %el
+    $f78_dn = MaskNot $f78_lt
+    BrIf $f78_dn 1
+    $f78_sp = Add OFF_UPD_ENT %i
+    $f78_b = RegionLoad u8x1 0 $f78_sp
+    RegionStore u8x1 14 %i $f78_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+%i = 0
+Block
+  Loop
+    $f78_lt2 = CmpLt %i %tl
+    $f78_dn2 = MaskNot $f78_lt2
+    BrIf $f78_dn2 1
+    $f78_sp2 = Add OFF_QD_TEN %i
+    $f78_dp2 = Add %el %i
+    $f78_b2 = RegionLoad u8x1 0 $f78_sp2
+    RegionStore u8x1 14 $f78_dp2 $f78_b2
+    %i = Add %i 1
+    Br 0
+  End
+End
+%pid = Call nep_codec::qd_point_id(%el, %tl, %mem_id)
+%n = Call nep_codec::qd_encode_upsert(%pid, %dim, %el, %tl)
+%rc = -1
+$f78_nok = CmpGt %n 1
+If $f78_nok
+  %rc = Call 76(KIND_QD_UPSERT, %n)
+End
+$f78_fail = CmpLt %rc 2
+If $f78_fail
+  %fails = Call 45(OFF_QD_FAILS)
+  %fails = Add %fails 1
+  $f78_cd = Call 45(CFG_BRK_CD)
+  $f78_nu = Call nep_codec::brk_open_until(%now, $f78_cd, %fails)
+  _ = Call 47(OFF_QD_UNTIL, $f78_nu)
+  _ = Call 47(OFF_QD_FAILS, %fails)
+  Return -1
+End
+_ = Call 47(OFF_QD_UNTIL, 0)
+_ = Call 47(OFF_QD_FAILS, 0)
+Return 1
+End
+
+# Func 79: nep_ext::qd_deactivate(mem_id, tid_len) -> 0 (skipped/ok) | 1 (sent) | <0
+# Best-effort is_active=false for one point. Tenant at ext.buf[OFF_QD_TEN..]. Shares the write-side breaker.
+Func nep_ext::qd_deactivate
+local %mem_id = 0
+local %tl = 1
+local %now = 2
+local %until = 3
+local %fails = 4
+local %pid = 5
+local %n = 6
+local %rc = 7
+local %i = 8
+$f79_en = Call 45(CFG_QD_EN)
+$f79_off_e = CmpEq $f79_en 1
+$f79_off = MaskNot $f79_off_e
+If $f79_off
+  Return 0
+End
+%now = Call 73()
+%until = Call 45(OFF_QD_UNTIL)
+$f79_al = Call nep_codec::brk_allow(%until, %now)
+$f79_cl = CmpEq $f79_al 0
+If $f79_cl
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $f79_lt = CmpLt %i %tl
+    $f79_dn = MaskNot $f79_lt
+    BrIf $f79_dn 1
+    $f79_sp = Add OFF_QD_TEN %i
+    $f79_b = RegionLoad u8x1 0 $f79_sp
+    RegionStore u8x1 14 %i $f79_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+%pid = Call nep_codec::qd_point_id(0, %tl, %mem_id)
+%n = Call nep_codec::qd_encode_deactivate(%pid)
+%rc = -1
+$f79_nok = CmpGt %n 1
+If $f79_nok
+  %rc = Call 76(KIND_QD_PAYLOAD, %n)
+End
+$f79_fail = CmpLt %rc 2
+If $f79_fail
+  %fails = Call 45(OFF_QD_FAILS)
+  %fails = Add %fails 1
+  $f79_cd = Call 45(CFG_BRK_CD)
+  $f79_nu = Call nep_codec::brk_open_until(%now, $f79_cd, %fails)
+  _ = Call 47(OFF_QD_UNTIL, $f79_nu)
+  _ = Call 47(OFF_QD_FAILS, %fails)
+  Return -1
+End
+_ = Call 47(OFF_QD_UNTIL, 0)
+_ = Call 47(OFF_QD_FAILS, 0)
+Return 1
+End
+
+# Func 80: nep_ext::apply_deadline() -> 0
+# WAVE4: clamps this task's connect/read timeouts to --recall-embed-deadline-ms (used by the recall query embedder
+# so a hung embedder can never hold a worker longer than the per-request deadline).
+Func nep_ext::apply_deadline
+local %dl = 0
+local %c = 1
+local %r = 2
+%dl = Call 45(CFG_RECALL_DL)
+$f80_has = CmpGt %dl 0
+If $f80_has
+  %c = Call 45(CFG_CONN_TO)
+  $f80_c = CmpGt %c %dl
+  If $f80_c
+    _ = Call 47(CFG_CONN_TO, %dl)
+  End
+  %r = Call 45(CFG_READ_TO)
+  $f80_r = CmpGt %r %dl
+  If $f80_r
+    _ = Call 47(CFG_READ_TO, %dl)
+  End
+End
+Return 0
+End
+
+# Func 84: nep_ext::qd_mirror_mem(mem_id, ent_len, tid_len) -> 0 (skipped/ok) | 1 (sent) | <0
+# WAVE4: Qdrant mirror of one memory created by the LLM extractor. The new id comes from the writer ack; the stored
+# embedding is read back from the tenant reader (embedding BLOB), decoded into nep.vec_cand and handed to qd_upsert.
+# Entity at ext.buf[OFF_UPD_ENT..], tenant at ext.buf[OFF_QD_TEN..]. Best effort: never fails the extraction.
+Func nep_ext::qd_mirror_mem
+local %mem_id = 0
+local %el = 1
+local %tl = 2
+local %now = 3
+local %until = 4
+local %rc = 5
+local %i = 6
+local %blen = 7
+local %dim = 8
+local %res = 9
+$f84_en = Call 45(CFG_QD_EN)
+$f84_off_e = CmpEq $f84_en 1
+$f84_off = MaskNot $f84_off_e
+If $f84_off
+  Return 0
+End
+%now = Call 73()
+%until = Call 45(OFF_QD_UNTIL)
+$f84_al = Call nep_codec::brk_allow(%until, %now)
+$f84_cl = CmpEq $f84_al 0
+If $f84_cl
+  Return 0
+End
+$f84_hl = RegionLen 18
+$f84_h0 = CmpLt $f84_hl 42
+If $f84_h0
+  Return 0
+End
+$f84_db = RegionLoad i64x1 18 0
+$f84_dbz = CmpEq $f84_db 0
+If $f84_dbz
+  Return 0
+End
+$f84_sl = RegionLen 19
+$f84_ssm = CmpLt $f84_sl 256
+If $f84_ssm
+  $f84_sgr = Sub 256 $f84_sl
+  RegionGrow 19 $f84_sgr
+End
+%i = 0
+Block
+  Loop
+    $f84_q = CmpLt %i Q_EXT_EMB.len
+    $f84_d = MaskNot $f84_q
+    BrIf $f84_d 1
+    $f84_s = Add Q_EXT_EMB.off %i
+    $f84_b = ConstDataLoad u8x1 0 $f84_s
+    RegionStore u8x1 19 %i $f84_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+%blen = 0
+%rc = Call sqlitx::prepare(Q_EXT_EMB.len, STMT_EXT_EMB)
+$f84_pok = CmpEq %rc 0
+If $f84_pok
+  _ = Call 81(STMT_EXT_EMB, 1, %mem_id)
+  %rc = Call sqlitx::step(STMT_EXT_EMB)
+  $f84_row = CmpEq %rc SQLITE_ROW
+  If $f84_row
+    %blen = Call 82(STMT_EXT_EMB, 0)
+  End
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+End
+$f84_bn = CmpLt %blen 1
+$f84_bb = CmpGt %blen 65536
+$f84_bbad = MaskOr $f84_bn $f84_bb
+If $f84_bbad
+  Return 0
+End
+$f84_al2 = RegionLen 14
+$f84_asm = CmpLt $f84_al2 %blen
+If $f84_asm
+  $f84_agr = Sub %blen $f84_al2
+  RegionGrow 14 $f84_agr
+End
+%i = 0
+Block
+  Loop
+    $f84_cl2 = CmpLt %i %blen
+    $f84_cd2 = MaskNot $f84_cl2
+    BrIf $f84_cd2 1
+    $f84_cb = RegionLoad u8x1 20 %i
+    RegionStore u8x1 14 %i $f84_cb
+    %i = Add %i 1
+    Br 0
+  End
+End
+%dim = Call 83(0, %blen, 0)
+$f84_dok = CmpGt %dim 0
+If $f84_dok
+  %res = Call 78(%mem_id, %dim, %el, %tl)
+  Return %res
+End
+Return 0
 End

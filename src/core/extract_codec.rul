@@ -58,6 +58,15 @@ export func nep_codec::check_ipv6_ssrf 29
 export func nep_codec::validate_url_ssrf 30
 export func nep_codec::parse_llm_extract_json 31
 export func nep_codec::parse_embed_json 32
+# --- WAVE4: breaker + Qdrant pure helpers (exports 33..35, 40..44; locals 36..39) ---
+export func nep_codec::brk_allow 33
+export func nep_codec::brk_open_until 34
+export func nep_codec::brk_clamp 35
+export func nep_codec::qd_encode_search 41
+export func nep_codec::qd_encode_upsert 42
+export func nep_codec::qd_encode_deactivate 43
+export func nep_codec::qd_parse_search 44
+export func nep_codec::qd_point_id 45
 
 # LoopBound proofs (1..7) - placed before data seg & proof auto
 proof 1 rule=loop_bound target=0 lo=0 hi=16 witness=0
@@ -105,6 +114,26 @@ data seg 0 {
   V_PREF = "preference"
   V_EPIS = "episodic"
   V_WORK = "working"
+  K_RESULT = "result"
+  K_ID = "id"
+  K_SCORE = "score"
+  Q_COMMA = ","
+  Q_QUOTE = "\""
+  Q_S0 = "{\"vector\":["
+  Q_S1 = "],\"limit\":"
+  Q_S2 = ",\"with_payload\":false,\"filter\":{\"must\":[{\"key\":\"entity_id\",\"match\":{\"value\":\""
+  Q_S3 = "\"}},{\"key\":\"is_active\",\"match\":{\"value\":true}}"
+  Q_S4 = ",{\"key\":\"tenant_id\",\"match\":{\"value\":\""
+  Q_S5 = "\"}}"
+  Q_S6 = "]}}"
+  Q_U0 = "{\"points\":[{\"id\":"
+  Q_U1 = ",\"vector\":["
+  Q_U2 = "],\"payload\":{\"entity_id\":\""
+  Q_U3 = "\",\"is_active\":true"
+  Q_U4 = ",\"tenant_id\":\""
+  Q_U6 = "}}]}"
+  Q_D0 = "{\"payload\":{\"is_active\":false},\"points\":["
+  Q_D1 = "]}"
 }
 
 # Region declarations (7 imported, 0 exported)
@@ -154,6 +183,19 @@ proof auto rule=func_sig target=nep_codec::check_ipv6_ssrf lo=1 hi=i64 witness=i
 proof auto rule=func_sig target=nep_codec::validate_url_ssrf lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_codec::parse_llm_extract_json lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_codec::parse_embed_json lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_codec::brk_allow lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::brk_open_until lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::brk_clamp lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=36 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=37 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=38 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=39 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=40 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_encode_search lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_encode_upsert lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_encode_deactivate lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_parse_search lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_codec::qd_point_id lo=3 hi=i64,i64,i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slot=0 pre=owned post=owned
@@ -193,6 +235,19 @@ func_region_effect func=nep_codec::check_ipv6_ssrf slot=0 pre=owned post=owned
 func_region_effect func=nep_codec::validate_url_ssrf slots=0,1 pre=owned post=owned
 func_region_effect func=nep_codec::parse_llm_extract_json slots=0,1,3,4,5,6 pre=owned post=owned
 func_region_effect func=nep_codec::parse_embed_json slots=2,3,4,5,6 pre=owned post=owned
+func_region_effect func=nep_codec::brk_allow slot=none pre=owned post=owned
+func_region_effect func=nep_codec::brk_open_until slot=none pre=owned post=owned
+func_region_effect func=nep_codec::brk_clamp slot=none pre=owned post=owned
+func_region_effect func=36 slot=1 pre=owned post=owned
+func_region_effect func=37 slot=1 pre=owned post=owned
+func_region_effect func=38 slots=0,1 pre=owned post=owned
+func_region_effect func=39 slot=1 pre=owned post=owned
+func_region_effect func=40 slots=1,2 pre=owned post=owned
+func_region_effect func=nep_codec::qd_encode_search slots=0,1,2 pre=owned post=owned
+func_region_effect func=nep_codec::qd_encode_upsert slots=0,1,2 pre=owned post=owned
+func_region_effect func=nep_codec::qd_encode_deactivate slot=1 pre=owned post=owned
+func_region_effect func=nep_codec::qd_parse_search slots=1,2,3,4,5,6 pre=owned post=owned
+func_region_effect func=nep_codec::qd_point_id slot=0 pre=owned post=owned
 
 # ============================================================================
 # Local Helpers (11..26)
@@ -3028,3 +3083,586 @@ End
 
 Return %dim
 End
+
+# ============================================================================
+# --- WAVE4: embedder circuit breaker (pure scalar state machine) ---
+# State is two i64 values kept by the caller: open_until_ms (0 = closed) and consecutive fails.
+# ============================================================================
+
+# Func 33: brk_allow(until_ms, now_ms) -> 1 if a call may proceed (closed, or cooldown elapsed = half-open probe), 0 if open
+Func nep_codec::brk_allow
+local %until = 0
+local %now = 1
+$f33_closed = CmpEq %until 0
+$f33_el = CmpLt %now %until
+$f33_elapsed = MaskNot $f33_el
+$f33_ok = MaskOr $f33_closed $f33_elapsed
+If $f33_ok
+  Return 1
+End
+Return 0
+End
+
+# Func 34: brk_open_until(now_ms, cooldown_ms, fails) -> next open_until_ms = now + cooldown * 2^min(max(fails-1,0),3)
+Func nep_codec::brk_open_until
+local %now = 0
+local %cd = 1
+local %fails = 2
+local %sh = 3
+%sh = Sub %fails 1
+$f34_neg = CmpLt %sh 0
+If $f34_neg
+  %sh = 0
+End
+$f34_hi = CmpGt %sh 3
+If $f34_hi
+  %sh = 3
+End
+$f34_cd0 = CmpLt %cd 1
+If $f34_cd0
+  %cd = 1
+End
+$f34_scaled = Shl %cd %sh
+$f34_until = Add %now $f34_scaled
+Return $f34_until
+End
+
+# Func 35: brk_clamp(cfg_ms, deadline_ms) -> min(cfg, deadline) when deadline > 0, else cfg
+Func nep_codec::brk_clamp
+local %cfg = 0
+local %dl = 1
+$f35_nodl = CmpLt %dl 1
+If $f35_nodl
+  Return %cfg
+End
+$f35_gt = CmpGt %cfg %dl
+If $f35_gt
+  Return %dl
+End
+Return %cfg
+End
+
+# ============================================================================
+# --- WAVE4: Qdrant REST body encoders / result parser (pure; bodies go to nep.scratch_b) ---
+# Text inputs (entity, tenant) are read from nep.scratch_a; floats from nep.vec_cand.
+# ============================================================================
+
+# Func 36: qd_put_lit(dst, seg_off, seg_len) -> new dst; copies a data-segment literal into scratch_b
+Func 36
+local %dst = 0
+local %so = 1
+local %sl = 2
+local %i = 3
+%i = 0
+Block
+  Loop proof=3
+    $f45_lt = CmpLt %i %sl
+    $f45_dn = MaskNot $f45_lt
+    BrIf $f45_dn 1
+    $f45_sp = Add %so %i
+    $f45_b = ConstDataLoad u8x1 0 $f45_sp
+    $f45_dp = Add %dst %i
+    RegionStore u8x1 1 $f45_dp $f45_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f45_e = Add %dst %sl
+Return $f45_e
+End
+
+# Func 37: qd_ensure(need) -> 0 ok | -1 too large; grows nep.scratch_b to hold `need` bytes
+Func 37
+local %need = 0
+$f36_big = CmpGt %need SCRATCH_CAP
+If $f36_big
+  Return -1
+End
+$f36_l = RegionLen 1
+$f36_sm = CmpLt $f36_l %need
+If $f36_sm
+  $f36_d = Sub %need $f36_l
+  RegionGrow 1 $f36_d
+End
+Return 0
+End
+
+# Func 38: qd_put_str(dst, src_off, src_len) -> new dst; copies scratch_a bytes as a JSON string body
+# (escapes '"' and '\', maps control bytes to space)
+Func 38
+local %dst = 0
+local %so = 1
+local %sl = 2
+local %i = 3
+local %ch = 4
+%i = 0
+Block
+  Loop proof=4
+    $f37_lt = CmpLt %i %sl
+    $f37_dn = MaskNot $f37_lt
+    BrIf $f37_dn 1
+    $f37_sp = Add %so %i
+    $f37_b = RegionLoad u8x1 0 $f37_sp
+    %ch = Cast $f37_b
+    $f37_ctl = CmpLt %ch 32
+    If $f37_ctl
+      %ch = 32
+    End
+    $f37_q = CmpEq %ch 34
+    $f37_bs = CmpEq %ch 92
+    $f37_esc = MaskOr $f37_q $f37_bs
+    If $f37_esc
+      $f37_bsb = Cast u8x1 92
+      RegionStore u8x1 1 %dst $f37_bsb
+      %dst = Add %dst 1
+    End
+    $f37_ob = Cast u8x1 %ch
+    RegionStore u8x1 1 %dst $f37_ob
+    %dst = Add %dst 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return %dst
+End
+
+# Func 39: qd_put_dec(dst, val, min_digits) -> new dst; writes decimal of a non-negative i64 into scratch_b
+# with at least min_digits digits (zero padded). Division-free (CAP_NONE): subtracts powers of ten.
+Func 39
+local %dst = 0
+local %val = 1
+local %mind = 2
+local %k = 3
+local %p = 4
+local %d = 5
+local %started = 6
+%started = 0
+%k = 18
+Block
+  Loop proof=2
+    $f38_kg = CmpLt %k 0
+    BrIf $f38_kg 1
+    $f38_pf = Call f64x1 25(%k)
+    %p = Cast $f38_pf
+    %d = 0
+    Block
+      Loop proof=1
+        $f38_ge = CmpLt %val %p
+        BrIf $f38_ge 1
+        %val = Sub %val %p
+        %d = Add %d 1
+        Br 0
+      End
+    End
+    $f38_dpos = CmpGt %d 0
+    $f38_klt = CmpLt %k %mind
+    $f38_pr0 = MaskOr $f38_dpos $f38_klt
+    $f38_st = CmpEq %started 1
+    $f38_pr = MaskOr $f38_pr0 $f38_st
+    If $f38_pr
+      $f38_dc = Add 48 %d
+      $f38_db = Cast u8x1 $f38_dc
+      RegionStore u8x1 1 %dst $f38_db
+      %dst = Add %dst 1
+      %started = 1
+    End
+    %k = Sub %k 1
+    Br 0
+  End
+End
+Return %dst
+End
+
+# Func 40: qd_put_f64(dst, idx) -> new dst; vec_cand[idx] as fixed-point decimal with 7 fractional digits
+Func 40
+local %dst = 0
+local %idx = 1
+local %ip = 2
+local %fr = 3
+local %p = 4
+local %k = 5
+$f39_v0 = RegionLoad f64x1 2 %idx
+$f39_zero = ConstF64 const=0.0
+LocalSet f64x1 6 $f39_v0
+$f39_neg = CmpLt maskx1 $f39_v0 $f39_zero
+If $f39_neg
+  $f39_dash = Cast u8x1 45
+  RegionStore u8x1 1 %dst $f39_dash
+  %dst = Add %dst 1
+  $f39_nv = Sub f64x1 $f39_zero $f39_v0
+  LocalSet f64x1 6 $f39_nv
+End
+$f39_v1 = LocalGet f64x1 6
+$f39_cap = ConstF64 const=1000000000000.0
+$f39_big = CmpGt maskx1 $f39_v1 $f39_cap
+If $f39_big
+  LocalSet f64x1 6 $f39_cap
+End
+$f39_v = LocalGet f64x1 6
+$f39_fl = Floor f64x1 $f39_v
+$f39_rem = Sub f64x1 $f39_v $f39_fl
+$f39_s7 = ConstF64 const=10000000.0
+$f39_half = ConstF64 const=0.5
+$f39_sc0 = Mul f64x1 $f39_rem $f39_s7
+$f39_sc = Add f64x1 $f39_sc0 $f39_half
+$f39_frf = Floor f64x1 $f39_sc
+%ip = Cast $f39_fl
+%fr = Cast $f39_frf
+$f39_carry = CmpGt %fr 9999999
+If $f39_carry
+  %ip = Add %ip 1
+  %fr = Sub %fr 10000000
+End
+%dst = Call 39(%dst, %ip, 1)
+$f39_dot = Cast u8x1 46
+RegionStore u8x1 1 %dst $f39_dot
+%dst = Add %dst 1
+%dst = Call 39(%dst, %fr, 7)
+Return %dst
+End
+
+# Func 41: nep_codec::qd_encode_search(dim, limit, ent_len, ten_len) -> body_len | <0
+# entity bytes = nep.scratch_a[0..ent_len), tenant bytes = nep.scratch_a[ent_len..ent_len+ten_len)
+# {"vector":[..],"limit":N,"with_payload":false,"filter":{"must":[entity_id,is_active=true(,tenant_id)]}}
+Func nep_codec::qd_encode_search
+local %dim = 0
+local %limit = 1
+local %el = 2
+local %tl = 3
+local %p = 4
+local %i = 5
+local %rc = 6
+local %eo = 7
+local %to = 8
+%eo = 0
+%to = %el
+$f40_b0 = CmpLt %dim 1
+$f40_b1 = CmpGt %dim MAX_EMBED_DIM
+$f40_b2 = CmpLt %limit 1
+$f40_b3 = CmpGt %limit 256
+$f40_b4 = CmpLt %el 1
+$f40_b5 = CmpGt %el 1024
+$f40_b6 = CmpLt %tl 0
+$f40_b7 = CmpGt %tl 64
+$f40_a = MaskOr $f40_b0 $f40_b1
+$f40_b = MaskOr $f40_b2 $f40_b3
+$f40_c = MaskOr $f40_b4 $f40_b5
+$f40_d = MaskOr $f40_b6 $f40_b7
+$f40_ab = MaskOr $f40_a $f40_b
+$f40_cd = MaskOr $f40_c $f40_d
+$f40_bad = MaskOr $f40_ab $f40_cd
+If $f40_bad
+  Return -1
+End
+$f40_need0 = Mul %dim 16
+$f40_need1 = Add $f40_need0 8192
+%rc = Call 37($f40_need1)
+$f40_rcb = CmpLt %rc 0
+If $f40_rcb
+  Return -2
+End
+$f40_cl = RegionLen 2
+$f40_dlc = CmpGt %dim $f40_cl
+If $f40_dlc
+  Return -3
+End
+%p = Call 36(0, Q_S0.off, Q_S0.len)
+%i = 0
+Block
+  Loop proof=5
+    $f40_lt = CmpLt %i %dim
+    $f40_dn = MaskNot $f40_lt
+    BrIf $f40_dn 1
+    $f40_nz = CmpGt %i 0
+    If $f40_nz
+      %p = Call 36(%p, Q_COMMA.off, Q_COMMA.len)
+    End
+    %p = Call 40(%p, %i)
+    %i = Add %i 1
+    Br 0
+  End
+End
+%p = Call 36(%p, Q_S1.off, Q_S1.len)
+%p = Call 39(%p, %limit, 1)
+%p = Call 36(%p, Q_S2.off, Q_S2.len)
+%p = Call 38(%p, %eo, %el)
+%p = Call 36(%p, Q_S3.off, Q_S3.len)
+$f40_ht = CmpGt %tl 0
+If $f40_ht
+  %p = Call 36(%p, Q_S4.off, Q_S4.len)
+  %p = Call 38(%p, %to, %tl)
+  %p = Call 36(%p, Q_S5.off, Q_S5.len)
+End
+%p = Call 36(%p, Q_S6.off, Q_S6.len)
+Return %p
+End
+
+# Func 42: nep_codec::qd_encode_upsert(point_id, dim, ent_len, ten_len) -> body_len | <0
+# entity bytes = nep.scratch_a[0..ent_len), tenant bytes = nep.scratch_a[ent_len..ent_len+ten_len)
+# {"points":[{"id":N,"vector":[..],"payload":{"entity_id":"E","is_active":true(,"tenant_id":"T")}}]}
+Func nep_codec::qd_encode_upsert
+local %pid = 0
+local %dim = 1
+local %el = 2
+local %tl = 3
+local %p = 4
+local %i = 5
+local %rc = 6
+local %eo = 7
+local %to = 8
+%eo = 0
+%to = %el
+$f41_b0 = CmpLt %dim 1
+$f41_b1 = CmpGt %dim MAX_EMBED_DIM
+$f41_b2 = CmpLt %pid 1
+$f41_b4 = CmpLt %el 1
+$f41_b5 = CmpGt %el 1024
+$f41_b6 = CmpLt %tl 0
+$f41_b7 = CmpGt %tl 64
+$f41_a = MaskOr $f41_b0 $f41_b1
+$f41_c = MaskOr $f41_b4 $f41_b5
+$f41_d = MaskOr $f41_b6 $f41_b7
+$f41_ab = MaskOr $f41_a $f41_b2
+$f41_cd = MaskOr $f41_c $f41_d
+$f41_bad = MaskOr $f41_ab $f41_cd
+If $f41_bad
+  Return -1
+End
+$f41_need0 = Mul %dim 16
+$f41_need1 = Add $f41_need0 8192
+%rc = Call 37($f41_need1)
+$f41_rcb = CmpLt %rc 0
+If $f41_rcb
+  Return -2
+End
+$f41_cl = RegionLen 2
+$f41_dlc = CmpGt %dim $f41_cl
+If $f41_dlc
+  Return -3
+End
+%p = Call 36(0, Q_U0.off, Q_U0.len)
+%p = Call 39(%p, %pid, 1)
+%p = Call 36(%p, Q_U1.off, Q_U1.len)
+%i = 0
+Block
+  Loop proof=5
+    $f41_lt = CmpLt %i %dim
+    $f41_dn = MaskNot $f41_lt
+    BrIf $f41_dn 1
+    $f41_nz = CmpGt %i 0
+    If $f41_nz
+      %p = Call 36(%p, Q_COMMA.off, Q_COMMA.len)
+    End
+    %p = Call 40(%p, %i)
+    %i = Add %i 1
+    Br 0
+  End
+End
+%p = Call 36(%p, Q_U2.off, Q_U2.len)
+%p = Call 38(%p, %eo, %el)
+%p = Call 36(%p, Q_U3.off, Q_U3.len)
+$f41_ht = CmpGt %tl 0
+If $f41_ht
+  %p = Call 36(%p, Q_U4.off, Q_U4.len)
+  %p = Call 38(%p, %to, %tl)
+  %p = Call 36(%p, Q_QUOTE.off, Q_QUOTE.len)
+End
+%p = Call 36(%p, Q_U6.off, Q_U6.len)
+Return %p
+End
+
+# Func 43: nep_codec::qd_encode_deactivate(point_id) -> body_len | <0
+# {"payload":{"is_active":false},"points":[N]}
+Func nep_codec::qd_encode_deactivate
+local %pid = 0
+local %p = 1
+local %rc = 2
+$f42_bad = CmpLt %pid 1
+If $f42_bad
+  Return -1
+End
+%rc = Call 37(512)
+$f42_rcb = CmpLt %rc 0
+If $f42_rcb
+  Return -2
+End
+%p = Call 36(0, Q_D0.off, Q_D0.len)
+%p = Call 39(%p, %pid, 1)
+%p = Call 36(%p, Q_D1.off, Q_D1.len)
+Return %p
+End
+
+# Func 44: nep_codec::qd_parse_search(src_len) -> hit count (0..64) | <0
+# Parses {"result":[{"id":N,"score":F},...]} from json.src. Writes 16-byte records into nep.scratch_b:
+# [i*16..+8) = id (i64 LE), [i*16+8..+8) = round(score * 1e6) (i64 LE, clamped to +/-1e12).
+Func nep_codec::qd_parse_search
+local %src_len = 0
+local %arr = 1
+local %n = 2
+local %i = 3
+local %elem = 4
+local %k = 5
+local %id = 6
+local %sc = 7
+local %rec = 8
+local %j = 9
+local %w = 10
+local %got = 11
+$f43_s0 = CmpLt %src_len 2
+$f43_s1 = CmpGt %src_len MAX_JSON_PARSE
+$f43_slen = RegionLen 3
+$f43_s2 = CmpGt %src_len $f43_slen
+$f43_e0 = MaskOr $f43_s0 $f43_s1
+$f43_err = MaskOr $f43_e0 $f43_s2
+If $f43_err
+  Return -1
+End
+$f43_ens = Call 37(2048)
+$f43_pr = Call json::parse(%src_len)
+$f43_pbad = CmpLt $f43_pr 1
+If $f43_pbad
+  Return -2
+End
+$f43_rk = Call json::node_kind(0)
+$f43_ro = CmpEq $f43_rk KIND_OBJECT
+$f43_nro = MaskNot $f43_ro
+If $f43_nro
+  Return -3
+End
+%arr = Call 18(0, K_RESULT.off, K_RESULT.len)
+$f43_ano = CmpLt %arr 0
+If $f43_ano
+  Return -4
+End
+$f43_ak = Call json::node_kind(%arr)
+$f43_ia = CmpEq $f43_ak KIND_ARRAY
+$f43_nia = MaskNot $f43_ia
+If $f43_nia
+  Return -4
+End
+%n = Call json::node_size(%arr)
+$f43_nhi = CmpGt %n 64
+If $f43_nhi
+  %n = 64
+End
+%elem = Add %arr 1
+%got = 0
+%i = 0
+Block
+  Loop proof=2
+    $f43_lt = CmpLt %i %n
+    $f43_dn = MaskNot $f43_lt
+    BrIf $f43_dn 1
+    $f43_ek = Call json::node_kind(%elem)
+    $f43_iso = CmpEq $f43_ek KIND_OBJECT
+    If $f43_iso
+      $f43_idn = Call 18(%elem, K_ID.off, K_ID.len)
+      $f43_scn = Call 18(%elem, K_SCORE.off, K_SCORE.len)
+      $f43_h1 = CmpGt $f43_idn -1
+      $f43_h2 = CmpGt $f43_scn -1
+      $f43_both = MaskAnd $f43_h1 $f43_h2
+      If $f43_both
+        $f43_idk = Call json::node_kind($f43_idn)
+        $f43_sck = Call json::node_kind($f43_scn)
+        $f43_k1 = CmpEq $f43_idk KIND_NUMBER
+        $f43_k2 = CmpEq $f43_sck KIND_NUMBER
+        $f43_kb = MaskAnd $f43_k1 $f43_k2
+        If $f43_kb
+          %id = Call json::read_i64($f43_idn)
+          $f43_so = Call json::node_off($f43_scn)
+          $f43_sl = Call json::node_len($f43_scn)
+          $f43_pc = Call 26($f43_so, $f43_sl, 0)
+          $f43_pcok = CmpEq $f43_pc 0
+          $f43_idpos = CmpGt %id 0
+          $f43_okk = MaskAnd $f43_pcok $f43_idpos
+          If $f43_okk
+            $f43_sv = RegionLoad f64x1 2 0
+            $f43_m6 = ConstF64 const=1000000.0
+            $f43_sv1 = Mul f64x1 $f43_sv $f43_m6
+            $f43_sv2 = Floor f64x1 $f43_sv1
+            $f43_sat = ConstF64 const=1000000000000.0
+            $f43_nsat = ConstF64 const=-1000000000000.0
+            $f43_hi_b = CmpGt maskx1 $f43_sv2 $f43_sat
+            LocalSet f64x1 12 $f43_sv2
+            If $f43_hi_b
+              LocalSet f64x1 12 $f43_sat
+            End
+            $f43_cur = LocalGet f64x1 12
+            $f43_lo_b = CmpLt maskx1 $f43_cur $f43_nsat
+            If $f43_lo_b
+              LocalSet f64x1 12 $f43_nsat
+            End
+            $f43_fin = LocalGet f64x1 12
+            %sc = Cast $f43_fin
+            %rec = Mul %got 16
+            %j = 0
+            Block
+              Loop proof=1
+                $f43_jlt = CmpLt %j 8
+                $f43_jdn = MaskNot $f43_jlt
+                BrIf $f43_jdn 1
+                $f43_sh = Mul %j 8
+                $f43_a = ShrU %id $f43_sh
+                $f43_am = BitAnd $f43_a 255
+                $f43_ab = Cast u8x1 $f43_am
+                $f43_ap = Add %rec %j
+                RegionStore u8x1 1 $f43_ap $f43_ab
+                $f43_c = ShrU %sc $f43_sh
+                $f43_cm = BitAnd $f43_c 255
+                $f43_cb = Cast u8x1 $f43_cm
+                $f43_cp0 = Add %rec 8
+                $f43_cp = Add $f43_cp0 %j
+                RegionStore u8x1 1 $f43_cp $f43_cb
+                %j = Add %j 1
+                Br 0
+              End
+            End
+            %got = Add %got 1
+          End
+        End
+      End
+    End
+    %elem = Call json::node_next(%elem)
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return %got
+End
+
+# Func 45: nep_codec::qd_point_id(ten_off, ten_len, mem_id) -> ((fnv1a32(tenant) & 0x7FFFFFFF) << 32) | (mem_id & 0xFFFFFFFF)
+# Tenant bytes are read from nep.scratch_a[ten_off..). Empty tenant hashes to the FNV offset basis.
+Func nep_codec::qd_point_id
+local %to = 0
+local %tl = 1
+local %mid = 2
+local %h = 3
+local %i = 4
+local %b = 5
+%h = 2166136261
+%i = 0
+Block
+  Loop proof=2
+    $f44_lt = CmpLt %i %tl
+    $f44_gt = CmpGt %i 63
+    $f44_in = MaskNot $f44_gt
+    $f44_go = MaskAnd $f44_lt $f44_in
+    $f44_dn = MaskNot $f44_go
+    BrIf $f44_dn 1
+    $f44_sp = Add %to %i
+    $f44_bb = RegionLoad u8x1 0 $f44_sp
+    %b = Cast $f44_bb
+    $f44_x = BitXor %h %b
+    $f44_m = Mul $f44_x 16777619
+    %h = BitAnd $f44_m 4294967295
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f44_h31 = BitAnd %h 2147483647
+$f44_hs = Shl $f44_h31 32
+$f44_ml = BitAnd %mid 4294967295
+$f44_id = BitOr $f44_hs $f44_ml
+Return $f44_id
+End
+

@@ -1,0 +1,15 @@
+{
+  "name": "nep",
+  "version": "0.1.0",
+  "description": "NEP memory plugin: injects entity memory at session start, recalls relevant memories before each model call, and records finished turns.",
+  "license": "Apache-2.0 OR MIT",
+  "components": {
+    "mcpServers": "mcp_config.json",
+    "hooks": "hooks.json",
+    "rules": "rules/AGENTS.md",
+    "skills": ["skills/memory-usage"]
+  },
+  "requires": {
+    "binaries": ["nepd"]
+  }
+}

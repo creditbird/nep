@@ -1,0 +1,1713 @@
+# NEP Wave 4: MCP (Model Context Protocol) JSON-RPC 2.0 codec
+# Capability: cap 0x0 (pure compute, owns no region)
+#
+# Speaks MCP over a request/response framing shared by two transports:
+#   - HTTP: POST /mcp (the loop rewrites the request line to an internal route)
+#   - stdio: one JSON-RPC message per line (`nepd mcp`)
+# Methods: initialize, notifications/*, ping, tools/list, tools/call.
+# tools/call maps the five memory tools onto the existing REST handlers, so the
+# PII guardrail, entity_id isolation and tenant_id routing are the same code path.
+#
+# Regions (imported, none owned): srv.rx, srv.tx, srv.req_meta, json.src,
+#   json.tape, json.stack, json.out.
+# req_meta words used by this module: [20] id length, [21] header value length.
+# srv.rx[788480..788608) keeps the verbatim JSON-RPC id of the current request.
+
+cap 0x0
+default fg=1 pol=simd
+
+const RX_CAP = 1048576
+const TX_CAP = 4194304
+const TX_BODY = 256
+const MAX_REQ = 524288
+const ID_OFF = 788480
+const ID_MAX = 128
+const ENT_DST = 786432
+const TEN_DST = 787456
+const WRAP_OFF = 2097152
+const MAX_WRAP_BODY = 340000
+
+const META_ROUTE = 2
+const META_HDR_END = 3
+const META_BODY_OFF = 5
+const META_BODY_LEN = 6
+const META_ENTITY_OFF = 7
+const META_ENTITY_LEN = 8
+const META_TX_LEN = 9
+const META_KEEP_ALIVE = 10
+const META_TX_START = 11
+const META_TENANT_LEN = 14
+const META_IDLEN = 20
+const META_HVLEN = 21
+
+const KIND_NUMBER = 4
+const KIND_STRING = 5
+const KIND_OBJECT = 7
+const ROUTE_CONTEXT = 2
+const ROUTE_DONE = 8
+
+import region srv.rx 0
+import region srv.tx 1
+import region srv.req_meta 2
+import region json.src 3
+import region json.tape 4
+import region json.stack 5
+import region json.out 6
+
+import func http_wire::finalize_json_ok 0
+import func http_wire::finalize_json_status 1
+import func http_wire::tx_append_i64 2
+import func json::parse 3
+import func json::node_kind 4
+import func json::node_off 5
+import func json::node_len 6
+import func json::obj_find_key 7
+import func json::unescape_str 8
+
+export func mcp_proto::prepare 39
+export func mcp_proto::wrap_result 40
+export func mcp_proto::deframe_stdio 41
+export func mcp_proto::rewrite_path 42
+
+proof 1 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
+proof 3 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
+proof 4 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
+
+data seg 0 {
+  S_JSONRPC = "jsonrpc"
+  S_V20 = "2.0"
+  S_ID = "id"
+  S_METHOD = "method"
+  S_PARAMS = "params"
+  S_NAME = "name"
+  S_ARGS = "arguments"
+  S_PROTO = "protocolVersion"
+  M_INIT = "initialize"
+  M_PING = "ping"
+  M_TLIST = "tools/list"
+  M_TCALL = "tools/call"
+  T_CTX = "memory_get_context_bundle"
+  T_REC = "memory_recall"
+  T_SAVE = "memory_save"
+  T_FB = "memory_record_feedback"
+  T_INV = "memory_invalidate_fact"
+  K_ENTITY = "entity_id"
+  K_TENANT = "tenant_id"
+  K_CONTENT = "content"
+  K_RAWC = "raw_content"
+  K_LIMIT = "limit"
+  K_TOPK = "top_k"
+  V_2024 = "2024-11-05"
+  V_2025A = "2025-03-26"
+  V_2025B = "2025-06-18"
+  V_2025C = "2025-11-25"
+  H_CT = "content-type"
+  H_ACC = "accept"
+  V_JSON = "application/json"
+  V_SSE = "text/event-stream"
+  V_STAR = "*/*"
+  S_EMPTY_OBJ = "{}"
+  S_RPC_PRE = "{\"jsonrpc\":\"2.0\",\"id\":"
+  S_RESULT = ",\"result\":"
+  S_ERR_PRE = ",\"error\":{\"code\":"
+  S_E_PARSE = "-32700,\"message\":\"Parse error\"}}"
+  S_E_REQ = "-32600,\"message\":\"Invalid Request\"}}"
+  S_E_METHOD = "-32601,\"message\":\"Method not found\"}}"
+  S_E_PARAMS = "-32602,\"message\":\"Invalid params\"}}"
+  S_E_INTERNAL = "-32603,\"message\":\"Internal error\"}}"
+  S_NULL = "null"
+  S_INIT_A = "{\"protocolVersion\":\""
+  S_INIT_B = "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"nep\",\"version\":\"0.1.0\"}}}"
+  S_RPC_END = "}"
+  S_WRAP_A = ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\""
+  S_WRAP_OK = "\"}],\"isError\":false}}"
+  S_WRAP_ERR = "\"}],\"isError\":true}}"
+  S_TOO_LARGE = "{\\\"error\\\":\\\"response_too_large\\\",\\\"status\\\":500}"
+  S_RAWC_KEY = ",\"raw_content\":"
+  S_TOPK_KEY = ",\"top_k\":"
+  S_HDR_415 = "HTTP/1.1 415 Unsupported Media Type\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+  S_HDR_406 = "HTTP/1.1 406 Not Acceptable\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+  S_CRLF2 = "\r\n\r\n"
+  S_B_415 = "{\"error\":\"unsupported_media_type\",\"status\":415}"
+  S_B_406 = "{\"error\":\"not_acceptable\",\"status\":406}"
+  S_FLUSH_PATH = "/v1/flush"
+  S_MCP_PATH = "/mcp"
+  S_HEX = "0123456789abcdef"
+  S_ESC_U00 = "\\u00"
+  S_TL_HEAD = "{\"tools\":["
+  S_TL_COMMA = ","
+  S_TL_TAIL = "]}}"
+  S_TL_0 = "{\"name\":\"memory_get_context_bundle\",\"description\":\"Return the entity context bundle: hot summary plus the highest-ranked active memories, rendered as escaped XML.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\"],\"additionalProperties\":false}}"
+  S_TL_1 = "{\"name\":\"memory_recall\",\"description\":\"Hybrid recall over the entity memories (vector, full-text and graph signals fused by rank).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"query\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096,\"description\":\"Natural-language search text.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":8,\"description\":\"Maximum memories to return (alias of top_k).\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\",\"query\"],\"additionalProperties\":false}}"
+  S_TL_2 = "{\"name\":\"memory_save\",\"description\":\"Save a conversation turn for an entity; facts are extracted asynchronously. PII is rejected.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"session_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Conversation or session identifier.\"},\"content\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Raw text to remember (alias of raw_content).\"},\"facts\":{\"type\":\"array\",\"maxItems\":64,\"description\":\"Optional pre-extracted facts; each item uses the REST ingest fact shape.\"},\"session_end\":{\"type\":\"boolean\",\"default\":false,\"description\":\"True when the session is finished and the debounce buffer must be flushed.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\",\"session_id\"],\"additionalProperties\":false}}"
+  S_TL_3 = "{\"name\":\"memory_record_feedback\",\"description\":\"Record explicit or implicit feedback for recalled memories; updates their EMA score.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"memory_ids\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":100,\"items\":{\"type\":\"integer\",\"minimum\":1},\"description\":\"Memories that were shown.\"},\"reward\":{\"type\":\"number\",\"minimum\":-1,\"maximum\":1,\"description\":\"Reward signal in [-1, 1].\"},\"explicit\":{\"type\":\"boolean\",\"default\":false,\"description\":\"True when the reward was given explicitly by the user.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\",\"memory_ids\",\"reward\"],\"additionalProperties\":false}}"
+  S_TL_4 = "{\"name\":\"memory_invalidate_fact\",\"description\":\"Close the validity window of one fact (bi-temporal invalidation).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"memory_id\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Memory to invalidate.\"},\"valid_until\":{\"type\":\"string\",\"maxLength\":64,\"description\":\"Optional ISO-8601 timestamp; defaults to now.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\",\"memory_id\"],\"additionalProperties\":false}}"
+}
+
+proof auto rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=1 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=2 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=3 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=4194304 witness=i64:plain
+proof auto rule=region_decl target=5 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
+
+proof auto rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=1 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=2 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=3 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=5 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=6 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=7 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=8 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=9 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=10 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=11 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=12 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=13 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=14 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=15 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=16 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=17 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=18 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=19 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=20 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=21 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=22 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=23 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=24 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=25 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=26 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=27 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=28 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=29 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=30 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=31 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=32 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=33 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=34 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=35 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=36 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=37 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=38 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=mcp_proto::prepare lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=mcp_proto::wrap_result lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=mcp_proto::deframe_stdio lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=mcp_proto::rewrite_path lo=1 hi=i64 witness=i64
+
+func_region_effect func=0 slots=1,2 pre=owned post=owned
+func_region_effect func=1 slots=1,2 pre=owned post=owned
+func_region_effect func=2 slot=1 pre=owned post=owned
+func_region_effect func=3 slots=3,4,5 pre=owned post=owned
+func_region_effect func=4 slot=4 pre=owned post=owned
+func_region_effect func=5 slot=4 pre=owned post=owned
+func_region_effect func=6 slot=4 pre=owned post=owned
+func_region_effect func=7 slots=3,4,6 pre=owned post=owned
+func_region_effect func=8 slots=3,4,6 pre=owned post=owned
+func_region_effect func=9 slot=1 pre=owned post=owned
+func_region_effect func=10 slots=1,3 pre=owned post=owned
+func_region_effect func=11 slot=1 pre=owned post=owned
+func_region_effect func=12 slot=6 pre=owned post=owned
+func_region_effect func=13 slots=3,4,6 pre=owned post=owned
+func_region_effect func=14 slot=3 pre=owned post=owned
+func_region_effect func=15 slots=0,1,2 pre=owned post=owned
+func_region_effect func=16 slots=0,1,2 pre=owned post=owned
+func_region_effect func=17 slots=1,2 pre=owned post=owned
+func_region_effect func=18 slots=0,1,2 pre=owned post=owned
+func_region_effect func=19 slots=0,2 pre=owned post=owned
+func_region_effect func=20 slot=0 pre=owned post=owned
+func_region_effect func=21 slot=0 pre=owned post=owned
+func_region_effect func=22 slot=0 pre=owned post=owned
+func_region_effect func=23 slots=0,2 pre=owned post=owned
+func_region_effect func=24 slots=1,2 pre=owned post=owned
+func_region_effect func=25 slot=4 pre=owned post=owned
+func_region_effect func=26 slot=4 pre=owned post=owned
+func_region_effect func=27 slots=0,2,3,4,5 pre=owned post=owned
+func_region_effect func=28 slots=0,3 pre=owned post=owned
+func_region_effect func=29 slot=0 pre=owned post=owned
+func_region_effect func=30 slots=0,3,4 pre=owned post=owned
+func_region_effect func=31 slot=1 pre=owned post=owned
+func_region_effect func=32 slots=0,1,2 pre=owned post=owned
+func_region_effect func=33 slots=0,1,2,3,4,6 pre=owned post=owned
+func_region_effect func=34 slots=0,1,2 pre=owned post=owned
+func_region_effect func=35 slot=3 pre=owned post=owned
+func_region_effect func=36 slots=0,2,3,4,6 pre=owned post=owned
+func_region_effect func=37 slots=0,1,2,3,4,6 pre=owned post=owned
+func_region_effect func=38 slots=0,1,2,3,4,5,6 pre=owned post=owned
+func_region_effect func=mcp_proto::prepare slots=0,1,2,3,4,5,6 pre=owned post=owned
+func_region_effect func=mcp_proto::wrap_result slots=0,1,2 pre=owned post=owned
+func_region_effect func=mcp_proto::deframe_stdio slots=1,2 pre=owned post=owned
+func_region_effect func=mcp_proto::rewrite_path slot=0 pre=owned post=owned
+
+# lit(seg_off, seg_len, pos) -> new tx pos | -1
+Func 9
+local %soff = 0
+local %slen = 1
+local %pos = 2
+local %i = 3
+$f9_t1 = Add %pos %slen
+$f9_t2 = CmpLt %pos 0
+$f9_t3 = CmpGt $f9_t1 TX_CAP
+$f9_t4 = MaskOr $f9_t2 $f9_t3
+If $f9_t4
+  Return -1
+End
+%i = 0
+Block
+  Loop proof=2
+    $f9_t5 = CmpLt %i %slen
+    $f9_t6 = MaskNot $f9_t5
+    BrIf $f9_t6 1
+    $f9_t7 = Add %soff %i
+    $f9_t8 = ConstDataLoad u8x1 0 $f9_t7
+    $f9_t9 = Add %pos %i
+    RegionStore u8x1 1 $f9_t9 $f9_t8
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f9_t10 = Add %pos %slen
+End $f9_t10
+
+# tx_src(src_off, len, pos): json.src bytes -> srv.tx, returns new pos | -1
+Func 10
+local %soff = 0
+local %slen = 1
+local %pos = 2
+local %i = 3
+$f10_t1 = Add %pos %slen
+$f10_t2 = CmpLt %pos 0
+$f10_t3 = CmpLt %slen 0
+$f10_t4 = MaskOr $f10_t2 $f10_t3
+$f10_t5 = CmpGt $f10_t1 TX_CAP
+$f10_t6 = MaskOr $f10_t4 $f10_t5
+If $f10_t6
+  Return -1
+End
+%i = 0
+Block
+  Loop proof=3
+    $f10_t7 = CmpLt %i %slen
+    $f10_t8 = MaskNot $f10_t7
+    BrIf $f10_t8 1
+    $f10_t9 = Add %soff %i
+    $f10_t10 = RegionLoad u8x1 3 $f10_t9
+    $f10_t11 = Add %pos %i
+    RegionStore u8x1 1 $f10_t11 $f10_t10
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f10_t12 = Add %pos %slen
+End $f10_t12
+
+# esc_tx(src_off, len, pos): JSON-escape srv.tx bytes into srv.tx at pos, returns new pos | -1
+Func 11
+local %soff = 0
+local %slen = 1
+local %pos = 2
+local %i = 3
+local %c = 4
+local %hi = 5
+local %lo = 6
+%i = 0
+Block
+  Loop proof=3
+    $f11_t1 = CmpLt %i %slen
+    $f11_t2 = MaskNot $f11_t1
+    BrIf $f11_t2 1
+    $f11_t3 = Add %pos 8
+    $f11_t4 = CmpGt $f11_t3 TX_CAP
+    If $f11_t4
+      Return -1
+    End
+    $f11_t5 = Add %soff %i
+    $f11_t6 = RegionLoad u8x1 1 $f11_t5
+    %c = Cast $f11_t6
+    $f11_t7 = CmpEq %c 34
+    $f11_t8 = CmpEq %c 92
+    $f11_t9 = CmpEq %c 10
+    $f11_t10 = CmpEq %c 13
+    $f11_t11 = CmpEq %c 9
+    $f11_t12 = CmpLt %c 32
+    $f11_t13 = MaskOr $f11_t7 $f11_t8
+    If $f11_t13
+      $f11_t14 = Cast u8x1 92
+      RegionStore u8x1 1 %pos $f11_t14
+      $f11_t15 = Add %pos 1
+      $f11_t16 = Cast u8x1 %c
+      RegionStore u8x1 1 $f11_t15 $f11_t16
+      %pos = Add %pos 2
+      %i = Add %i 1
+      Br 1
+    End
+    If $f11_t9
+      $f11_t17 = Cast u8x1 92
+      RegionStore u8x1 1 %pos $f11_t17
+      $f11_t18 = Add %pos 1
+      $f11_t19 = Cast u8x1 110
+      RegionStore u8x1 1 $f11_t18 $f11_t19
+      %pos = Add %pos 2
+      %i = Add %i 1
+      Br 1
+    End
+    If $f11_t10
+      $f11_t20 = Cast u8x1 92
+      RegionStore u8x1 1 %pos $f11_t20
+      $f11_t21 = Add %pos 1
+      $f11_t22 = Cast u8x1 114
+      RegionStore u8x1 1 $f11_t21 $f11_t22
+      %pos = Add %pos 2
+      %i = Add %i 1
+      Br 1
+    End
+    If $f11_t11
+      $f11_t23 = Cast u8x1 92
+      RegionStore u8x1 1 %pos $f11_t23
+      $f11_t24 = Add %pos 1
+      $f11_t25 = Cast u8x1 116
+      RegionStore u8x1 1 $f11_t24 $f11_t25
+      %pos = Add %pos 2
+      %i = Add %i 1
+      Br 1
+    End
+    If $f11_t12
+      $f11_t26 = Cast u8x1 92
+      RegionStore u8x1 1 %pos $f11_t26
+      $f11_t27 = Add %pos 1
+      $f11_t28 = Cast u8x1 117
+      RegionStore u8x1 1 $f11_t27 $f11_t28
+      $f11_t29 = Add %pos 2
+      $f11_t30 = Cast u8x1 48
+      RegionStore u8x1 1 $f11_t29 $f11_t30
+      $f11_t31 = Add %pos 3
+      $f11_t32 = Cast u8x1 48
+      RegionStore u8x1 1 $f11_t31 $f11_t32
+      %hi = ShrU %c 4
+      %lo = BitAnd %c 15
+      $f11_t33 = Add %pos 4
+      $f11_t34 = Add S_HEX.off %hi
+      $f11_t35 = ConstDataLoad u8x1 0 $f11_t34
+      $f11_t36 = Cast $f11_t35
+      $f11_t37 = Cast u8x1 $f11_t36
+      RegionStore u8x1 1 $f11_t33 $f11_t37
+      $f11_t38 = Add %pos 5
+      $f11_t39 = Add S_HEX.off %lo
+      $f11_t40 = ConstDataLoad u8x1 0 $f11_t39
+      $f11_t41 = Cast $f11_t40
+      $f11_t42 = Cast u8x1 $f11_t41
+      RegionStore u8x1 1 $f11_t38 $f11_t42
+      %pos = Add %pos 6
+      %i = Add %i 1
+      Br 1
+    End
+    $f11_t43 = Cast u8x1 %c
+    RegionStore u8x1 1 %pos $f11_t43
+    %pos = Add %pos 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %pos
+
+# put_key(seg_off, seg_len): copies a const key to json.out[0..) for obj_find_key
+Func 12
+local %soff = 0
+local %slen = 1
+local %i = 2
+%i = 0
+Block
+  Loop proof=1
+    $f12_t1 = CmpLt %i %slen
+    $f12_t2 = MaskNot $f12_t1
+    BrIf $f12_t2 1
+    $f12_t3 = Add %soff %i
+    $f12_t4 = ConstDataLoad u8x1 0 $f12_t3
+    RegionStore u8x1 6 %i $f12_t4
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %slen
+
+# find(obj_node, key_off, key_len) -> value node index | -1
+Func 13
+local %node = 0
+local %soff = 1
+local %slen = 2
+Call 12(%soff, %slen)
+$f13_t1 = Call json::obj_find_key(%node, 0, %slen)
+End $f13_t1
+
+# src_eq(off, len, seg_off, seg_len) -> 1 if json.src span equals const
+Func 14
+local %off = 0
+local %len = 1
+local %soff = 2
+local %slen = 3
+local %i = 4
+$f14_t1 = CmpEq %len %slen
+$f14_t2 = MaskNot $f14_t1
+If $f14_t2
+  Return 0
+End
+%i = 0
+Block
+  Loop proof=1
+    $f14_t3 = CmpLt %i %len
+    $f14_t4 = MaskNot $f14_t3
+    BrIf $f14_t4 1
+    $f14_t5 = Add %soff %i
+    $f14_t6 = ConstDataLoad u8x1 0 $f14_t5
+    $f14_t7 = Cast $f14_t6
+    $f14_t8 = Add %off %i
+    $f14_t9 = RegionLoad u8x1 3 $f14_t8
+    $f14_t10 = Cast $f14_t9
+    $f14_t11 = CmpEq $f14_t7 $f14_t10
+    $f14_t12 = MaskNot $f14_t11
+    If $f14_t12
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# id_put(pos): appends the stashed JSON-RPC id (srv.rx[ID_OFF..)) to srv.tx
+Func 15
+local %pos = 0
+local %i = 1
+local %n = 2
+%n = RegionLoad i64x1 2 META_IDLEN
+$f15_t1 = Add %pos %n
+$f15_t2 = CmpGt $f15_t1 TX_CAP
+If $f15_t2
+  Return -1
+End
+%i = 0
+Block
+  Loop proof=1
+    $f15_t3 = CmpLt %i %n
+    $f15_t4 = MaskNot $f15_t3
+    BrIf $f15_t4 1
+    $f15_t5 = Add %pos %i
+    $f15_t6 = Add ID_OFF %i
+    $f15_t7 = RegionLoad u8x1 0 $f15_t6
+    RegionStore u8x1 1 $f15_t5 $f15_t7
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f15_t8 = Add %pos %n
+End $f15_t8
+
+# begin(at) -> tx pos after the JSON-RPC envelope prefix and id
+Func 16
+local %at = 0
+local %pos = 1
+%pos = Call 9(S_RPC_PRE.off, S_RPC_PRE.len, %at)
+%pos = Call 15(%pos)
+End %pos
+
+# finish(pos): frames srv.tx[256..pos) as the HTTP 200 JSON response
+Func 17
+local %pos = 0
+$f17_t1 = CmpLt %pos 0
+If $f17_t1
+  Return -1
+End
+$f17_t2 = RegionLoad i64x1 2 META_KEEP_ALIVE
+$f17_t3 = Sub %pos TX_BODY
+$f17_t4 = Call http_wire::finalize_json_ok($f17_t3, $f17_t2)
+End $f17_t4
+
+# err(kind): JSON-RPC error response (1 parse, 2 invalid request, 3 method, 4 params, 5 internal)
+Func 18
+local %kind = 0
+local %pos = 1
+%pos = Call 16(TX_BODY)
+%pos = Call 9(S_ERR_PRE.off, S_ERR_PRE.len, %pos)
+$f18_t1 = CmpEq %kind 1
+If $f18_t1
+  %pos = Call 9(S_E_PARSE.off, S_E_PARSE.len, %pos)
+  Call 17(%pos)
+  Return ROUTE_DONE
+End
+$f18_t2 = CmpEq %kind 2
+If $f18_t2
+  %pos = Call 9(S_E_REQ.off, S_E_REQ.len, %pos)
+  Call 17(%pos)
+  Return ROUTE_DONE
+End
+$f18_t3 = CmpEq %kind 3
+If $f18_t3
+  %pos = Call 9(S_E_METHOD.off, S_E_METHOD.len, %pos)
+  Call 17(%pos)
+  Return ROUTE_DONE
+End
+$f18_t4 = CmpEq %kind 4
+If $f18_t4
+  %pos = Call 9(S_E_PARAMS.off, S_E_PARAMS.len, %pos)
+  Call 17(%pos)
+  Return ROUTE_DONE
+End
+%pos = Call 9(S_E_INTERNAL.off, S_E_INTERNAL.len, %pos)
+Call 17(%pos)
+End ROUTE_DONE
+
+# set_id_null(): stashes JSON null as the response id
+Func 19
+local %i = 0
+%i = 0
+Block
+  Loop proof=1
+    $f19_t1 = CmpLt %i 4
+    $f19_t2 = MaskNot $f19_t1
+    BrIf $f19_t2 1
+    $f19_t3 = Add ID_OFF %i
+    $f19_t4 = Add S_NULL.off %i
+    $f19_t5 = ConstDataLoad u8x1 0 $f19_t4
+    RegionStore u8x1 0 $f19_t3 $f19_t5
+    %i = Add %i 1
+    Br 0
+  End
+End
+RegionStore i64x1 2 META_IDLEN 4
+End 0
+
+# rx_match_ci(off, seg_off, seg_len): ASCII case-insensitive compare of srv.rx with a lowercase const
+Func 20
+local %off = 0
+local %soff = 1
+local %slen = 2
+local %i = 3
+local %c = 4
+%i = 0
+Block
+  Loop proof=1
+    $f20_t1 = CmpLt %i %slen
+    $f20_t2 = MaskNot $f20_t1
+    BrIf $f20_t2 1
+    $f20_t3 = Add %off %i
+    $f20_t4 = RegionLoad u8x1 0 $f20_t3
+    %c = Cast $f20_t4
+    $f20_t5 = CmpLt %c 65
+    $f20_t6 = MaskNot $f20_t5
+    $f20_t7 = CmpGt %c 90
+    $f20_t8 = MaskNot $f20_t7
+    $f20_t9 = MaskAnd $f20_t6 $f20_t8
+    If $f20_t9
+      %c = Add %c 32
+    End
+    $f20_t10 = Add %soff %i
+    $f20_t11 = ConstDataLoad u8x1 0 $f20_t10
+    $f20_t12 = Cast $f20_t11
+    $f20_t13 = CmpEq %c $f20_t12
+    $f20_t14 = MaskNot $f20_t13
+    If $f20_t14
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# rx_eq(off, seg_off, seg_len): exact byte compare of srv.rx with a const
+Func 21
+local %off = 0
+local %soff = 1
+local %slen = 2
+local %i = 3
+%i = 0
+Block
+  Loop proof=1
+    $f21_t1 = CmpLt %i %slen
+    $f21_t2 = MaskNot $f21_t1
+    BrIf $f21_t2 1
+    $f21_t3 = Add %off %i
+    $f21_t4 = RegionLoad u8x1 0 $f21_t3
+    $f21_t5 = Cast $f21_t4
+    $f21_t6 = Add %soff %i
+    $f21_t7 = ConstDataLoad u8x1 0 $f21_t6
+    $f21_t8 = Cast $f21_t7
+    $f21_t9 = CmpEq $f21_t5 $f21_t8
+    $f21_t10 = MaskNot $f21_t9
+    If $f21_t10
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# contains_ci(off, len, seg_off, seg_len): srv.rx span contains the lowercase const (ASCII case-insensitive)
+Func 22
+local %off = 0
+local %len = 1
+local %soff = 2
+local %slen = 3
+local %i = 4
+$f22_t1 = Sub %len %slen
+%i = 0
+Block
+  Loop proof=1
+    $f22_t2 = CmpGt %i $f22_t1
+    BrIf $f22_t2 1
+    $f22_t3 = Add %off %i
+    $f22_t4 = Call 20($f22_t3, %soff, %slen)
+    $f22_t5 = CmpEq $f22_t4 1
+    If $f22_t5
+      Return 1
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# find_header(name_off, name_len) -> value offset in srv.rx | -1; value length in req_meta[21]
+Func 23
+local %noff = 0
+local %nlen = 1
+local %p = 2
+local %e = 3
+local %hend = 4
+local %ve = 5
+local %vs = 6
+local %ll = 7
+local %c = 8
+%hend = RegionLoad i64x1 2 META_HDR_END
+%p = 0
+Block
+  Loop proof=3
+    $f23_t1 = CmpLt %p %hend
+    $f23_t2 = MaskNot $f23_t1
+    BrIf $f23_t2 1
+    $f23_t3 = RegionLoad u8x1 0 %p
+    %c = Cast $f23_t3
+    %p = Add %p 1
+    $f23_t4 = CmpEq %c 10
+    BrIf $f23_t4 1
+    Br 0
+  End
+End
+Block
+  Loop proof=3
+    $f23_t5 = Add %p 2
+    $f23_t6 = CmpLt $f23_t5 %hend
+    $f23_t7 = MaskNot $f23_t6
+    BrIf $f23_t7 1
+    %e = Add %p 0
+    Block
+      Loop proof=3
+        $f23_t8 = CmpLt %e %hend
+        $f23_t9 = MaskNot $f23_t8
+        BrIf $f23_t9 1
+        $f23_t10 = RegionLoad u8x1 0 %e
+        %c = Cast $f23_t10
+        $f23_t11 = CmpEq %c 10
+        BrIf $f23_t11 1
+        %e = Add %e 1
+        Br 0
+      End
+    End
+    %ll = Sub %e %p
+    $f23_t12 = CmpGt %ll 0
+    If $f23_t12
+      $f23_t13 = Add %p %ll
+      $f23_t14 = Sub $f23_t13 1
+      $f23_t15 = RegionLoad u8x1 0 $f23_t14
+      $f23_t16 = Cast $f23_t15
+      $f23_t17 = CmpEq $f23_t16 13
+      If $f23_t17
+        %ll = Sub %ll 1
+      End
+    End
+    $f23_t18 = CmpGt %ll %nlen
+    If $f23_t18
+      $f23_t19 = Add %p %nlen
+      $f23_t20 = RegionLoad u8x1 0 $f23_t19
+      $f23_t21 = Cast $f23_t20
+      $f23_t22 = CmpEq $f23_t21 58
+      If $f23_t22
+        $f23_t23 = Call 20(%p, %noff, %nlen)
+        $f23_t24 = CmpEq $f23_t23 1
+        If $f23_t24
+          %vs = Add %p %nlen
+          %vs = Add %vs 1
+          %ve = Add %p %ll
+          Block
+            Loop proof=3
+              $f23_t25 = CmpLt %vs %ve
+              $f23_t26 = MaskNot $f23_t25
+              BrIf $f23_t26 1
+              $f23_t27 = RegionLoad u8x1 0 %vs
+              $f23_t28 = Cast $f23_t27
+              $f23_t29 = CmpEq $f23_t28 32
+              $f23_t30 = CmpEq $f23_t28 9
+              $f23_t31 = MaskOr $f23_t29 $f23_t30
+              $f23_t32 = MaskNot $f23_t31
+              BrIf $f23_t32 1
+              %vs = Add %vs 1
+              Br 0
+            End
+          End
+          $f23_t33 = Sub %ve %vs
+          RegionStore i64x1 2 META_HVLEN $f23_t33
+          Return %vs
+        End
+      End
+    End
+    %p = Add %e 1
+    Br 0
+  End
+End
+End -1
+
+# raw_http(which): writes a complete HTTP 415 (1) / 406 (2) response at srv.tx[0..)
+Func 24
+local %which = 0
+local %pos = 1
+local %bl = 2
+local %bo = 3
+$f24_t1 = CmpEq %which 1
+If $f24_t1
+  %pos = Call 9(S_HDR_415.off, S_HDR_415.len, 0)
+  %bo = Add S_B_415.off 0
+  %bl = Add S_B_415.len 0
+Else
+  %pos = Call 9(S_HDR_406.off, S_HDR_406.len, 0)
+  %bo = Add S_B_406.off 0
+  %bl = Add S_B_406.len 0
+End
+%pos = Call http_wire::tx_append_i64(%bl, %pos)
+%pos = Call 9(S_CRLF2.off, S_CRLF2.len, %pos)
+%pos = Call 9(%bo, %bl, %pos)
+RegionStore i64x1 2 META_TX_START 0
+RegionStore i64x1 2 META_TX_LEN %pos
+RegionStore i64x1 2 META_KEEP_ALIVE 0
+End ROUTE_DONE
+
+# raw_off(node): raw JSON byte offset of a value (strings include the opening quote)
+Func 25
+local %node = 0
+$f25_t1 = Call json::node_kind(%node)
+$f25_t2 = Call json::node_off(%node)
+$f25_t3 = CmpEq $f25_t1 KIND_STRING
+If $f25_t3
+  $f25_t4 = Sub $f25_t2 1
+  Return $f25_t4
+End
+End $f25_t2
+
+# raw_len(node): raw JSON byte length of a value (strings include both quotes)
+Func 26
+local %node = 0
+$f26_t1 = Call json::node_kind(%node)
+$f26_t2 = Call json::node_len(%node)
+$f26_t3 = CmpEq $f26_t1 KIND_STRING
+If $f26_t3
+  $f26_t4 = Add $f26_t2 2
+  Return $f26_t4
+End
+End $f26_t2
+
+# parse_request_body() -> node count (>0) | <=0 on parse failure
+Func 27
+local %boff = 0
+local %blen = 1
+local %i = 2
+local %jl = 3
+local %d = 4
+%boff = RegionLoad i64x1 2 META_BODY_OFF
+%blen = RegionLoad i64x1 2 META_BODY_LEN
+$f27_t1 = CmpLt %blen 1
+If $f27_t1
+  Return 0
+End
+%jl = RegionLen 3
+$f27_t2 = CmpLt %jl %blen
+If $f27_t2
+  %d = Sub %blen %jl
+  RegionGrow 3 %d
+End
+%i = 0
+Block
+  Loop proof=4
+    $f27_t3 = CmpLt %i %blen
+    $f27_t4 = MaskNot $f27_t3
+    BrIf $f27_t4 1
+    $f27_t5 = Add %boff %i
+    $f27_t6 = RegionLoad u8x1 0 $f27_t5
+    RegionStore u8x1 3 %i $f27_t6
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f27_t7 = Call json::parse(%blen)
+End $f27_t7
+
+# span_to_rx(src_off, len, dst): json.src bytes -> srv.rx[dst..)
+Func 28
+local %soff = 0
+local %slen = 1
+local %dst = 2
+local %i = 3
+%i = 0
+Block
+  Loop proof=4
+    $f28_t1 = CmpLt %i %slen
+    $f28_t2 = MaskNot $f28_t1
+    BrIf $f28_t2 1
+    $f28_t3 = Add %dst %i
+    $f28_t4 = Add %soff %i
+    $f28_t5 = RegionLoad u8x1 3 $f28_t4
+    RegionStore u8x1 0 $f28_t3 $f28_t5
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %slen
+
+# const_to_rx(seg_off, seg_len, dst): const bytes -> srv.rx[dst..)
+Func 29
+local %soff = 0
+local %slen = 1
+local %dst = 2
+local %i = 3
+%i = 0
+Block
+  Loop proof=1
+    $f29_t1 = CmpLt %i %slen
+    $f29_t2 = MaskNot $f29_t1
+    BrIf $f29_t2 1
+    $f29_t3 = Add %dst %i
+    $f29_t4 = Add %soff %i
+    $f29_t5 = ConstDataLoad u8x1 0 $f29_t4
+    RegionStore u8x1 0 $f29_t3 $f29_t5
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %slen
+
+# alias_append(n, value_node, key_off, key_len): rewrites the args object in srv.rx[0..n) as {...,"alias":<value>} -> new length | -1
+Func 30
+local %n = 0
+local %vnode = 1
+local %koff = 2
+local %klen = 3
+local %p = 4
+local %vo = 5
+local %vl = 6
+local %i = 7
+%vo = Call 25(%vnode)
+%vl = Call 26(%vnode)
+$f30_t1 = Add %n %klen
+$f30_t2 = Add $f30_t1 %vl
+$f30_t3 = Add $f30_t2 2
+$f30_t4 = CmpGt $f30_t3 MAX_REQ
+If $f30_t4
+  Return -1
+End
+%p = Sub %n 1
+%i = Call 29(%koff, %klen, %p)
+%p = Add %p %i
+%i = Call 28(%vo, %vl, %p)
+%p = Add %p %i
+$f30_t5 = Cast u8x1 125
+RegionStore u8x1 0 %p $f30_t5
+$f30_t6 = Add %p 1
+End $f30_t6
+
+# body_start(start, total): index in srv.tx right after the first CRLFCRLF | -1
+Func 31
+local %start = 0
+local %total = 1
+local %i = 2
+local %e = 3
+%i = Add %start 0
+$f31_t1 = Add %start %total
+%e = Sub $f31_t1 3
+Block
+  Loop proof=1
+    $f31_t2 = CmpLt %i %e
+    $f31_t3 = MaskNot $f31_t2
+    BrIf $f31_t3 1
+    $f31_t4 = RegionLoad u8x1 1 %i
+    $f31_t5 = Cast $f31_t4
+    $f31_t6 = CmpEq $f31_t5 13
+    If $f31_t6
+      $f31_t7 = Add %i 1
+      $f31_t8 = RegionLoad u8x1 1 $f31_t7
+      $f31_t9 = Cast $f31_t8
+      $f31_t10 = Add %i 2
+      $f31_t11 = RegionLoad u8x1 1 $f31_t10
+      $f31_t12 = Cast $f31_t11
+      $f31_t13 = Add %i 3
+      $f31_t14 = RegionLoad u8x1 1 $f31_t13
+      $f31_t15 = Cast $f31_t14
+      $f31_t16 = CmpEq $f31_t9 10
+      $f31_t17 = CmpEq $f31_t12 13
+      $f31_t18 = MaskAnd $f31_t16 $f31_t17
+      $f31_t19 = CmpEq $f31_t15 10
+      $f31_t20 = MaskAnd $f31_t18 $f31_t19
+      If $f31_t20
+        $f31_t21 = Add %i 4
+        Return $f31_t21
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End -1
+
+# ok_result(seg_off, seg_len): frames a JSON-RPC success response with a const result
+Func 32
+local %soff = 0
+local %slen = 1
+local %pos = 2
+%pos = Call 16(TX_BODY)
+%pos = Call 9(S_RESULT.off, S_RESULT.len, %pos)
+%pos = Call 9(%soff, %slen, %pos)
+%pos = Call 9(S_RPC_END.off, S_RPC_END.len, %pos)
+Call 17(%pos)
+End ROUTE_DONE
+
+# do_initialize(params_node | -1): negotiates the protocol version and answers
+Func 33
+local %pn = 0
+local %pos = 1
+local %vn = 2
+local %vo = 3
+local %vl = 4
+local %so = 5
+local %sl = 6
+%so = Add V_2025B.off 0
+%sl = Add V_2025B.len 0
+$f33_t1 = CmpLt %pn 0
+$f33_t2 = MaskNot $f33_t1
+If $f33_t2
+  %vn = Call 13(%pn, S_PROTO.off, S_PROTO.len)
+  $f33_t3 = CmpLt %vn 0
+  $f33_t4 = MaskNot $f33_t3
+  If $f33_t4
+    $f33_t5 = Call json::node_kind(%vn)
+    $f33_t6 = CmpEq $f33_t5 KIND_STRING
+    If $f33_t6
+      %vo = Call json::node_off(%vn)
+      %vl = Call json::node_len(%vn)
+      $f33_t7 = Call 14(%vo, %vl, V_2024.off, V_2024.len)
+      $f33_t8 = CmpEq $f33_t7 1
+      If $f33_t8
+        %so = Add V_2024.off 0
+        %sl = Add V_2024.len 0
+      End
+      $f33_t9 = Call 14(%vo, %vl, V_2025A.off, V_2025A.len)
+      $f33_t10 = CmpEq $f33_t9 1
+      If $f33_t10
+        %so = Add V_2025A.off 0
+        %sl = Add V_2025A.len 0
+      End
+      $f33_t11 = Call 14(%vo, %vl, V_2025B.off, V_2025B.len)
+      $f33_t12 = CmpEq $f33_t11 1
+      If $f33_t12
+        %so = Add V_2025B.off 0
+        %sl = Add V_2025B.len 0
+      End
+      $f33_t13 = Call 14(%vo, %vl, V_2025C.off, V_2025C.len)
+      $f33_t14 = CmpEq $f33_t13 1
+      If $f33_t14
+        %so = Add V_2025C.off 0
+        %sl = Add V_2025C.len 0
+      End
+    End
+  End
+End
+%pos = Call 16(TX_BODY)
+%pos = Call 9(S_RESULT.off, S_RESULT.len, %pos)
+%pos = Call 9(S_INIT_A.off, S_INIT_A.len, %pos)
+%pos = Call 9(%so, %sl, %pos)
+%pos = Call 9(S_INIT_B.off, S_INIT_B.len, %pos)
+Call 17(%pos)
+End ROUTE_DONE
+
+# do_tools_list(): static tools/list result
+Func 34
+local %pos = 0
+%pos = Call 16(TX_BODY)
+%pos = Call 9(S_RESULT.off, S_RESULT.len, %pos)
+%pos = Call 9(S_TL_HEAD.off, S_TL_HEAD.len, %pos)
+%pos = Call 9(S_TL_0.off, S_TL_0.len, %pos)
+%pos = Call 9(S_TL_COMMA.off, S_TL_COMMA.len, %pos)
+%pos = Call 9(S_TL_1.off, S_TL_1.len, %pos)
+%pos = Call 9(S_TL_COMMA.off, S_TL_COMMA.len, %pos)
+%pos = Call 9(S_TL_2.off, S_TL_2.len, %pos)
+%pos = Call 9(S_TL_COMMA.off, S_TL_COMMA.len, %pos)
+%pos = Call 9(S_TL_3.off, S_TL_3.len, %pos)
+%pos = Call 9(S_TL_COMMA.off, S_TL_COMMA.len, %pos)
+%pos = Call 9(S_TL_4.off, S_TL_4.len, %pos)
+%pos = Call 9(S_TL_TAIL.off, S_TL_TAIL.len, %pos)
+Call 17(%pos)
+End ROUTE_DONE
+
+# tool_route(off, len): tool name -> REST route code (2..6) | 0
+Func 35
+local %off = 0
+local %len = 1
+$f35_t1 = Call 14(%off, %len, T_CTX.off, T_CTX.len)
+$f35_t2 = CmpEq $f35_t1 1
+If $f35_t2
+  Return 2
+End
+$f35_t3 = Call 14(%off, %len, T_REC.off, T_REC.len)
+$f35_t4 = CmpEq $f35_t3 1
+If $f35_t4
+  Return 3
+End
+$f35_t5 = Call 14(%off, %len, T_SAVE.off, T_SAVE.len)
+$f35_t6 = CmpEq $f35_t5 1
+If $f35_t6
+  Return 4
+End
+$f35_t7 = Call 14(%off, %len, T_FB.off, T_FB.len)
+$f35_t8 = CmpEq $f35_t7 1
+If $f35_t8
+  Return 5
+End
+$f35_t9 = Call 14(%off, %len, T_INV.off, T_INV.len)
+$f35_t10 = CmpEq $f35_t9 1
+If $f35_t10
+  Return 6
+End
+End 0
+
+# ctx_args(args_node): context tool entity_id/tenant_id -> srv.rx / req_meta; 0 ok | 1 invalid
+Func 36
+local %an = 0
+local %en = 1
+local %tn = 2
+local %L = 3
+local %ex = 4
+local %i = 5
+local %a = 6
+local %b = 7
+%en = Call 13(%an, K_ENTITY.off, K_ENTITY.len)
+$f36_t1 = CmpLt %en 0
+If $f36_t1
+  Return 1
+End
+$f36_t2 = Call json::node_kind(%en)
+$f36_t3 = CmpEq $f36_t2 KIND_STRING
+$f36_t4 = MaskNot $f36_t3
+If $f36_t4
+  Return 1
+End
+%L = Call json::unescape_str(%en, 0)
+$f36_t5 = CmpLt %L 1
+$f36_t6 = CmpGt %L 256
+$f36_t7 = MaskOr $f36_t5 $f36_t6
+If $f36_t7
+  Return 1
+End
+%i = 0
+Block
+  Loop proof=2
+    $f36_t8 = CmpLt %i %L
+    $f36_t9 = MaskNot $f36_t8
+    BrIf $f36_t9 1
+    $f36_t10 = RegionLoad u8x1 6 %i
+    %a = Cast $f36_t10
+    $f36_t11 = CmpLt %a 32
+    $f36_t12 = CmpEq %a 127
+    $f36_t13 = MaskOr $f36_t11 $f36_t12
+    $f36_t14 = CmpEq %a 47
+    $f36_t15 = MaskOr $f36_t13 $f36_t14
+    If $f36_t15
+      Return 1
+    End
+    $f36_t16 = Add ENT_DST %i
+    $f36_t17 = RegionLoad u8x1 6 %i
+    RegionStore u8x1 0 $f36_t16 $f36_t17
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f36_t18 = CmpGt %L 2
+$f36_t19 = MaskNot $f36_t18
+If $f36_t19
+  $f36_t20 = RegionLoad u8x1 6 0
+  %a = Cast $f36_t20
+  $f36_t21 = CmpEq %a 46
+  If $f36_t21
+    $f36_t22 = CmpEq %L 1
+    If $f36_t22
+      Return 1
+    End
+    $f36_t23 = RegionLoad u8x1 6 1
+    %b = Cast $f36_t23
+    $f36_t24 = CmpEq %b 46
+    If $f36_t24
+      Return 1
+    End
+  End
+End
+RegionStore i64x1 2 META_ENTITY_OFF ENT_DST
+RegionStore i64x1 2 META_ENTITY_LEN %L
+%tn = Call 13(%an, K_TENANT.off, K_TENANT.len)
+$f36_t25 = CmpLt %tn 0
+$f36_t26 = MaskNot $f36_t25
+If $f36_t26
+  $f36_t27 = Call json::node_kind(%tn)
+  $f36_t28 = CmpEq $f36_t27 KIND_STRING
+  $f36_t29 = MaskNot $f36_t28
+  If $f36_t29
+    Return 1
+  End
+  %L = Call json::unescape_str(%tn, 0)
+  $f36_t30 = CmpLt %L 1
+  $f36_t31 = CmpGt %L 64
+  $f36_t32 = MaskOr $f36_t30 $f36_t31
+  If $f36_t32
+    Return 1
+  End
+  %ex = RegionLoad i64x1 2 META_TENANT_LEN
+  $f36_t33 = CmpLt %ex 0
+  $f36_t34 = MaskNot $f36_t33
+  If $f36_t34
+    $f36_t35 = CmpEq %ex %L
+    $f36_t36 = MaskNot $f36_t35
+    If $f36_t36
+      Return 1
+    End
+    %i = 0
+    Block
+      Loop proof=2
+        $f36_t37 = CmpLt %i %L
+        $f36_t38 = MaskNot $f36_t37
+        BrIf $f36_t38 1
+        $f36_t39 = Add TEN_DST %i
+        $f36_t40 = RegionLoad u8x1 0 $f36_t39
+        %a = Cast $f36_t40
+        $f36_t41 = RegionLoad u8x1 6 %i
+        %b = Cast $f36_t41
+        $f36_t42 = CmpEq %a %b
+        $f36_t43 = MaskNot $f36_t42
+        If $f36_t43
+          Return 1
+        End
+        %i = Add %i 1
+        Br 0
+      End
+    End
+  Else
+    %i = 0
+    Block
+      Loop proof=2
+        $f36_t44 = CmpLt %i %L
+        $f36_t45 = MaskNot $f36_t44
+        BrIf $f36_t45 1
+        $f36_t46 = Add TEN_DST %i
+        $f36_t47 = RegionLoad u8x1 6 %i
+        RegionStore u8x1 0 $f36_t46 $f36_t47
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    RegionStore i64x1 2 META_TENANT_LEN %L
+  End
+End
+End 0
+
+# do_tools_call(params_node | -1): validates a tools/call request and rewrites it into a REST-style call
+Func 37
+local %pn = 0
+local %nn = 1
+local %an = 2
+local %ak = 3
+local %route = 4
+local %n = 5
+local %vn = 6
+local %ro = 7
+local %rl = 8
+local %ec = 9
+$f37_t1 = CmpLt %pn 0
+If $f37_t1
+  $f37_t2 = Call 18(4)
+  Return $f37_t2
+End
+$f37_t3 = Call json::node_kind(%pn)
+$f37_t4 = CmpEq $f37_t3 KIND_OBJECT
+$f37_t5 = MaskNot $f37_t4
+If $f37_t5
+  $f37_t6 = Call 18(4)
+  Return $f37_t6
+End
+%nn = Call 13(%pn, S_NAME.off, S_NAME.len)
+$f37_t7 = CmpLt %nn 0
+If $f37_t7
+  $f37_t8 = Call 18(4)
+  Return $f37_t8
+End
+$f37_t9 = Call json::node_kind(%nn)
+$f37_t10 = CmpEq $f37_t9 KIND_STRING
+$f37_t11 = MaskNot $f37_t10
+If $f37_t11
+  $f37_t12 = Call 18(4)
+  Return $f37_t12
+End
+%ro = Call json::node_off(%nn)
+%rl = Call json::node_len(%nn)
+%route = Call 35(%ro, %rl)
+$f37_t13 = CmpLt %route 1
+If $f37_t13
+  $f37_t14 = Call 18(4)
+  Return $f37_t14
+End
+%an = Call 13(%pn, S_ARGS.off, S_ARGS.len)
+$f37_t15 = CmpLt %an 0
+If $f37_t15
+  $f37_t16 = Cast u8x1 123
+  RegionStore u8x1 0 0 $f37_t16
+  $f37_t17 = Cast u8x1 125
+  RegionStore u8x1 0 1 $f37_t17
+  %n = 2
+  %an = -1
+Else
+  $f37_t18 = Call json::node_kind(%an)
+  $f37_t19 = CmpEq $f37_t18 KIND_OBJECT
+  $f37_t20 = MaskNot $f37_t19
+  If $f37_t20
+    $f37_t21 = Call 18(4)
+    Return $f37_t21
+  End
+  %ro = Call json::node_off(%an)
+  %rl = Call json::node_len(%an)
+  $f37_t22 = CmpGt %rl MAX_WRAP_BODY
+  If $f37_t22
+    $f37_t23 = Call 18(4)
+    Return $f37_t23
+  End
+  %n = Call 28(%ro, %rl, 0)
+End
+$f37_t24 = CmpLt %an 0
+$f37_t25 = MaskNot $f37_t24
+If $f37_t25
+  $f37_t26 = CmpEq %route ROUTE_CONTEXT
+  If $f37_t26
+    %ec = Call 36(%an)
+    $f37_t27 = CmpEq %ec 0
+    $f37_t28 = MaskNot $f37_t27
+    If $f37_t28
+      $f37_t29 = Call 18(4)
+      Return $f37_t29
+    End
+  End
+  $f37_t30 = CmpEq %route 4
+  If $f37_t30
+    %vn = Call 13(%an, K_CONTENT.off, K_CONTENT.len)
+    $f37_t31 = CmpLt %vn 0
+    $f37_t32 = MaskNot $f37_t31
+    If $f37_t32
+      %ec = Call 13(%an, K_RAWC.off, K_RAWC.len)
+      $f37_t33 = CmpLt %ec 0
+      If $f37_t33
+        %n = Call 30(%n, %vn, S_RAWC_KEY.off, S_RAWC_KEY.len)
+        $f37_t34 = CmpLt %n 0
+        If $f37_t34
+          $f37_t35 = Call 18(4)
+          Return $f37_t35
+        End
+      End
+    End
+  End
+  $f37_t36 = CmpEq %route 3
+  If $f37_t36
+    %vn = Call 13(%an, K_LIMIT.off, K_LIMIT.len)
+    $f37_t37 = CmpLt %vn 0
+    $f37_t38 = MaskNot $f37_t37
+    If $f37_t38
+      %ec = Call 13(%an, K_TOPK.off, K_TOPK.len)
+      $f37_t39 = CmpLt %ec 0
+      If $f37_t39
+        %n = Call 30(%n, %vn, S_TOPK_KEY.off, S_TOPK_KEY.len)
+        $f37_t40 = CmpLt %n 0
+        If $f37_t40
+          $f37_t41 = Call 18(4)
+          Return $f37_t41
+        End
+      End
+    End
+  End
+End
+RegionStore i64x1 2 META_BODY_OFF 0
+RegionStore i64x1 2 META_BODY_LEN %n
+RegionStore i64x1 2 META_ROUTE %route
+End %route
+
+# prep(): validates the HTTP envelope + JSON-RPC request, answers protocol methods, rewrites tools/call
+Func 38
+local %hv = 0
+local %hl = 1
+local %accv = 2
+local %idn = 3
+local %k = 4
+local %moff = 5
+local %mlen = 6
+local %jr = 7
+local %mt = 8
+local %pn = 9
+local %n = 10
+local %ok = 11
+local %so = 12
+local %sl = 13
+local %i = 14
+%hv = Call 23(H_CT.off, H_CT.len)
+$f38_t1 = CmpLt %hv 0
+If $f38_t1
+  $f38_t2 = Call 24(1)
+  Return $f38_t2
+End
+%hl = RegionLoad i64x1 2 META_HVLEN
+$f38_t3 = CmpLt %hl 16
+If $f38_t3
+  $f38_t4 = Call 24(1)
+  Return $f38_t4
+End
+$f38_t5 = Call 20(%hv, V_JSON.off, V_JSON.len)
+$f38_t6 = CmpEq $f38_t5 1
+$f38_t7 = MaskNot $f38_t6
+If $f38_t7
+  $f38_t8 = Call 24(1)
+  Return $f38_t8
+End
+%accv = Call 23(H_ACC.off, H_ACC.len)
+$f38_t9 = CmpLt %accv 0
+$f38_t10 = MaskNot $f38_t9
+If $f38_t10
+  %hl = RegionLoad i64x1 2 META_HVLEN
+  $f38_t11 = Call 22(%accv, %hl, V_JSON.off, V_JSON.len)
+  $f38_t12 = Call 22(%accv, %hl, V_SSE.off, V_SSE.len)
+  $f38_t13 = Call 22(%accv, %hl, V_STAR.off, V_STAR.len)
+  $f38_t14 = CmpEq $f38_t11 1
+  $f38_t15 = CmpEq $f38_t12 1
+  $f38_t16 = MaskOr $f38_t14 $f38_t15
+  $f38_t17 = CmpEq $f38_t13 1
+  $f38_t18 = MaskOr $f38_t16 $f38_t17
+  $f38_t19 = MaskNot $f38_t18
+  If $f38_t19
+    $f38_t20 = Call 24(2)
+    Return $f38_t20
+  End
+End
+Call 19()
+%n = Call 27()
+$f38_t21 = CmpLt %n 1
+If $f38_t21
+  $f38_t22 = Call 18(1)
+  Return $f38_t22
+End
+$f38_t23 = Call json::node_kind(0)
+$f38_t24 = CmpEq $f38_t23 KIND_OBJECT
+$f38_t25 = MaskNot $f38_t24
+If $f38_t25
+  $f38_t26 = Call 18(2)
+  Return $f38_t26
+End
+%idn = Call 13(0, S_ID.off, S_ID.len)
+%jr = Call 13(0, S_JSONRPC.off, S_JSONRPC.len)
+%mt = Call 13(0, S_METHOD.off, S_METHOD.len)
+$f38_t27 = CmpLt %mt 0
+If $f38_t27
+  $f38_t28 = Call 18(2)
+  Return $f38_t28
+End
+$f38_t29 = Call json::node_kind(%mt)
+$f38_t30 = CmpEq $f38_t29 KIND_STRING
+$f38_t31 = MaskNot $f38_t30
+If $f38_t31
+  $f38_t32 = Call 18(2)
+  Return $f38_t32
+End
+$f38_t33 = CmpLt %idn 0
+If $f38_t33
+  $f38_t34 = RegionLoad i64x1 2 META_KEEP_ALIVE
+  Call http_wire::finalize_json_status(202, 0, $f38_t34)
+  Return ROUTE_DONE
+End
+$f38_t35 = Call json::node_kind(%idn)
+$f38_t36 = CmpEq $f38_t35 KIND_NUMBER
+$f38_t37 = CmpEq $f38_t35 KIND_STRING
+$f38_t38 = MaskOr $f38_t36 $f38_t37
+$f38_t39 = MaskNot $f38_t38
+If $f38_t39
+  $f38_t40 = Call 18(2)
+  Return $f38_t40
+End
+%so = Call 25(%idn)
+%sl = Call 26(%idn)
+$f38_t41 = CmpGt %sl ID_MAX
+If $f38_t41
+  $f38_t42 = Call 18(2)
+  Return $f38_t42
+End
+Call 28(%so, %sl, ID_OFF)
+RegionStore i64x1 2 META_IDLEN %sl
+$f38_t43 = CmpLt %jr 0
+If $f38_t43
+  $f38_t44 = Call 18(2)
+  Return $f38_t44
+End
+$f38_t45 = Call json::node_kind(%jr)
+$f38_t46 = CmpEq $f38_t45 KIND_STRING
+$f38_t47 = MaskNot $f38_t46
+If $f38_t47
+  $f38_t48 = Call 18(2)
+  Return $f38_t48
+End
+%so = Call json::node_off(%jr)
+%sl = Call json::node_len(%jr)
+$f38_t49 = Call 14(%so, %sl, S_V20.off, S_V20.len)
+$f38_t50 = CmpEq $f38_t49 1
+$f38_t51 = MaskNot $f38_t50
+If $f38_t51
+  $f38_t52 = Call 18(2)
+  Return $f38_t52
+End
+%moff = Call json::node_off(%mt)
+%mlen = Call json::node_len(%mt)
+%pn = Call 13(0, S_PARAMS.off, S_PARAMS.len)
+$f38_t53 = Call 14(%moff, %mlen, M_INIT.off, M_INIT.len)
+$f38_t54 = CmpEq $f38_t53 1
+If $f38_t54
+  $f38_t55 = Call 33(%pn)
+  Return $f38_t55
+End
+$f38_t56 = Call 14(%moff, %mlen, M_PING.off, M_PING.len)
+$f38_t57 = CmpEq $f38_t56 1
+If $f38_t57
+  $f38_t58 = Call 32(S_EMPTY_OBJ.off, S_EMPTY_OBJ.len)
+  Return $f38_t58
+End
+$f38_t59 = Call 14(%moff, %mlen, M_TLIST.off, M_TLIST.len)
+$f38_t60 = CmpEq $f38_t59 1
+If $f38_t60
+  $f38_t61 = Call 34()
+  Return $f38_t61
+End
+$f38_t62 = Call 14(%moff, %mlen, M_TCALL.off, M_TCALL.len)
+$f38_t63 = CmpEq $f38_t62 1
+If $f38_t63
+  $f38_t64 = Call 37(%pn)
+  Return $f38_t64
+End
+$f38_t65 = Call 18(3)
+End $f38_t65
+
+# mcp_proto::prepare(): entry used by the HTTP/stdio loop after parse_request; returns route 2..6 or 8 (response framed)
+Func mcp_proto::prepare
+local %r = 0
+%r = Call 38()
+RegionStore i64x1 2 META_ROUTE %r
+End %r
+
+# mcp_proto::wrap_result(idlen, ka): wraps the REST response in srv.tx into a JSON-RPC tools/call result (HTTP 200)
+Func mcp_proto::wrap_result
+local %idlen = 0
+local %ka = 1
+local %start = 2
+local %total = 3
+local %bs = 4
+local %blen = 5
+local %st = 6
+local %iserr = 7
+local %pos = 8
+local %L = 9
+local %i = 10
+%start = RegionLoad i64x1 2 META_TX_START
+%total = RegionLoad i64x1 2 META_TX_LEN
+RegionStore i64x1 2 META_IDLEN %idlen
+%bs = Call 31(%start, %total)
+$f40_t1 = CmpLt %bs 0
+If $f40_t1
+  $f40_t2 = Add %start %total
+  %bs = Add $f40_t2 0
+End
+$f40_t3 = Add %start %total
+%blen = Sub $f40_t3 %bs
+$f40_t4 = Add %start 9
+$f40_t5 = RegionLoad u8x1 1 $f40_t4
+$f40_t6 = Cast $f40_t5
+$f40_t7 = Sub $f40_t6 48
+$f40_t8 = Add %start 10
+$f40_t9 = RegionLoad u8x1 1 $f40_t8
+$f40_t10 = Cast $f40_t9
+$f40_t11 = Sub $f40_t10 48
+$f40_t12 = Add %start 11
+$f40_t13 = RegionLoad u8x1 1 $f40_t12
+$f40_t14 = Cast $f40_t13
+$f40_t15 = Sub $f40_t14 48
+$f40_t16 = Mul $f40_t7 100
+$f40_t17 = Mul $f40_t11 10
+$f40_t18 = Add $f40_t17 $f40_t15
+%st = Add $f40_t16 $f40_t18
+%iserr = 0
+$f40_t19 = CmpGt %st 399
+If $f40_t19
+  %iserr = 1
+End
+%pos = Call 16(WRAP_OFF)
+%pos = Call 9(S_WRAP_A.off, S_WRAP_A.len, %pos)
+$f40_t20 = CmpGt %blen 160000
+If $f40_t20
+  %pos = -1
+Else
+  %pos = Call 11(%bs, %blen, %pos)
+End
+$f40_t21 = CmpLt %pos 0
+If $f40_t21
+  %pos = Call 16(WRAP_OFF)
+  %pos = Call 9(S_WRAP_A.off, S_WRAP_A.len, %pos)
+  %pos = Call 9(S_TOO_LARGE.off, S_TOO_LARGE.len, %pos)
+  %iserr = 1
+End
+$f40_t22 = CmpEq %iserr 1
+If $f40_t22
+  %pos = Call 9(S_WRAP_ERR.off, S_WRAP_ERR.len, %pos)
+Else
+  %pos = Call 9(S_WRAP_OK.off, S_WRAP_OK.len, %pos)
+End
+%L = Sub %pos WRAP_OFF
+$f40_t23 = CmpLt %pos 0
+If $f40_t23
+  Return -1
+End
+%i = 0
+Block
+  Loop proof=2
+    $f40_t24 = CmpLt %i %L
+    $f40_t25 = MaskNot $f40_t24
+    BrIf $f40_t25 1
+    $f40_t26 = Add TX_BODY %i
+    $f40_t27 = Add WRAP_OFF %i
+    $f40_t28 = RegionLoad u8x1 1 $f40_t27
+    RegionStore u8x1 1 $f40_t26 $f40_t28
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f40_t29 = Call http_wire::finalize_json_ok(%L, %ka)
+End $f40_t29
+
+# mcp_proto::deframe_stdio(): turns the framed HTTP response in srv.tx into one JSON line for stdout (202 -> nothing)
+Func mcp_proto::deframe_stdio
+local %start = 0
+local %total = 1
+local %bs = 2
+local %blen = 3
+local %a = 4
+local %b = 5
+local %c = 6
+%start = RegionLoad i64x1 2 META_TX_START
+%total = RegionLoad i64x1 2 META_TX_LEN
+%bs = Call 31(%start, %total)
+$f41_t1 = CmpLt %bs 0
+If $f41_t1
+  RegionStore i64x1 2 META_TX_LEN 0
+  Return 0
+End
+$f41_t2 = Add %start %total
+%blen = Sub $f41_t2 %bs
+$f41_t3 = CmpLt %blen 1
+If $f41_t3
+  RegionStore i64x1 2 META_TX_LEN 0
+  Return 0
+End
+$f41_t4 = Add %bs %blen
+$f41_t5 = Cast u8x1 10
+RegionStore u8x1 1 $f41_t4 $f41_t5
+RegionStore i64x1 2 META_TX_START %bs
+$f41_t6 = Add %blen 1
+RegionStore i64x1 2 META_TX_LEN $f41_t6
+End 1
+
+# mcp_proto::rewrite_path(rx_len): rewrites a '<METHOD> /mcp ' request line to '/v1/flush' in srv.rx; returns the growth in bytes (5) or 0
+Func mcp_proto::rewrite_path
+local %rxlen = 0
+local %sp = 1
+local %i = 2
+local %c = 3
+local %k = 4
+%sp = -1
+%i = 0
+Block
+  Loop proof=1
+    $f42_t1 = CmpLt %i 16
+    $f42_t2 = MaskNot $f42_t1
+    BrIf $f42_t2 1
+    $f42_t3 = CmpLt %i %rxlen
+    $f42_t4 = MaskNot $f42_t3
+    BrIf $f42_t4 1
+    $f42_t5 = RegionLoad u8x1 0 %i
+    %c = Cast $f42_t5
+    $f42_t6 = CmpEq %c 32
+    If $f42_t6
+      %sp = Add %i 0
+      Br 2
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f42_t7 = CmpLt %sp 1
+If $f42_t7
+  Return 0
+End
+$f42_t8 = Add %sp 6
+$f42_t9 = CmpGt $f42_t8 %rxlen
+If $f42_t9
+  Return 0
+End
+$f42_t10 = Add %sp 1
+$f42_t11 = Call 21($f42_t10, S_MCP_PATH.off, S_MCP_PATH.len)
+$f42_t12 = CmpEq $f42_t11 1
+$f42_t13 = MaskNot $f42_t12
+If $f42_t13
+  Return 0
+End
+$f42_t14 = Add %sp 5
+$f42_t15 = RegionLoad u8x1 0 $f42_t14
+$f42_t16 = Cast $f42_t15
+$f42_t17 = CmpEq $f42_t16 32
+$f42_t18 = MaskNot $f42_t17
+If $f42_t18
+  Return 0
+End
+$f42_t19 = Add %rxlen 5
+$f42_t20 = CmpGt $f42_t19 MAX_REQ
+If $f42_t20
+  Return 0
+End
+$f42_t21 = Sub %rxlen 1
+%k = Add $f42_t21 0
+Block
+  Loop proof=1
+    $f42_t22 = Add %sp 5
+    $f42_t23 = CmpLt %k $f42_t22
+    BrIf $f42_t23 1
+    $f42_t24 = Add %k 5
+    $f42_t25 = RegionLoad u8x1 0 %k
+    RegionStore u8x1 0 $f42_t24 $f42_t25
+    %k = Sub %k 1
+    Br 0
+  End
+End
+$f42_t26 = Add %sp 1
+%i = Call 29(S_FLUSH_PATH.off, S_FLUSH_PATH.len, $f42_t26)
+End 5

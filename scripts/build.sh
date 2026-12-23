@@ -8,7 +8,7 @@ RUL_BIN="${RUL_BIN:-rul}"
 RUL_STDLIB="${RUL_STDLIB:-}"
 RUL_EXT="${RUL_EXT:-}"
 MAX_REGIONS=64
-REGION_BUDGET="${REGION_BUDGET:-55}"
+REGION_BUDGET="${REGION_BUDGET:-60}"
 
 CORE_MODULES=(
   "src/core/vietnamese.rul"
@@ -17,6 +17,25 @@ CORE_MODULES=(
   "src/core/scorer.rul"
   "src/core/guardrails.rul"
   "src/core/extract_codec.rul"
+  "src/core/flush_stats.rul"
+)
+
+# Core modules exported through the RLFX v1 C-ABI shared library (no I/O, no extract codec).
+SHARED_MODULES=(
+  "src/core/vietnamese.rul"
+  "src/core/router.rul"
+  "src/core/vector_simd.rul"
+  "src/core/scorer.rul"
+  "src/core/guardrails.rul"
+  "src/bin/libnep_core.rul"
+)
+
+# <rul --target value>:<expected `file` signature>
+CROSS_TARGETS=(
+  "x86_64:ELF 64-bit LSB.*x86-64"
+  "aarch64:ELF 64-bit LSB.*ARM aarch64"
+  "aarch64-macos:Mach-O 64-bit arm64"
+  "x86_64-windows:PE32\\+ executable"
 )
 
 require_rul() {
@@ -85,7 +104,7 @@ cmd_check() {
   done
   shopt -u nullglob
 
-  files+=("src/bin/nepd.rul" "tests/core_diff_test.rul")
+  files+=("src/bin/hook.rul" "src/bin/nepd.rul" "src/bin/libnep_core.rul" "tests/core_diff_test.rul")
 
   if (( ${#files[@]} == 0 )); then
     echo "error: no .rul source files found to check." >&2
@@ -123,6 +142,8 @@ cmd_test_core() {
     "$RUL_STDLIB/json_tape.rul" \
     "$RUL_EXT/time_iso/time_iso.rul" \
     "${CORE_MODULES[@]}" \
+    src/server/http_wire.rul \
+    src/server/mcp_proto.rul \
     tests/core_diff_test.rul \
     -o build/core_diff_test.rl
 
@@ -175,7 +196,9 @@ cmd_build() {
     src/server/writer_worker.rul \
     src/server/extractor.rul \
     src/server/debounce.rul \
+    src/server/mcp_proto.rul \
     src/server/http_mcp_loop.rul \
+    src/bin/hook.rul \
     src/bin/nepd.rul \
     -o build/nepd.rl 2>&1)"; then
     printf '%s\n' "$link_json" >&2
@@ -205,6 +228,74 @@ cmd_build() {
   echo "==> Build complete: build/nepd"
 }
 
+file_size() {
+  stat -c '%s' "$1" 2>/dev/null || stat -f '%z' "$1"
+}
+
+cmd_cross() {
+  require_rul
+  if [[ ! -f build/nepd.rl ]]; then
+    echo "==> build/nepd.rl missing; running build first..."
+    cmd_build
+  fi
+  if ! command -v file >/dev/null 2>&1; then
+    echo "error: 'file' is required to verify binary formats." >&2
+    exit 1
+  fi
+
+  local entry target pattern out desc
+  for entry in "${CROSS_TARGETS[@]}"; do
+    target="${entry%%:*}"
+    pattern="${entry#*:}"
+    out="build/nepd-${target}"
+    if [[ "$target" == *windows* ]]; then
+      out="${out}.exe"
+    fi
+    echo "==> Cross-compiling ${out} (--target ${target})..."
+    rm -f "$out"
+    "$RUL_BIN" build --optimize --target "$target" -o "$out" build/nepd.rl
+    if [[ ! -s "$out" ]]; then
+      echo "error: ${out} was not produced." >&2
+      exit 1
+    fi
+    desc="$(file -b "$out")"
+    if ! printf '%s\n' "$desc" | grep -Eq "$pattern"; then
+      echo "error: ${out} has unexpected format: ${desc}" >&2
+      echo "       expected to match: ${pattern}" >&2
+      exit 1
+    fi
+    echo "    ${out}: $(file_size "$out") bytes | ${desc}"
+  done
+  echo "==> Cross-compile complete: ${#CROSS_TARGETS[@]} targets, formats verified."
+}
+
+cmd_shared() {
+  require_rul
+  mkdir -p build
+
+  local so="build/libnep_core.so"
+  case "$(uname -s)" in
+    Darwin) so="build/libnep_core.dylib" ;;
+  esac
+
+  echo "==> Linking build/libnep_core.rl (core modules only)..."
+  "$RUL_BIN" link --shared "${SHARED_MODULES[@]}" -o build/libnep_core.rl
+
+  echo "==> Building ${so} + build/nep_core.h (RLFX v1 C-ABI)..."
+  "$RUL_BIN" build --shared --header build/nep_core.h -o "$so" build/libnep_core.rl
+  echo "    ${so}: $(file_size "$so") bytes | $(file -b "$so" 2>/dev/null || echo unknown)"
+  echo "    build/nep_core.h: $(file_size build/nep_core.h) bytes"
+
+  if ! command -v cc >/dev/null 2>&1; then
+    echo "error: a C compiler (cc) is required to run the C-ABI harness." >&2
+    exit 1
+  fi
+  echo "==> Compiling and running C-ABI harness (happy path + fail-closed boundaries)..."
+  cc -O1 -Wall -Wextra -Werror -I build -o build/cabi_test tests/cabi/cabi_test.c \
+    -L build -lnep_core -lm -Wl,-rpath,"$ROOT_DIR/build"
+  ./build/cabi_test
+}
+
 cmd_e2e() {
   if [[ ! -f tests/integration_e2e.sh ]]; then
     echo "error: tests/integration_e2e.sh not found." >&2
@@ -220,20 +311,22 @@ cmd_e2e() {
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/build.sh [check|test-core|build|e2e|all]
+Usage: ./scripts/build.sh [check|test-core|build|cross|shared|e2e|all]
 
 Commands:
   check      Run static O(N) verification on all core, server, binary, and test modules
   test-core  Link and run core differential tests (Tier 0 == Native AOT)
-  build      Link build/nepd.rl, enforce static region budget (<= 55 / 64), and AOT-compile build/nepd
+  build      Link build/nepd.rl, enforce static region budget (<= 60 / 64), and AOT-compile build/nepd
+  cross      AOT-compile nepd for x86_64, aarch64, aarch64-macos and x86_64-windows; verify binary formats
+  shared     Build build/libnep_core.so + build/nep_core.h (RLFX v1 C-ABI) and run tests/cabi harness
   e2e        Run ./tests/integration_e2e.sh
-  all        Run check -> test-core -> build (default when no command is specified)
+  all        Run check -> test-core -> build -> cross -> shared (default when no command is specified)
 
 Environment variables:
   RUL_BIN        Path to rul compiler binary (default: rul)
   RUL_STDLIB     Path to rul stdlib directory (auto-detects ../rul/stdlib or ../../rul/stdlib if unset)
   RUL_EXT        Path to rul-ext repository (auto-detects ../rul-ext or ../../rul-ext if unset)
-  REGION_BUDGET  Wave static region budget ceiling (default: 55; hard limit: 64)
+  REGION_BUDGET  Wave static region budget ceiling (default: 60; hard limit: 64)
 EOF
 }
 
@@ -249,6 +342,12 @@ main() {
     build)
       cmd_build
       ;;
+    cross)
+      cmd_cross
+      ;;
+    shared)
+      cmd_shared
+      ;;
     e2e)
       cmd_e2e
       ;;
@@ -256,6 +355,8 @@ main() {
       cmd_check
       cmd_test_core
       cmd_build
+      cmd_cross
+      cmd_shared
       ;;
     -h|--help|help)
       usage
