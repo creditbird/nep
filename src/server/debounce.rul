@@ -1,0 +1,1918 @@
+# NEP Wave 3: 2-Stage Background Debounce Queue & Extractor Worker Pipeline
+# Capability: cap NET|CLOCK|TASK|FFI|DIVERGE (2 new regions: srv.deb_pkt, srv.deb_state)
+#
+# Architecture:
+#   - Worker 2 (Debounce Sliding-Window Timer Queue):
+#       Owns stdlib/slab (64 slots x 16384 B) and tracks active (tenant, entity, session)
+#       windows in srv.deb_state[64..576). Wakes via eventfd + epoll_wait(50ms) to drain
+#       CHAN_DEB_REQ and flush sessions when msg_count >= debounce_max_msgs,
+#       session_end == 1, idle elapsed >= debounce_ms, or explicit DEB_OP_FLUSH arrives.
+#   - Worker 3 (Extractor / Embedder Background Worker):
+#       Blocks on CHAN_EXT_REQ, manages reader tenant_pool, invokes nep_ext::extract_and_pack
+#       or nep_ext::embed_and_pack_update, writes 96B srv.writer_pkt headers, dispatches
+#       blocking writes via writer_worker::send_blocking + recv_ext_ack, and responds to
+#       flush barriers on CHAN_DEB_RESP.
+#
+# Exported regions (EXACTLY 2):
+#   - srv.deb_pkt   (slot 0, u8:plain,  0..262144): MPMC request/response/batch packet buffer
+#   - srv.deb_state (slot 1, i64:plain, 0..4096):   worker-local debounce table & epoll buffer
+
+cap NET|CLOCK|TASK|FFI|DIVERGE
+default fg=1 pol=simd
+
+const DEB_PKT_CAP = 262144
+const DEB_STATE_CAP = 4096
+const WRITER_PKT_CAP = 524288
+const WRITER_HDR_LEN = 96
+
+const SLAB_STRIDE = 16384
+const MAX_SESSIONS = 64
+const STATE_SLOTS_BASE = 64
+const STATE_SLOT_STRIDE = 8
+const EPOLL_EV_OFF = 3840
+
+const MAX_TID_LEN = 64
+const MAX_ENT_LEN = 256
+const MAX_SESS_LEN = 256
+const MAX_SRC_LEN = 64
+const MAX_REF_LEN = 64
+const BATCH_HDR_LEN = 744
+const MAX_BATCH_BYTES = 14336
+const EMBED_HDR_LEN = 354
+const MAX_EMBED_TEXT = 65536
+const CFG_BYTES = 4096
+
+const DEFAULT_DEB_MS = 30000
+const DEFAULT_DEB_MAX = 6
+const DEFAULT_POOL_SZ = 16
+const MAX_POOL_SZ = 16
+const MAX_CFG_PATH = 894
+const EPOLL_TMO_MS = 50
+const NS_PER_MS = 1000000
+
+const TP_DIR_OFF = 0
+const TP_SINGLE_OFF = 4096
+const TP_TID_OFF = 13312
+
+const EXT_CFG_MODE = 64
+const EXT_CFG_POOL = 72
+const EXT_CFG_PATH = 3200
+const EXT_STATS_OFF = 8192
+const EXT_UPD_ENT_OFF = 8192
+const EXT_BATCH_OFF = 16384
+
+const SCRATCH_CAP = 1048576
+const VEC_CAND_CAP = 262144
+const HIT_TEXT_CAP = 1048576
+
+const CHAN_DEB_REQ = 0
+const CHAN_DEB_RESP = 1
+const CHAN_EXT_REQ = 2
+
+const DEB_OP_INIT = 1
+const DEB_OP_INGEST = 2
+const DEB_OP_FLUSH = 3
+const DEB_OP_EMBED_MEM = 4
+const DEB_OP_SHUTDOWN = 5
+
+const EXT_OP_BATCH = 10
+const EXT_OP_FLUSH_BARRIER = 11
+const EXT_OP_EMBED_MEM = 12
+
+const OP_EXTRACTED_WRITE = 7
+const OP_UPDATE_EMBEDDING = 8
+
+const EFD_FLAGS = 526336
+const EPOLL_CTL_ADD = 1
+const EPOLLIN = 1
+const CLOCK_MONOTONIC = 1
+const ERR_EAGAIN = -11
+const ERR_EINTR = -4
+
+const ERR_CODE_DEBFULL = 18
+const ERR_CODE_BATCH = 19
+
+const FNV_OFFSET = -3750763034362895579
+const FNV_PRIME = 1099511628211
+
+# Bounded MPMC channels (all 3 move srv.deb_pkt, 0 extra regions)
+chan 0 cap=1024 kind=region:u8 max=262144
+chan 1 cap=1024 kind=region:u8 max=262144
+chan 2 cap=256 kind=region:u8 max=262144
+
+# 2 exported regions owned by this module
+export region srv.deb_pkt 0
+export region srv.deb_state 1
+
+# Imported regions (exact frozen ABI, all Plain lo=0)
+import region slab.meta 2
+import region slab.data 3
+import region ext.buf 4
+import region nep.tp_meta 5
+import region nep.tp_buf 6
+import region nep.scratch_a 7
+import region nep.scratch_b 8
+import region nep.vec_cand 9
+import region nep.hit_text 10
+import region sqlitx.handles 11
+import region sqlitx.sql 12
+import region sqlitx.buf 13
+import region sqlitx.null 14
+import region httpc.tx 15
+import region httpc.rx 16
+import region httpc.body 17
+import region httpc.scratch 18
+import region httpc.meta 19
+import region tls.slots 20
+import region tls.cipher 21
+import region tls.plain 22
+import region tls.str 23
+import region json.src 24
+import region json.tape 25
+import region json.stack 26
+import region json.out 27
+import region srv.writer_pkt 28
+
+# Imported functions (0..15, exact frozen ABI)
+import func slab::init 0
+import func slab::alloc 1
+import func slab::free 2
+import func slab::offset 3
+import func slab::live_count 4
+import func sqlitx::init 5
+import func tenant_pool::init 6
+import func tenant_pool::configure_single 7
+import func tenant_pool::configure_dir 8
+import func tenant_pool::select_reader 9
+import func tenant_pool::close_all 10
+import func nep_ext::init 11
+import func nep_ext::extract_and_pack 12
+import func nep_ext::embed_and_pack_update 13
+import func writer_worker::send_blocking 14
+import func writer_worker::recv_ext_ack 15
+
+# Exported debounce pipeline API (36..40, exact frozen ABI)
+export func debounce::init 36
+export func debounce::start 37
+export func debounce::try_enqueue 38
+export func debounce::try_recv_resp 39
+export func debounce::shutdown 40
+
+# Region declarations (local 0..1 + imported 2..28)
+proof auto rule=region_decl target=0 lo=0 hi=DEB_PKT_CAP witness=u8:plain
+proof auto rule=region_decl target=1 lo=0 hi=DEB_STATE_CAP witness=i64:plain
+proof auto rule=region_decl target=2 lo=0 hi=4194304 witness=i64:plain
+proof auto rule=region_decl target=3 lo=0 hi=268435456 witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=262144 witness=u8:plain
+proof auto rule=region_decl target=5 lo=0 hi=4096 witness=i64:plain
+proof auto rule=region_decl target=6 lo=0 hi=16384 witness=u8:plain
+proof auto rule=region_decl target=7 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=8 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=9 lo=0 hi=262144 witness=f64:plain
+proof auto rule=region_decl target=10 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=11 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=12 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=13 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=14 lo=0 hi=16 witness=u8:plain
+proof auto rule=region_decl target=15 lo=0 hi=68157440 witness=u8:plain
+proof auto rule=region_decl target=16 lo=0 hi=68157440 witness=u8:plain
+proof auto rule=region_decl target=17 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=18 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=19 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=20 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=21 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=22 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=23 lo=0 hi=8192 witness=u8:plain
+proof auto rule=region_decl target=24 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=25 lo=0 hi=4194304 witness=i64:plain
+proof auto rule=region_decl target=26 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=27 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=28 lo=0 hi=WRITER_PKT_CAP witness=u8:plain
+
+# Imported function signatures (0..15)
+proof auto rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=2 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=3 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=4 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=5 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=6 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=7 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=8 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=9 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=10 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=11 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=12 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=13 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=14 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=15 lo=0 hi=0 witness=i64
+
+# Local helper & worker signatures (16..35)
+proof auto rule=func_sig target=16 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=17 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=18 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=19 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=20 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=21 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=22 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=23 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=24 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=25 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=26 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=27 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=28 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=29 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=30 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=32 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=33 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=34 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=35 lo=0 hi=0 witness=i64
+
+# Exported function signatures (36..40)
+proof auto rule=func_sig target=debounce::init lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=debounce::start lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=debounce::try_enqueue lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=debounce::try_recv_resp lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=debounce::shutdown lo=0 hi=0 witness=i64
+
+# Imported function region effects (exact match with exporters)
+func_region_effect func=0 slots=2,3 pre=owned post=owned
+func_region_effect func=1 slots=2,3 pre=owned post=owned
+func_region_effect func=2 slot=2 pre=owned post=owned
+func_region_effect func=3 slot=2 pre=owned post=owned
+func_region_effect func=4 slot=2 pre=owned post=owned
+func_region_effect func=5 slots=11..=14 pre=owned post=owned
+func_region_effect func=6 slots=5,6 pre=owned post=owned
+func_region_effect func=7 slots=5,6 pre=owned post=owned
+func_region_effect func=8 slots=5..=7 pre=owned post=owned
+func_region_effect func=9 slots=5..=7,10..=14 pre=owned post=owned
+func_region_effect func=10 slots=5,11 pre=owned post=owned
+func_region_effect func=11 slots=4,15..=27 pre=owned post=owned
+func_region_effect func=12 slots=4,7..=9,11..=28 pre=owned post=owned
+func_region_effect func=13 slots=4,7..=9,15..=28 pre=owned post=owned
+func_region_effect func=14 slot=28 pre=owned post=owned
+func_region_effect func=15 slot=none pre=owned post=owned
+
+# Local & exported function region effects
+func_region_effect func=16 slot=0 pre=owned post=owned
+func_region_effect func=17 slot=0 pre=owned post=owned
+func_region_effect func=18 slot=0 pre=owned post=owned
+func_region_effect func=19 slot=0 pre=owned post=owned
+func_region_effect func=20 slot=4 pre=owned post=owned
+func_region_effect func=21 slot=4 pre=owned post=owned
+func_region_effect func=22 slot=3 pre=owned post=owned
+func_region_effect func=23 slot=3 pre=owned post=owned
+func_region_effect func=24 slot=28 pre=owned post=owned
+func_region_effect func=25 slot=28 pre=owned post=owned
+func_region_effect func=26 slot=0 pre=owned post=owned
+func_region_effect func=27 slots=0,3 pre=owned post=owned
+func_region_effect func=28 slot=0 pre=owned post=owned
+func_region_effect func=29 slots=0,3 pre=owned post=owned
+func_region_effect func=30 slots=0..=3 pre=owned post=owned
+func_region_effect func=31 slots=0..=3 pre=owned post=owned
+func_region_effect func=32 slots=0..=3 pre=owned post=owned
+func_region_effect func=33 slots=0,28 pre=owned post=owned
+func_region_effect func=34 slots=0..=3 pre=owned post=owned
+func_region_effect func=35 slots=0,1,4..=28 pre=owned post=owned
+func_region_effect func=debounce::init slots=0,1 pre=owned post=owned
+func_region_effect func=debounce::start slots=0,1 pre=owned post=owned
+func_region_effect func=debounce::try_enqueue slot=0 pre=owned post=owned
+func_region_effect func=debounce::try_recv_resp slot=0 pre=owned post=owned
+func_region_effect func=debounce::shutdown slot=none pre=owned post=owned
+
+# Func 16: pkt_load_u16(off) -> u16 LE from srv.deb_pkt
+Func 16
+local %off = 0
+$f16_b0 = RegionLoad u8x1 0 %off
+$f16_p1 = Add %off 1
+$f16_b1 = RegionLoad u8x1 0 $f16_p1
+$f16_v0 = Cast $f16_b0
+$f16_v1 = Cast $f16_b1
+$f16_hi = Shl $f16_v1 8
+$f16_res = BitOr $f16_v0 $f16_hi
+End $f16_res
+
+# Func 17: pkt_load_u32(off) -> u32 LE from srv.deb_pkt
+Func 17
+local %off = 0
+local %i = 1
+local %acc = 2
+%acc = 0
+%i = 0
+Block
+  Loop
+    $f17_lt = CmpLt %i 4
+    $f17_dn = MaskNot $f17_lt
+    BrIf $f17_dn 1
+    $f17_p = Add %off %i
+    $f17_b = RegionLoad u8x1 0 $f17_p
+    $f17_v = Cast $f17_b
+    $f17_sh = Mul %i 8
+    $f17_sv = Shl $f17_v $f17_sh
+    %acc = BitOr %acc $f17_sv
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %acc
+
+# Func 18: pkt_load_i64(off) -> i64 LE from srv.deb_pkt
+Func 18
+local %off = 0
+local %i = 1
+local %acc = 2
+%acc = 0
+%i = 0
+Block
+  Loop
+    $f18_lt = CmpLt %i 8
+    $f18_dn = MaskNot $f18_lt
+    BrIf $f18_dn 1
+    $f18_p = Add %off %i
+    $f18_b = RegionLoad u8x1 0 $f18_p
+    $f18_v = Cast $f18_b
+    $f18_sh = Mul %i 8
+    $f18_sv = Shl $f18_v $f18_sh
+    %acc = BitOr %acc $f18_sv
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %acc
+
+# Func 19: pkt_store_i64(off, val) -> 0 LE into srv.deb_pkt
+Func 19
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f19_lt = CmpLt %i 8
+    $f19_dn = MaskNot $f19_lt
+    BrIf $f19_dn 1
+    $f19_sh = Mul %i 8
+    $f19_s = ShrU %val $f19_sh
+    $f19_m = BitAnd $f19_s 255
+    $f19_b = Cast u8x1 $f19_m
+    $f19_p = Add %off %i
+    RegionStore u8x1 0 $f19_p $f19_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 20: ext_load_u16(off) -> u16 LE from ext.buf
+Func 20
+local %off = 0
+$f20_b0 = RegionLoad u8x1 4 %off
+$f20_p1 = Add %off 1
+$f20_b1 = RegionLoad u8x1 4 $f20_p1
+$f20_v0 = Cast $f20_b0
+$f20_v1 = Cast $f20_b1
+$f20_hi = Shl $f20_v1 8
+$f20_res = BitOr $f20_v0 $f20_hi
+End $f20_res
+
+# Func 21: ext_load_i64(off) -> i64 LE from ext.buf
+Func 21
+local %off = 0
+local %i = 1
+local %acc = 2
+%acc = 0
+%i = 0
+Block
+  Loop
+    $f21_lt = CmpLt %i 8
+    $f21_dn = MaskNot $f21_lt
+    BrIf $f21_dn 1
+    $f21_p = Add %off %i
+    $f21_b = RegionLoad u8x1 4 $f21_p
+    $f21_v = Cast $f21_b
+    $f21_sh = Mul %i 8
+    $f21_sv = Shl $f21_v $f21_sh
+    %acc = BitOr %acc $f21_sv
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %acc
+
+# Func 22: slab_load_u16(off) -> u16 LE from slab.data
+Func 22
+local %off = 0
+$f22_b0 = RegionLoad u8x1 3 %off
+$f22_p1 = Add %off 1
+$f22_b1 = RegionLoad u8x1 3 $f22_p1
+$f22_v0 = Cast $f22_b0
+$f22_v1 = Cast $f22_b1
+$f22_hi = Shl $f22_v1 8
+$f22_res = BitOr $f22_v0 $f22_hi
+End $f22_res
+
+# Func 23: slab_store_u32(off, val) -> 0 LE into slab.data
+Func 23
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f23_lt = CmpLt %i 4
+    $f23_dn = MaskNot $f23_lt
+    BrIf $f23_dn 1
+    $f23_sh = Mul %i 8
+    $f23_s = ShrU %val $f23_sh
+    $f23_m = BitAnd $f23_s 255
+    $f23_b = Cast u8x1 $f23_m
+    $f23_p = Add %off %i
+    RegionStore u8x1 3 $f23_p $f23_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 24: wpkt_store_u16(off, val) -> 0 LE into srv.writer_pkt
+Func 24
+local %off = 0
+local %val = 1
+$f24_lo = BitAnd %val 255
+$f24_s = ShrU %val 8
+$f24_hi = BitAnd $f24_s 255
+$f24_b0 = Cast u8x1 $f24_lo
+$f24_b1 = Cast u8x1 $f24_hi
+RegionStore u8x1 28 %off $f24_b0
+$f24_p1 = Add %off 1
+RegionStore u8x1 28 $f24_p1 $f24_b1
+End 0
+
+# Func 25: wpkt_store_i64(off, val) -> 0 LE into srv.writer_pkt
+Func 25
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f25_lt = CmpLt %i 8
+    $f25_dn = MaskNot $f25_lt
+    BrIf $f25_dn 1
+    $f25_sh = Mul %i 8
+    $f25_s = ShrU %val $f25_sh
+    $f25_m = BitAnd $f25_s 255
+    $f25_b = Cast u8x1 $f25_m
+    $f25_p = Add %off %i
+    RegionStore u8x1 28 $f25_p $f25_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 26: hash_key_pkt(tid_len, ent_len, sess_len) -> 64-bit FNV-1a hash of (tid, ent, sess) in srv.deb_pkt
+Func 26
+local %tlen = 0
+local %elen = 1
+local %slen = 2
+local %h = 3
+local %i = 4
+%h = FNV_OFFSET
+%i = 0
+Block
+  Loop
+    $f26_lt1 = CmpLt %i %tlen
+    $f26_dn1 = MaskNot $f26_lt1
+    BrIf $f26_dn1 1
+    $f26_p1 = Add 28 %i
+    $f26_b1 = RegionLoad u8x1 0 $f26_p1
+    $f26_v1 = Cast $f26_b1
+    %h = BitXor %h $f26_v1
+    %h = Mul %h FNV_PRIME
+    %i = Add %i 1
+    Br 0
+  End
+End
+%h = BitXor %h 255
+%h = Mul %h FNV_PRIME
+%i = 0
+Block
+  Loop
+    $f26_lt2 = CmpLt %i %elen
+    $f26_dn2 = MaskNot $f26_lt2
+    BrIf $f26_dn2 1
+    $f26_p2 = Add 94 %i
+    $f26_b2 = RegionLoad u8x1 0 $f26_p2
+    $f26_v2 = Cast $f26_b2
+    %h = BitXor %h $f26_v2
+    %h = Mul %h FNV_PRIME
+    %i = Add %i 1
+    Br 0
+  End
+End
+%h = BitXor %h 255
+%h = Mul %h FNV_PRIME
+%i = 0
+Block
+  Loop
+    $f26_lt3 = CmpLt %i %slen
+    $f26_dn3 = MaskNot $f26_lt3
+    BrIf $f26_dn3 1
+    $f26_p3 = Add 352 %i
+    $f26_b3 = RegionLoad u8x1 0 $f26_p3
+    $f26_v3 = Cast $f26_b3
+    %h = BitXor %h $f26_v3
+    %h = Mul %h FNV_PRIME
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %h
+
+# Func 27: slab_eq_pkt_span(slab_off, pkt_off, len) -> 1 if equal else 0
+Func 27
+local %soff = 0
+local %poff = 1
+local %len = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $f27_lt = CmpLt %i %len
+    $f27_dn = MaskNot $f27_lt
+    BrIf $f27_dn 1
+    $f27_sp = Add %soff %i
+    $f27_pp = Add %poff %i
+    $f27_sb = RegionLoad u8x1 3 $f27_sp
+    $f27_pb = RegionLoad u8x1 0 $f27_pp
+    $f27_si = Cast $f27_sb
+    $f27_pi = Cast $f27_pb
+    $f27_eq = CmpEq $f27_si $f27_pi
+    $f27_df = MaskNot $f27_eq
+    If $f27_df
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 28: send_deb_resp4(op, req_id, status, err_code) -> 0
+# Sends standard 32B response on CHAN_DEB_RESP and replenishes srv.deb_pkt
+Func 28
+local %op = 0
+local %req_id = 1
+local %status = 2
+local %err_code = 3
+Call 19(0, 0)
+$f28_opb = Cast u8x1 %op
+RegionStore u8x1 0 0 $f28_opb
+Call 19(8, %req_id)
+Call 19(16, %status)
+Call 19(24, %err_code)
+ChanSend CHAN_DEB_RESP 0
+RegionNew u8x1 0 DEB_PKT_CAP
+End 0
+
+# Func 29: pack_slab_to_ext_pkt(slab_off, txt_len) -> 0
+# Copies slab.data[slab_off..slab_off+744+txt_len) into srv.deb_pkt[0..) and sets op=EXT_OP_BATCH
+Func 29
+local %soff = 0
+local %tlen = 1
+local %total = 2
+local %i = 3
+%total = Add BATCH_HDR_LEN %tlen
+%i = 0
+Block
+  Loop
+    $f29_lt = CmpLt %i %total
+    $f29_dn = MaskNot $f29_lt
+    BrIf $f29_dn 1
+    $f29_sp = Add %soff %i
+    $f29_b = RegionLoad u8x1 3 $f29_sp
+    RegionStore u8x1 0 %i $f29_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f29_opb = Cast u8x1 EXT_OP_BATCH
+RegionStore u8x1 0 0 $f29_opb
+End 0
+
+# Func 30: w2_handle_ingest(pkt_cap) -> 0
+# Handles DEB_OP_INGEST (2) in Worker 2: lookup/insert/append/trigger flush
+Func 30
+local %pkt_cap = 0
+local %req_id = 1
+local %sess_end = 2
+local %tid_len = 3
+local %ent_len = 4
+local %sess_len = 5
+local %src_len = 6
+local %ref_len = 7
+local %msg_len = 8
+local %khash = 9
+local %found = 10
+local %free_s = 11
+local %s = 12
+local %sbase = 13
+local %handle = 14
+local %soff = 15
+local %prev_cnt = 16
+local %prev_blen = 17
+local %new_cnt = 18
+local %new_blen = 19
+local %i = 20
+local %rc = 21
+local %now_ns = 22
+local %max_msgs = 23
+local %need_sep = 24
+local %dst_off = 25
+
+$f30_short = CmpLt %pkt_cap BATCH_HDR_LEN
+If $f30_short
+  Return 0
+End
+
+%req_id = Call 18(8)
+$f30_seb = RegionLoad u8x1 0 24
+%sess_end = Cast $f30_seb
+%tid_len = Call 16(26)
+%ent_len = Call 16(92)
+%sess_len = Call 16(350)
+%src_len = Call 16(608)
+%ref_len = Call 16(674)
+%msg_len = Call 17(740)
+
+# Validate field bounds
+$f30_bt = CmpGt %tid_len MAX_TID_LEN
+$f30_be = CmpGt %ent_len MAX_ENT_LEN
+$f30_bs = CmpGt %sess_len MAX_SESS_LEN
+$f30_bsrc = CmpGt %src_len MAX_SRC_LEN
+$f30_bref = CmpGt %ref_len MAX_REF_LEN
+$f30_mend = Add BATCH_HDR_LEN %msg_len
+$f30_bcap = CmpGt $f30_mend %pkt_cap
+$f30_b1 = MaskOr $f30_bt $f30_be
+$f30_b2 = MaskOr $f30_bs $f30_bsrc
+$f30_b3 = MaskOr $f30_bref $f30_bcap
+$f30_b12 = MaskOr $f30_b1 $f30_b2
+$f30_bad = MaskOr $f30_b12 $f30_b3
+If $f30_bad
+  $f30_hr0 = CmpGt %req_id 0
+  If $f30_hr0
+    Call 28(DEB_OP_INGEST, %req_id, 400, 0)
+  End
+  Return 0
+End
+
+$f30_mtoo = CmpGt %msg_len MAX_BATCH_BYTES
+If $f30_mtoo
+  $f30_hr1 = CmpGt %req_id 0
+  If $f30_hr1
+    Call 28(DEB_OP_INGEST, %req_id, 413, ERR_CODE_BATCH)
+  End
+  Return 0
+End
+
+%khash = Call 26(%tid_len, %ent_len, %sess_len)
+
+# Search active sessions for exact (tid, ent, sess) match and first free slot
+%found = -1
+%free_s = -1
+%s = 0
+Block
+  Loop
+    $f30_slt = CmpLt %s MAX_SESSIONS
+    $f30_sdn = MaskNot $f30_slt
+    BrIf $f30_sdn 1
+    $f30_sm = Mul %s STATE_SLOT_STRIDE
+    %sbase = Add STATE_SLOTS_BASE $f30_sm
+    %handle = RegionLoad i64x1 1 %sbase
+    $f30_is_free = CmpEq %handle 0
+    If $f30_is_free
+      $f30_nof = CmpLt %free_s 0
+      If $f30_nof
+        %free_s = %s
+      End
+    Else
+      $f30_p4 = Add %sbase 4
+      $f30_sh = RegionLoad i64x1 1 $f30_p4
+      $f30_heq = CmpEq $f30_sh %khash
+      If $f30_heq
+        %soff = Call slab::offset(%handle)
+        $f30_sok = CmpLt %soff 0
+        $f30_svalid = MaskNot $f30_sok
+        If $f30_svalid
+          $f30_o26 = Add %soff 26
+          $f30_o92 = Add %soff 92
+          $f30_o350 = Add %soff 350
+          $f30_lt = Call 22($f30_o26)
+          $f30_le = Call 22($f30_o92)
+          $f30_ls = Call 22($f30_o350)
+          $f30_et = CmpEq $f30_lt %tid_len
+          $f30_ee = CmpEq $f30_le %ent_len
+          $f30_es = CmpEq $f30_ls %sess_len
+          $f30_ete = MaskAnd $f30_et $f30_ee
+          $f30_elens = MaskAnd $f30_ete $f30_es
+          If $f30_elens
+            $f30_o28 = Add %soff 28
+            $f30_m1 = Call 27($f30_o28, 28, %tid_len)
+            $f30_m1ok = CmpEq $f30_m1 1
+            If $f30_m1ok
+              $f30_o94 = Add %soff 94
+              $f30_m2 = Call 27($f30_o94, 94, %ent_len)
+              $f30_m2ok = CmpEq $f30_m2 1
+              If $f30_m2ok
+                $f30_o352 = Add %soff 352
+                $f30_m3 = Call 27($f30_o352, 352, %sess_len)
+                $f30_m3ok = CmpEq $f30_m3 1
+                If $f30_m3ok
+                  %found = %s
+                  Br 6
+                End
+              End
+            End
+          End
+        End
+      End
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+
+# New session vs existing session
+$f30_is_new = CmpLt %found 0
+If $f30_is_new
+  # Ignore empty message on non-existent session cleanly
+  $f30_zmsg = CmpEq %msg_len 0
+  If $f30_zmsg
+    $f30_hrz = CmpGt %req_id 0
+    If $f30_hrz
+      Call 28(DEB_OP_INGEST, %req_id, 202, 0)
+    End
+    Return 0
+  End
+
+  $f30_live = Call slab::live_count()
+  $f30_full1 = CmpLt $f30_live MAX_SESSIONS
+  $f30_is_full1 = MaskNot $f30_full1
+  $f30_full2 = CmpLt %free_s 0
+  $f30_full = MaskOr $f30_is_full1 $f30_full2
+  If $f30_full
+    $f30_hr2 = CmpGt %req_id 0
+    If $f30_hr2
+      Call 28(DEB_OP_INGEST, %req_id, 503, ERR_CODE_DEBFULL)
+    End
+    Return 0
+  End
+
+  %handle = Call slab::alloc()
+  $f30_h0 = CmpEq %handle 0
+  If $f30_h0
+    $f30_hr3 = CmpGt %req_id 0
+    If $f30_hr3
+      Call 28(DEB_OP_INGEST, %req_id, 503, ERR_CODE_DEBFULL)
+    End
+    Return 0
+  End
+
+  %soff = Call slab::offset(%handle)
+  $f30_sobad = CmpLt %soff 0
+  If $f30_sobad
+    Call slab::free(%handle)
+    $f30_hr4 = CmpGt %req_id 0
+    If $f30_hr4
+      Call 28(DEB_OP_INGEST, %req_id, 503, ERR_CODE_DEBFULL)
+    End
+    Return 0
+  End
+
+  # Copy entire 740B metadata header from packet into slab slot
+  %i = 0
+  Block
+    Loop
+      $f30_hlt = CmpLt %i 740
+      $f30_hdn = MaskNot $f30_hlt
+      BrIf $f30_hdn 1
+      $f30_hb = RegionLoad u8x1 0 %i
+      $f30_hdp = Add %soff %i
+      RegionStore u8x1 3 $f30_hdp $f30_hb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+
+  %found = %free_s
+  $f30_nsm = Mul %found STATE_SLOT_STRIDE
+  %sbase = Add STATE_SLOTS_BASE $f30_nsm
+  %prev_cnt = 0
+  %prev_blen = 0
+  RegionStore i64x1 1 %sbase %handle
+  $f30_np4 = Add %sbase 4
+  RegionStore i64x1 1 $f30_np4 %khash
+Else
+  $f30_esm = Mul %found STATE_SLOT_STRIDE
+  %sbase = Add STATE_SLOTS_BASE $f30_esm
+  %handle = RegionLoad i64x1 1 %sbase
+  %soff = Call slab::offset(%handle)
+  $f30_ep2 = Add %sbase 2
+  $f30_ep3 = Add %sbase 3
+  %prev_cnt = RegionLoad i64x1 1 $f30_ep2
+  %prev_blen = RegionLoad i64x1 1 $f30_ep3
+End
+
+# Check batch byte cap (prev_blen + sep + msg_len <= 14336)
+%need_sep = 0
+$f30_has_prev = CmpGt %prev_blen 0
+$f30_has_msg = CmpGt %msg_len 0
+$f30_both = MaskAnd $f30_has_prev $f30_has_msg
+If $f30_both
+  %need_sep = 1
+End
+$f30_tmp_len = Add %prev_blen %need_sep
+%new_blen = Add $f30_tmp_len %msg_len
+$f30_ovf = CmpGt %new_blen MAX_BATCH_BYTES
+If $f30_ovf
+  $f30_hr5 = CmpGt %req_id 0
+  If $f30_hr5
+    Call 28(DEB_OP_INGEST, %req_id, 413, ERR_CODE_BATCH)
+  End
+  Return 0
+End
+
+# Update latest now_sec [16..24) (and src/ref if non-empty) in slab header
+%i = 0
+Block
+  Loop
+    $f30_nlt = CmpLt %i 8
+    $f30_ndn = MaskNot $f30_nlt
+    BrIf $f30_ndn 1
+    $f30_np = Add 16 %i
+    $f30_nb = RegionLoad u8x1 0 $f30_np
+    $f30_ndp = Add %soff $f30_np
+    RegionStore u8x1 3 $f30_ndp $f30_nb
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f30_hsrc = CmpGt %src_len 0
+If $f30_hsrc
+  %i = 0
+  Block
+    Loop
+      $f30_srlt = CmpLt %i 66
+      $f30_srdn = MaskNot $f30_srlt
+      BrIf $f30_srdn 1
+      $f30_srp = Add 608 %i
+      $f30_srb = RegionLoad u8x1 0 $f30_srp
+      $f30_srdp = Add %soff $f30_srp
+      RegionStore u8x1 3 $f30_srdp $f30_srb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+End
+$f30_href = CmpGt %ref_len 0
+If $f30_href
+  %i = 0
+  Block
+    Loop
+      $f30_rflt = CmpLt %i 66
+      $f30_rfdn = MaskNot $f30_rflt
+      BrIf $f30_rfdn 1
+      $f30_rfp = Add 674 %i
+      $f30_rfb = RegionLoad u8x1 0 $f30_rfp
+      $f30_rfdp = Add %soff $f30_rfp
+      RegionStore u8x1 3 $f30_rfdp $f30_rfb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+End
+
+# Append separator '\n' (if needed) and msg_bytes into slab.data[soff+744..]
+$f30_tbase = Add %soff BATCH_HDR_LEN
+%dst_off = Add $f30_tbase %prev_blen
+$f30_use_sep = CmpEq %need_sep 1
+If $f30_use_sep
+  $f30_nl = Cast u8x1 10
+  RegionStore u8x1 3 %dst_off $f30_nl
+  %dst_off = Add %dst_off 1
+End
+%i = 0
+Block
+  Loop
+    $f30_mlt = CmpLt %i %msg_len
+    $f30_mdn = MaskNot $f30_mlt
+    BrIf $f30_mdn 1
+    $f30_mp = Add BATCH_HDR_LEN %i
+    $f30_mb = RegionLoad u8x1 0 $f30_mp
+    $f30_mdp = Add %dst_off %i
+    RegionStore u8x1 3 $f30_mdp $f30_mb
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Store updated txt_len into slab header [740..744)
+$f30_lo740 = Add %soff 740
+Call 23($f30_lo740, %new_blen)
+
+# Update deb_state slot counters
+%now_ns = SysClockGettime CLOCK_MONOTONIC
+%new_cnt = Add %prev_cnt 1
+$f30_sp1 = Add %sbase 1
+$f30_sp2 = Add %sbase 2
+$f30_sp3 = Add %sbase 3
+RegionStore i64x1 1 $f30_sp1 %now_ns
+RegionStore i64x1 1 $f30_sp2 %new_cnt
+RegionStore i64x1 1 $f30_sp3 %new_blen
+
+# Check immediate flush trigger: msg_count >= debounce_max_msgs OR session_end == 1
+%max_msgs = RegionLoad i64x1 1 1
+$f30_lt_max = CmpLt %new_cnt %max_msgs
+$f30_hit_max = MaskNot $f30_lt_max
+$f30_hit_end = CmpEq %sess_end 1
+$f30_flush = MaskOr $f30_hit_max $f30_hit_end
+If $f30_flush
+  Call 29(%soff, %new_blen)
+  %rc = ChanTrySend CHAN_EXT_REQ 0
+  $f30_sent = CmpEq %rc 0
+  If $f30_sent
+    RegionNew u8x1 0 DEB_PKT_CAP
+    Call slab::free(%handle)
+    RegionStore i64x1 1 %sbase 0
+    RegionStore i64x1 1 $f30_sp1 0
+    RegionStore i64x1 1 $f30_sp2 0
+    RegionStore i64x1 1 $f30_sp3 0
+    $f30_sp4 = Add %sbase 4
+    RegionStore i64x1 1 $f30_sp4 0
+    $f30_hr6 = CmpGt %req_id 0
+    If $f30_hr6
+      Call 28(DEB_OP_INGEST, %req_id, 202, 0)
+    End
+  Else
+    # Roll back just-appended message so 503 does not leave partial duplicate state
+    $f30_was_new = CmpEq %prev_cnt 0
+    If $f30_was_new
+      Call slab::free(%handle)
+      RegionStore i64x1 1 %sbase 0
+      RegionStore i64x1 1 $f30_sp1 0
+      RegionStore i64x1 1 $f30_sp2 0
+      RegionStore i64x1 1 $f30_sp3 0
+      $f30_sp4b = Add %sbase 4
+      RegionStore i64x1 1 $f30_sp4b 0
+    Else
+      Call 23($f30_lo740, %prev_blen)
+      RegionStore i64x1 1 $f30_sp2 %prev_cnt
+      RegionStore i64x1 1 $f30_sp3 %prev_blen
+    End
+    $f30_hr7 = CmpGt %req_id 0
+    If $f30_hr7
+      Call 28(DEB_OP_INGEST, %req_id, 503, ERR_CODE_DEBFULL)
+    End
+  End
+Else
+  $f30_hr8 = CmpGt %req_id 0
+  If $f30_hr8
+    Call 28(DEB_OP_INGEST, %req_id, 202, 0)
+  End
+End
+End 0
+
+# Func 31: w2_handle_flush(pkt_cap) -> 0
+# Handles DEB_OP_FLUSH (3): 2-pass mark matching sessions, blocking flush, then EXT_OP_FLUSH_BARRIER
+Func 31
+local %pkt_cap = 0
+local %req_id = 1
+local %tid_len = 2
+local %ent_len = 3
+local %sess_len = 4
+local %s = 5
+local %sbase = 6
+local %handle = 7
+local %soff = 8
+local %match = 9
+local %flushed = 10
+local %blen = 11
+local %rc = 12
+
+$f31_short = CmpLt %pkt_cap 608
+If $f31_short
+  Return 0
+End
+
+%req_id = Call 18(8)
+%tid_len = Call 16(26)
+%ent_len = Call 16(92)
+%sess_len = Call 16(350)
+
+$f31_bt = CmpGt %tid_len MAX_TID_LEN
+$f31_be = CmpGt %ent_len MAX_ENT_LEN
+$f31_bs = CmpGt %sess_len MAX_SESS_LEN
+$f31_b1 = MaskOr $f31_bt $f31_be
+$f31_bad = MaskOr $f31_b1 $f31_bs
+If $f31_bad
+  Call 28(DEB_OP_FLUSH, %req_id, 400, 0)
+  Return 0
+End
+
+# Pass 1: mark matching slots in srv.deb_state[sbase + 5] while filter is intact in srv.deb_pkt
+%s = 0
+Block
+  Loop
+    $f31_lt1 = CmpLt %s MAX_SESSIONS
+    $f31_dn1 = MaskNot $f31_lt1
+    BrIf $f31_dn1 1
+    $f31_sm1 = Mul %s STATE_SLOT_STRIDE
+    %sbase = Add STATE_SLOTS_BASE $f31_sm1
+    $f31_p5 = Add %sbase 5
+    RegionStore i64x1 1 $f31_p5 0
+    %handle = RegionLoad i64x1 1 %sbase
+    $f31_act = CmpGt %handle 0
+    If $f31_act
+      %soff = Call slab::offset(%handle)
+      $f31_sok = CmpLt %soff 0
+      $f31_sv = MaskNot $f31_sok
+      If $f31_sv
+        %match = 1
+        # Exact tenant_id match required
+        $f31_o26 = Add %soff 26
+        $f31_stlen = Call 22($f31_o26)
+        $f31_teq = CmpEq $f31_stlen %tid_len
+        $f31_tne = MaskNot $f31_teq
+        If $f31_tne
+          %match = 0
+        Else
+          $f31_o28 = Add %soff 28
+          $f31_tm = Call 27($f31_o28, 28, %tid_len)
+          $f31_tm0 = CmpEq $f31_tm 0
+          If $f31_tm0
+            %match = 0
+          End
+        End
+        # Optional entity_id filter (0 = all)
+        $f31_m1 = CmpEq %match 1
+        $f31_he = CmpGt %ent_len 0
+        $f31_ce = MaskAnd $f31_m1 $f31_he
+        If $f31_ce
+          $f31_o92 = Add %soff 92
+          $f31_selen = Call 22($f31_o92)
+          $f31_eeq = CmpEq $f31_selen %ent_len
+          $f31_ene = MaskNot $f31_eeq
+          If $f31_ene
+            %match = 0
+          Else
+            $f31_o94 = Add %soff 94
+            $f31_em = Call 27($f31_o94, 94, %ent_len)
+            $f31_em0 = CmpEq $f31_em 0
+            If $f31_em0
+              %match = 0
+            End
+          End
+        End
+        # Optional session_id filter (0 = all)
+        $f31_m2 = CmpEq %match 1
+        $f31_hs = CmpGt %sess_len 0
+        $f31_cs = MaskAnd $f31_m2 $f31_hs
+        If $f31_cs
+          $f31_o350 = Add %soff 350
+          $f31_sslen = Call 22($f31_o350)
+          $f31_seq = CmpEq $f31_sslen %sess_len
+          $f31_sne = MaskNot $f31_seq
+          If $f31_sne
+            %match = 0
+          Else
+            $f31_o352 = Add %soff 352
+            $f31_sm = Call 27($f31_o352, 352, %sess_len)
+            $f31_sm0 = CmpEq $f31_sm 0
+            If $f31_sm0
+              %match = 0
+            End
+          End
+        End
+        RegionStore i64x1 1 $f31_p5 %match
+      End
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+
+# Pass 2: flush all marked slots to Worker 3 via blocking ChanSend
+%flushed = 0
+%s = 0
+Block
+  Loop
+    $f31_lt2 = CmpLt %s MAX_SESSIONS
+    $f31_dn2 = MaskNot $f31_lt2
+    BrIf $f31_dn2 1
+    $f31_sm2 = Mul %s STATE_SLOT_STRIDE
+    %sbase = Add STATE_SLOTS_BASE $f31_sm2
+    $f31_f5 = Add %sbase 5
+    $f31_mk = RegionLoad i64x1 1 $f31_f5
+    $f31_ismk = CmpEq $f31_mk 1
+    If $f31_ismk
+      %handle = RegionLoad i64x1 1 %sbase
+      $f31_f3 = Add %sbase 3
+      %blen = RegionLoad i64x1 1 $f31_f3
+      %soff = Call slab::offset(%handle)
+      $f31_ok2 = CmpLt %soff 0
+      $f31_v2 = MaskNot $f31_ok2
+      If $f31_v2
+        Call 29(%soff, %blen)
+        %rc = ChanSend CHAN_EXT_REQ 0
+        RegionNew u8x1 0 DEB_PKT_CAP
+        $f31_ok_s = CmpEq %rc 0
+        If $f31_ok_s
+          %flushed = Add %flushed 1
+        End
+      End
+      Call slab::free(%handle)
+      $f31_f1 = Add %sbase 1
+      $f31_f2 = Add %sbase 2
+      $f31_f4 = Add %sbase 4
+      RegionStore i64x1 1 %sbase 0
+      RegionStore i64x1 1 $f31_f1 0
+      RegionStore i64x1 1 $f31_f2 0
+      RegionStore i64x1 1 $f31_f3 0
+      RegionStore i64x1 1 $f31_f4 0
+      RegionStore i64x1 1 $f31_f5 0
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+
+# Pass 3: send EXT_OP_FLUSH_BARRIER (11) to Worker 3
+Call 19(0, 0)
+$f31_op11 = Cast u8x1 EXT_OP_FLUSH_BARRIER
+RegionStore u8x1 0 0 $f31_op11
+Call 19(8, %req_id)
+Call 19(16, %flushed)
+ChanSend CHAN_EXT_REQ 0
+RegionNew u8x1 0 DEB_PKT_CAP
+End 0
+
+# Func 32: w2_sweep_timers() -> 0
+# Flushes any active session whose idle time >= debounce_ms * 1000000
+Func 32
+local %now_ns = 0
+local %deb_ns = 1
+local %s = 2
+local %sbase = 3
+local %handle = 4
+local %last_ns = 5
+local %blen = 6
+local %soff = 7
+local %rc = 8
+
+%now_ns = SysClockGettime CLOCK_MONOTONIC
+$f32_dms = RegionLoad i64x1 1 0
+%deb_ns = Mul $f32_dms NS_PER_MS
+
+%s = 0
+Block
+  Loop
+    $f32_lt = CmpLt %s MAX_SESSIONS
+    $f32_dn = MaskNot $f32_lt
+    BrIf $f32_dn 1
+    $f32_sm = Mul %s STATE_SLOT_STRIDE
+    %sbase = Add STATE_SLOTS_BASE $f32_sm
+    %handle = RegionLoad i64x1 1 %sbase
+    $f32_act = CmpGt %handle 0
+    If $f32_act
+      $f32_p1 = Add %sbase 1
+      %last_ns = RegionLoad i64x1 1 $f32_p1
+      $f32_el = Sub %now_ns %last_ns
+      $f32_lt_d = CmpLt $f32_el %deb_ns
+      $f32_exp = MaskNot $f32_lt_d
+      If $f32_exp
+        $f32_p3 = Add %sbase 3
+        %blen = RegionLoad i64x1 1 $f32_p3
+        %soff = Call slab::offset(%handle)
+        $f32_sb = CmpLt %soff 0
+        $f32_sv = MaskNot $f32_sb
+        If $f32_sv
+          Call 29(%soff, %blen)
+          %rc = ChanTrySend CHAN_EXT_REQ 0
+          $f32_ok = CmpEq %rc 0
+          If $f32_ok
+            RegionNew u8x1 0 DEB_PKT_CAP
+            Call slab::free(%handle)
+            $f32_p2 = Add %sbase 2
+            $f32_p4 = Add %sbase 4
+            RegionStore i64x1 1 %sbase 0
+            RegionStore i64x1 1 $f32_p1 0
+            RegionStore i64x1 1 $f32_p2 0
+            RegionStore i64x1 1 $f32_p3 0
+            RegionStore i64x1 1 $f32_p4 0
+          End
+        Else
+          RegionStore i64x1 1 %sbase 0
+        End
+      End
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+End 0
+
+# Func 33: w3_fill_writer_hdr(op, tid_len, payload_len) -> 0
+# Fills 96B srv.writer_pkt header: [0]=op, [1]=0, [2..4)=tid_len, [8..16)=1, [16..24)=payload_len, [24..88)=tid, [88..96)=0
+Func 33
+local %op = 0
+local %tid_len = 1
+local %plen = 2
+local %i = 3
+
+$f33_z = Cast u8x1 0
+%i = 0
+Block
+  Loop
+    $f33_lt0 = CmpLt %i WRITER_HDR_LEN
+    $f33_dn0 = MaskNot $f33_lt0
+    BrIf $f33_dn0 1
+    RegionStore u8x1 28 %i $f33_z
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f33_opb = Cast u8x1 %op
+RegionStore u8x1 28 0 $f33_opb
+Call 24(2, %tid_len)
+Call 25(8, 1)
+Call 25(16, %plen)
+
+%i = 0
+Block
+  Loop
+    $f33_lt1 = CmpLt %i %tid_len
+    $f33_dn1 = MaskNot $f33_lt1
+    BrIf $f33_dn1 1
+    $f33_sp = Add 28 %i
+    $f33_b = RegionLoad u8x1 0 $f33_sp
+    $f33_dp = Add 24 %i
+    RegionStore u8x1 28 $f33_dp $f33_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 34: worker2_loop() -> 0 (Debounce Sliding-Window Timer Queue thread)
+Func 34
+local %epfd = 0
+local %req_evfd = 1
+local %rc = 2
+local %nev = 3
+local %rrc = 4
+local %pkt_cap = 5
+local %op = 6
+local %dms = 7
+local %dmax = 8
+local %stop = 9
+local %s = 10
+local %sbase = 11
+local %handle = 12
+
+RegionNew u8x1 0 DEB_PKT_CAP
+RegionNew i64x1 1 DEB_STATE_CAP
+Call slab::init(SLAB_STRIDE, MAX_SESSIONS)
+RegionStore i64x1 1 0 DEFAULT_DEB_MS
+RegionStore i64x1 1 1 DEFAULT_DEB_MAX
+
+$f34_z0 = ConstI64 0
+$f34_ef = ConstI64 EFD_FLAGS
+%req_evfd = SysEventfd $f34_z0 $f34_ef
+$f34_ebad = CmpLt %req_evfd 0
+If $f34_ebad
+  ChanClose CHAN_EXT_REQ
+  Return %req_evfd
+End
+
+%rc = ChanBindEventfd CHAN_DEB_REQ %req_evfd
+$f34_bbad = CmpLt %rc 0
+If $f34_bbad
+  SysClose %req_evfd
+  ChanClose CHAN_EXT_REQ
+  Return %rc
+End
+
+%epfd = SysEpollCreate 0
+$f34_epbad = CmpLt %epfd 0
+If $f34_epbad
+  SysClose %req_evfd
+  ChanClose CHAN_EXT_REQ
+  Return %epfd
+End
+
+$f34_evin = ConstI64 EPOLLIN
+$f34_tok1 = ConstI64 1
+$f34_ep1 = LocalGet 0
+$f34_opadd = ConstI64 EPOLL_CTL_ADD
+$f34_rf1 = LocalGet 1
+CallArg $f34_evin $f34_tok1
+%rc = SysEpollCtl $f34_ep1 $f34_opadd $f34_rf1
+$f34_cbad = CmpLt %rc 0
+If $f34_cbad
+  SysClose %epfd
+  SysClose %req_evfd
+  ChanClose CHAN_EXT_REQ
+  Return %rc
+End
+
+%stop = 0
+Block
+  Loop
+    # Drain all pending requests on CHAN_DEB_REQ before waiting (handles early OP 1 with 0ms delay)
+    Block
+      Loop
+        RegionDrop u8x1 0
+        %rrc = ChanTryRecv CHAN_DEB_REQ 0
+        $f34_eag = CmpEq %rrc ERR_EAGAIN
+        If $f34_eag
+          RegionNew u8x1 0 DEB_PKT_CAP
+          Br 2
+        End
+        $f34_got = CmpEq %rrc 1
+        $f34_closed = MaskNot $f34_got
+        If $f34_closed
+          RegionNew u8x1 0 DEB_PKT_CAP
+          %stop = 1
+          Br 2
+        End
+
+        %pkt_cap = RegionLen 0
+        $f34_p1 = CmpLt %pkt_cap 1
+        If $f34_p1
+          Br 1
+        End
+        $f34_opb = RegionLoad u8x1 0 0
+        %op = Cast $f34_opb
+
+        $f34_is1 = CmpEq %op DEB_OP_INIT
+        If $f34_is1
+          $f34_ok_cfg = CmpLt %pkt_cap 4104
+          $f34_has_cfg = MaskNot $f34_ok_cfg
+          If $f34_has_cfg
+            %dms = Call 18(48)
+            $f34_dms0 = CmpLt %dms 1
+            If $f34_dms0
+              %dms = DEFAULT_DEB_MS
+            End
+            %dmax = Call 18(56)
+            $f34_dmx0 = CmpLt %dmax 1
+            If $f34_dmx0
+              %dmax = DEFAULT_DEB_MAX
+            End
+            RegionStore i64x1 1 0 %dms
+            RegionStore i64x1 1 1 %dmax
+            RegionStore i64x1 1 2 1
+            ChanSend CHAN_EXT_REQ 0
+            RegionNew u8x1 0 DEB_PKT_CAP
+          Else
+            Call 28(DEB_OP_INIT, 0, 500, 0)
+          End
+        Else
+          $f34_is2 = CmpEq %op DEB_OP_INGEST
+          If $f34_is2
+            Call 30(%pkt_cap)
+          Else
+            $f34_is3 = CmpEq %op DEB_OP_FLUSH
+            If $f34_is3
+              Call 31(%pkt_cap)
+            Else
+              $f34_is4 = CmpEq %op DEB_OP_EMBED_MEM
+              If $f34_is4
+                $f34_op12 = Cast u8x1 EXT_OP_EMBED_MEM
+                RegionStore u8x1 0 0 $f34_op12
+                %rc = ChanTrySend CHAN_EXT_REQ 0
+                $f34_s4ok = CmpEq %rc 0
+                If $f34_s4ok
+                  RegionNew u8x1 0 DEB_PKT_CAP
+                End
+              Else
+                $f34_is5 = CmpEq %op DEB_OP_SHUTDOWN
+                If $f34_is5
+                  %stop = 1
+                  Br 6
+                End
+              End
+            End
+          End
+        End
+        Br 0
+      End
+    End
+
+    $f34_do_stop = CmpEq %stop 1
+    BrIf $f34_do_stop 1
+
+    # Sweep expired debounce windows
+    Call 32()
+
+    # Wait up to 50ms for next CHAN_DEB_REQ wakeup via epoll_wait into srv.deb_state[3840..4096)
+    $f34_maxev = ConstI64 8
+    $f34_tmo = ConstI64 EPOLL_TMO_MS
+    $f34_epw = LocalGet 0
+    $f34_evoff = ConstI64 EPOLL_EV_OFF
+    CallArg $f34_maxev $f34_tmo
+    %nev = SysEpollWait $f34_epw 1 $f34_evoff
+    $f34_woke = CmpGt %nev 0
+    If $f34_woke
+      SysRead %req_evfd 0 0 8
+    End
+    Br 0
+  End
+End
+
+# Shutdown cleanup: close CHAN_EXT_REQ, free all active slab slots, close fds
+ChanClose CHAN_EXT_REQ
+%s = 0
+Block
+  Loop
+    $f34_flt = CmpLt %s MAX_SESSIONS
+    $f34_fdn = MaskNot $f34_flt
+    BrIf $f34_fdn 1
+    $f34_sm = Mul %s STATE_SLOT_STRIDE
+    %sbase = Add STATE_SLOTS_BASE $f34_sm
+    %handle = RegionLoad i64x1 1 %sbase
+    $f34_act = CmpGt %handle 0
+    If $f34_act
+      Call slab::free(%handle)
+      RegionStore i64x1 1 %sbase 0
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+SysClose %epfd
+SysClose %req_evfd
+End 0
+
+# Func 35: worker3_loop() -> 0 (Extractor / Embedder Background Worker thread)
+Func 35
+local %rrc = 0
+local %pkt_cap = 1
+local %op = 2
+local %i = 3
+local %rc = 4
+local %tmode = 5
+local %psz = 6
+local %plen = 7
+local %tid_len = 8
+local %ent_len = 9
+local %txt_len = 10
+local %batch_len = 11
+local %mem_id = 12
+local %req_id = 13
+local %flushed = 14
+local %kept = 15
+local %pii_f = 16
+local %pii_s = 17
+local %acc_k = 18
+local %acc_p = 19
+local %st = 20
+local %tot_wp = 21
+
+RegionNew u8x1 0 DEB_PKT_CAP
+RegionNew i64x1 1 DEB_STATE_CAP
+RegionNew u8x1 7 SCRATCH_CAP
+RegionNew u8x1 8 SCRATCH_CAP
+RegionNew f64x1 9 VEC_CAND_CAP
+RegionNew u8x1 10 HIT_TEXT_CAP
+RegionNew u8x1 28 WRITER_PKT_CAP
+Call sqlitx::init()
+Call nep_ext::init()
+
+Block
+  Loop
+    RegionDrop u8x1 0
+    %rrc = ChanRecv CHAN_EXT_REQ 0
+    $f35_got = CmpEq %rrc 1
+    $f35_closed = MaskNot $f35_got
+    BrIf $f35_closed 1
+
+    %pkt_cap = RegionLen 0
+    $f35_short = CmpLt %pkt_cap 24
+    If $f35_short
+      Br 1
+    End
+
+    $f35_opb = RegionLoad u8x1 0 0
+    %op = Cast $f35_opb
+
+    # OP 1: DEB_OP_INIT (configure ext.buf + tenant_pool, ack on CHAN_DEB_RESP)
+    $f35_is1 = CmpEq %op DEB_OP_INIT
+    If $f35_is1
+      %st = 500
+      $f35_cbad = CmpLt %pkt_cap 4104
+      $f35_cok = MaskNot $f35_cbad
+      If $f35_cok
+        %i = 0
+        Block
+          Loop
+            $f35_clt = CmpLt %i CFG_BYTES
+            $f35_cdn = MaskNot $f35_clt
+            BrIf $f35_cdn 1
+            $f35_csp = Add 8 %i
+            $f35_cb = RegionLoad u8x1 0 $f35_csp
+            RegionStore u8x1 4 %i $f35_cb
+            %i = Add %i 1
+            Br 0
+          End
+        End
+
+        %tmode = Call 21(EXT_CFG_MODE)
+        %psz = Call 21(EXT_CFG_POOL)
+        $f35_plo = CmpLt %psz 1
+        $f35_phi = CmpGt %psz MAX_POOL_SZ
+        $f35_pdef = MaskOr $f35_plo $f35_phi
+        If $f35_pdef
+          %psz = DEFAULT_POOL_SZ
+        End
+
+        %rc = Call tenant_pool::init(0, %psz)
+        $f35_tpok = CmpEq %rc 0
+        If $f35_tpok
+          %plen = Call 20(EXT_CFG_PATH)
+          $f35_pl0 = CmpLt %plen 1
+          $f35_pl1 = CmpGt %plen MAX_CFG_PATH
+          $f35_plb = MaskOr $f35_pl0 $f35_pl1
+          If $f35_plb
+            %rc = -22
+          Else
+            $f35_isdir = CmpEq %tmode 1
+            If $f35_isdir
+              %i = 0
+              Block
+                Loop
+                  $f35_dlt = CmpLt %i %plen
+                  $f35_ddn = MaskNot $f35_dlt
+                  BrIf $f35_ddn 1
+                  $f35_dsp = Add 3202 %i
+                  $f35_db = RegionLoad u8x1 4 $f35_dsp
+                  $f35_ddp = Add TP_DIR_OFF %i
+                  RegionStore u8x1 6 $f35_ddp $f35_db
+                  %i = Add %i 1
+                  Br 0
+                End
+              End
+              %rc = Call tenant_pool::configure_dir(%plen)
+            Else
+              %i = 0
+              Block
+                Loop
+                  $f35_slt = CmpLt %i %plen
+                  $f35_sdn = MaskNot $f35_slt
+                  BrIf $f35_sdn 1
+                  $f35_ssp = Add 3202 %i
+                  $f35_sb = RegionLoad u8x1 4 $f35_ssp
+                  $f35_sdp = Add TP_SINGLE_OFF %i
+                  RegionStore u8x1 6 $f35_sdp $f35_sb
+                  %i = Add %i 1
+                  Br 0
+                End
+              End
+              %rc = Call tenant_pool::configure_single(%plen)
+            End
+          End
+        End
+
+        $f35_init_ok = CmpEq %rc 0
+        If $f35_init_ok
+          RegionStore i64x1 1 2 %tmode
+          RegionStore i64x1 1 3 1
+          %st = 200
+        End
+      End
+      Call 28(DEB_OP_INIT, 0, %st, 0)
+    Else
+      # OP 10: EXT_OP_BATCH (select tenant reader, extract_and_pack, send OP_EXTRACTED_WRITE)
+      $f35_is10 = CmpEq %op EXT_OP_BATCH
+      If $f35_is10
+        $f35_inited = RegionLoad i64x1 1 3
+        $f35_ok_i = CmpEq $f35_inited 1
+        $f35_len_ok = CmpLt %pkt_cap BATCH_HDR_LEN
+        $f35_ge_hdr = MaskNot $f35_len_ok
+        $f35_can10 = MaskAnd $f35_ok_i $f35_ge_hdr
+        If $f35_can10
+          %tid_len = Call 16(26)
+          %txt_len = Call 17(740)
+          $f35_tbad = CmpGt %tid_len MAX_TID_LEN
+          $f35_xbad = CmpGt %txt_len MAX_BATCH_BYTES
+          %batch_len = Add BATCH_HDR_LEN %txt_len
+          $f35_cbad10 = CmpGt %batch_len %pkt_cap
+          $f35_b10a = MaskOr $f35_tbad $f35_xbad
+          $f35_b10 = MaskOr $f35_b10a $f35_cbad10
+          $f35_v10 = MaskNot $f35_b10
+          If $f35_v10
+            # Copy tenant_id into nep.tp_buf[13312..13312+tid_len) and select reader
+            %i = 0
+            Block
+              Loop
+                $f35_tlt = CmpLt %i %tid_len
+                $f35_tdn = MaskNot $f35_tlt
+                BrIf $f35_tdn 1
+                $f35_tsp = Add 28 %i
+                $f35_tb = RegionLoad u8x1 0 $f35_tsp
+                $f35_tdp = Add TP_TID_OFF %i
+                RegionStore u8x1 6 $f35_tdp $f35_tb
+                %i = Add %i 1
+                Br 0
+              End
+            End
+
+            %rc = Call tenant_pool::select_reader(%tid_len)
+            $f35_srok = CmpEq %rc 0
+            If $f35_srok
+              # Pack 744B header + concatenated messages into ext.buf[16384..16384+batch_len)
+              %i = 0
+              Block
+                Loop
+                  $f35_blt = CmpLt %i %batch_len
+                  $f35_bdn = MaskNot $f35_blt
+                  BrIf $f35_bdn 1
+                  $f35_bb = RegionLoad u8x1 0 %i
+                  $f35_bdp = Add EXT_BATCH_OFF %i
+                  RegionStore u8x1 4 $f35_bdp $f35_bb
+                  %i = Add %i 1
+                  Br 0
+                End
+              End
+
+              %plen = Call nep_ext::extract_and_pack(EXT_BATCH_OFF, %batch_len)
+
+              # Accumulate worker-local kept_facts & pii_blocked from ext.buf[8192..8224)
+              %kept = Call 21(EXT_STATS_OFF)
+              $f35_o8 = Add EXT_STATS_OFF 8
+              %pii_f = Call 21($f35_o8)
+              $f35_o24 = Add EXT_STATS_OFF 24
+              %pii_s = Call 21($f35_o24)
+              %acc_k = RegionLoad i64x1 1 0
+              %acc_p = RegionLoad i64x1 1 1
+              $f35_nk = Add %acc_k %kept
+              $f35_ptmp = Add %acc_p %pii_f
+              $f35_np = Add $f35_ptmp %pii_s
+              RegionStore i64x1 1 0 $f35_nk
+              RegionStore i64x1 1 1 $f35_np
+
+              $f35_has_pl = CmpGt %plen 0
+              If $f35_has_pl
+                Call 33(OP_EXTRACTED_WRITE, %tid_len, %plen)
+                %tot_wp = Add WRITER_HDR_LEN %plen
+                %rc = Call writer_worker::send_blocking(%tot_wp)
+                $f35_w0 = CmpEq %rc 0
+                If $f35_w0
+                  Call writer_worker::recv_ext_ack()
+                End
+              End
+            End
+          End
+        End
+      Else
+        # OP 11: EXT_OP_FLUSH_BARRIER (reply on CHAN_DEB_RESP with counters, then reset)
+        $f35_is11 = CmpEq %op EXT_OP_FLUSH_BARRIER
+        If $f35_is11
+          %req_id = Call 18(8)
+          %flushed = Call 18(16)
+          %acc_k = RegionLoad i64x1 1 0
+          %acc_p = RegionLoad i64x1 1 1
+          RegionStore i64x1 1 0 0
+          RegionStore i64x1 1 1 0
+
+          Call 19(0, 0)
+          $f35_op3 = Cast u8x1 DEB_OP_FLUSH
+          RegionStore u8x1 0 0 $f35_op3
+          Call 19(8, %req_id)
+          Call 19(16, 200)
+          Call 19(24, %flushed)
+          Call 19(32, %acc_k)
+          Call 19(40, %acc_p)
+          ChanSend CHAN_DEB_RESP 0
+          RegionNew u8x1 0 DEB_PKT_CAP
+        Else
+          # OP 12: EXT_OP_EMBED_MEM (embed_and_pack_update + send OP_UPDATE_EMBEDDING)
+          $f35_is12 = CmpEq %op EXT_OP_EMBED_MEM
+          If $f35_is12
+            $f35_inited2 = RegionLoad i64x1 1 3
+            $f35_ok_i2 = CmpEq $f35_inited2 1
+            $f35_sh12 = CmpLt %pkt_cap EMBED_HDR_LEN
+            $f35_ge12 = MaskNot $f35_sh12
+            $f35_can12 = MaskAnd $f35_ok_i2 $f35_ge12
+            If $f35_can12
+              %mem_id = Call 18(8)
+              %tid_len = Call 16(26)
+              %ent_len = Call 16(92)
+              %txt_len = Call 17(350)
+              $f35_tbad2 = CmpGt %tid_len MAX_TID_LEN
+              $f35_ebad2 = CmpGt %ent_len MAX_ENT_LEN
+              $f35_xbad2 = CmpGt %txt_len MAX_EMBED_TEXT
+              $f35_eend = Add EMBED_HDR_LEN %txt_len
+              $f35_cbad12 = CmpGt $f35_eend %pkt_cap
+              $f35_b12a = MaskOr $f35_tbad2 $f35_ebad2
+              $f35_b12b = MaskOr $f35_xbad2 $f35_cbad12
+              $f35_b12 = MaskOr $f35_b12a $f35_b12b
+              $f35_v12 = MaskNot $f35_b12
+              If $f35_v12
+                # Copy entity_id into ext.buf[8192..8192+ent_len)
+                %i = 0
+                Block
+                  Loop
+                    $f35_elt = CmpLt %i %ent_len
+                    $f35_edn = MaskNot $f35_elt
+                    BrIf $f35_edn 1
+                    $f35_esp = Add 94 %i
+                    $f35_eb = RegionLoad u8x1 0 $f35_esp
+                    $f35_edp = Add EXT_UPD_ENT_OFF %i
+                    RegionStore u8x1 4 $f35_edp $f35_eb
+                    %i = Add %i 1
+                    Br 0
+                  End
+                End
+                # Copy fact_text into nep.scratch_a[0..txt_len)
+                %i = 0
+                Block
+                  Loop
+                    $f35_flt = CmpLt %i %txt_len
+                    $f35_fdn = MaskNot $f35_flt
+                    BrIf $f35_fdn 1
+                    $f35_fsp = Add EMBED_HDR_LEN %i
+                    $f35_fb = RegionLoad u8x1 0 $f35_fsp
+                    RegionStore u8x1 7 %i $f35_fb
+                    %i = Add %i 1
+                    Br 0
+                  End
+                End
+
+                %plen = Call nep_ext::embed_and_pack_update(%mem_id, %ent_len, %txt_len)
+                $f35_has_pl2 = CmpGt %plen 0
+                If $f35_has_pl2
+                  Call 33(OP_UPDATE_EMBEDDING, %tid_len, %plen)
+                  %tot_wp = Add WRITER_HDR_LEN %plen
+                  %rc = Call writer_worker::send_blocking(%tot_wp)
+                  $f35_w2 = CmpEq %rc 0
+                  If $f35_w2
+                    Call writer_worker::recv_ext_ack()
+                  End
+                End
+              End
+            End
+          End
+        End
+      End
+    End
+    Br 0
+  End
+End
+
+$f35_was_init = RegionLoad i64x1 1 3
+$f35_cl_ok = CmpEq $f35_was_init 1
+If $f35_cl_ok
+  Call tenant_pool::close_all()
+End
+RegionNew u8x1 0 DEB_PKT_CAP
+End 0
+
+# Func 36: debounce::init() -> 0
+Func debounce::init
+RegionNew u8x1 0 DEB_PKT_CAP
+RegionNew i64x1 1 DEB_STATE_CAP
+End 0
+
+# Func 37: debounce::start() -> deb_resp_evfd (>= 3) or negative error
+# Caller writes 4096B ext.buf Config Block into srv.deb_pkt[8..4104) before calling.
+Func debounce::start
+local %rlen = 0
+local %evfd = 1
+local %rc = 2
+local %th3 = 3
+local %th2 = 4
+local %rrc = 5
+local %ack_op = 6
+local %ack_st = 7
+
+%rlen = RegionLen 0
+$f37_small = CmpLt %rlen 4104
+If $f37_small
+  Return -22
+End
+
+# Stamp DEB_OP_INIT header [0..8) without disturbing config block at [8..4104)
+Call 19(0, 0)
+$f37_op1 = Cast u8x1 DEB_OP_INIT
+RegionStore u8x1 0 0 $f37_op1
+
+# Create non-blocking CLOEXEC eventfd and bind to CHAN_DEB_RESP
+$f37_z0 = ConstI64 0
+$f37_ef = ConstI64 EFD_FLAGS
+%evfd = SysEventfd $f37_z0 $f37_ef
+$f37_ebad = CmpLt %evfd 0
+If $f37_ebad
+  Return %evfd
+End
+
+%rc = ChanBindEventfd CHAN_DEB_RESP %evfd
+$f37_bbad = CmpLt %rc 0
+If $f37_bbad
+  SysClose %evfd
+  Return %rc
+End
+
+# Spawn Worker 3 (Extractor) then Worker 2 (Debounce Timer Queue)
+%th3 = TaskSpawn 35 none none
+$f37_t3bad = CmpLt %th3 0
+If $f37_t3bad
+  SysClose %evfd
+  Return %th3
+End
+
+%th2 = TaskSpawn 34 none none
+$f37_t2bad = CmpLt %th2 0
+If $f37_t2bad
+  ChanClose CHAN_EXT_REQ
+  SysClose %evfd
+  Return %th2
+End
+
+# Send OP 1 (DEB_OP_INIT) on CHAN_DEB_REQ and replenish srv.deb_pkt
+%rc = ChanSend CHAN_DEB_REQ 0
+RegionNew u8x1 0 DEB_PKT_CAP
+$f37_sbad = CmpLt %rc 0
+If $f37_sbad
+  ChanClose CHAN_DEB_REQ
+  SysClose %evfd
+  Return -5
+End
+
+# Wait synchronously for Worker 3 init ack [0]=1, [16..24)=200 on CHAN_DEB_RESP
+RegionDrop u8x1 0
+%rrc = ChanRecv CHAN_DEB_RESP 0
+$f37_rok = CmpEq %rrc 1
+$f37_rfail = MaskNot $f37_rok
+If $f37_rfail
+  RegionNew u8x1 0 DEB_PKT_CAP
+  ChanClose CHAN_DEB_REQ
+  SysClose %evfd
+  Return -5
+End
+
+$f37_aopb = RegionLoad u8x1 0 0
+%ack_op = Cast $f37_aopb
+%ack_st = Call 18(16)
+
+# Drain eventfd 8B and replenish clean srv.deb_pkt
+SysRead %evfd 0 0 8
+RegionNew u8x1 0 DEB_PKT_CAP
+
+$f37_op_ok = CmpEq %ack_op DEB_OP_INIT
+$f37_st_ok = CmpEq %ack_st 200
+$f37_all_ok = MaskAnd $f37_op_ok $f37_st_ok
+$f37_bad_ack = MaskNot $f37_all_ok
+If $f37_bad_ack
+  ChanClose CHAN_DEB_REQ
+  SysClose %evfd
+  Return -5
+End
+End %evfd
+
+# Func 38: debounce::try_enqueue(pkt_len) -> 0 | -11 (EAGAIN) | -32 (EPIPE) | -22
+Func debounce::try_enqueue
+local %pkt_len = 0
+local %rc = 1
+$f38_lo = CmpLt %pkt_len 1
+$f38_hi = CmpGt %pkt_len DEB_PKT_CAP
+$f38_bad = MaskOr $f38_lo $f38_hi
+If $f38_bad
+  Return -22
+End
+%rc = ChanTrySend CHAN_DEB_REQ 0
+$f38_ok = CmpEq %rc 0
+If $f38_ok
+  RegionNew u8x1 0 DEB_PKT_CAP
+End
+End %rc
+
+# Func 39: debounce::try_recv_resp() -> 1 | 0 (closed) | -11 (EAGAIN)
+Func debounce::try_recv_resp
+local %rc = 0
+RegionDrop u8x1 0
+%rc = ChanTryRecv CHAN_DEB_RESP 0
+$f39_got = CmpEq %rc 1
+$f39_nogot = MaskNot $f39_got
+If $f39_nogot
+  RegionNew u8x1 0 DEB_PKT_CAP
+End
+End %rc
+
+# Func 40: debounce::shutdown() -> 0
+Func debounce::shutdown
+ChanClose CHAN_DEB_REQ
+End 0
