@@ -77,6 +77,7 @@ data seg 1 {
   PFX_XOXB_U = "xoxb_"
   PFX_XOXB_D = "xoxb-"
   PFX_AKIA = "AKIA"
+  PFX_JWT = "eyJ"
   KW_PASSWORD = "password"
   KW_PASSWD = "passwd"
   KW_OTP = "otp"
@@ -369,6 +370,13 @@ local %span_p = 10
 local %span_dc = 11
 local %span_last_d = 12
 local %span_steps = 13
+local %jsteps = 14
+local %jpart = 15
+local %jp0 = 16
+local %jp1 = 17
+local %jp2 = 18
+local %jch = 19
+local %jbad = 20
 
 %alen = RegionLen 0
 $f6_n0 = CmpLt %off 0
@@ -515,6 +523,102 @@ Block
                   If $f6_x_ok
                     %mask = BitOr %mask 1
                   End
+                End
+              End
+            End
+            # 'e' (101): JWT 3-part base64url token (eyJ<hdr>.<payload>.<sig>)
+            $f6_is_e = CmpEq %ch 101
+            If $f6_is_e
+              $f6_mj = Call 1(%pos, %end, PFX_JWT.off, PFX_JWT.len)
+              $f6_mj1 = CmpEq $f6_mj 1
+              If $f6_mj1
+                %jsteps = 0
+                %jpart = 0
+                %jp0 = 0
+                %jp1 = 0
+                %jp2 = 0
+                %jbad = 0
+                Block
+                  Loop proof=2
+                    $f6_jcur = Add %pos %jsteps
+                    $f6_jlt = CmpLt $f6_jcur %end
+                    $f6_jdn = MaskNot $f6_jlt
+                    BrIf $f6_jdn 1
+                    $f6_jsl = CmpLt %jsteps 1024
+                    $f6_jsd = MaskNot $f6_jsl
+                    BrIf $f6_jsd 1
+
+                    $f6_jbu = RegionLoad u8x1 0 $f6_jcur
+                    %jch = Cast $f6_jbu
+
+                    $f6_jan = Call 0(%jch)
+                    $f6_jis_an = CmpEq $f6_jan 1
+                    $f6_jis_hy = CmpEq %jch 45
+                    $f6_jis_us = CmpEq %jch 95
+                    $f6_jis_eq = CmpEq %jch 61
+                    $f6_jin_p2 = CmpEq %jpart 2
+                    $f6_jpad = MaskAnd $f6_jis_eq $f6_jin_p2
+                    $f6_jb0 = MaskOr $f6_jis_an $f6_jis_hy
+                    $f6_jb1 = MaskOr $f6_jis_us $f6_jpad
+                    $f6_jb64 = MaskOr $f6_jb0 $f6_jb1
+                    If $f6_jb64
+                      $f6_jip0 = CmpEq %jpart 0
+                      If $f6_jip0
+                        %jp0 = Add %jp0 1
+                      Else
+                        $f6_jip1 = CmpEq %jpart 1
+                        If $f6_jip1
+                          %jp1 = Add %jp1 1
+                        Else
+                          %jp2 = Add %jp2 1
+                        End
+                      End
+                    Else
+                      $f6_jdot = CmpEq %jch 46
+                      If $f6_jdot
+                        $f6_jdp0 = CmpEq %jpart 0
+                        If $f6_jdp0
+                          $f6_js0 = CmpLt %jp0 8
+                          If $f6_js0
+                            %jbad = 1
+                            Br 5
+                          End
+                          %jpart = 1
+                        Else
+                          $f6_jdp1 = CmpEq %jpart 1
+                          If $f6_jdp1
+                            $f6_js1 = CmpLt %jp1 8
+                            If $f6_js1
+                              %jbad = 1
+                              Br 6
+                            End
+                            %jpart = 2
+                          Else
+                            Br 5
+                          End
+                        End
+                      Else
+                        Br 3
+                      End
+                    End
+                    %jsteps = Add %jsteps 1
+                    Br 0
+                  End
+                End
+                $f6_jnb = CmpEq %jbad 0
+                $f6_jc0 = CmpEq %jpart 2
+                $f6_jc1 = CmpLt %jp0 8
+                $f6_jok1 = MaskNot $f6_jc1
+                $f6_jc2 = CmpLt %jp1 8
+                $f6_jok2 = MaskNot $f6_jc2
+                $f6_jc3 = CmpLt %jp2 8
+                $f6_jok3 = MaskNot $f6_jc3
+                $f6_jm0 = MaskAnd $f6_jnb $f6_jc0
+                $f6_jm1 = MaskAnd $f6_jok1 $f6_jok2
+                $f6_jm2 = MaskAnd $f6_jm0 $f6_jm1
+                $f6_jok = MaskAnd $f6_jm2 $f6_jok3
+                If $f6_jok
+                  %mask = BitOr %mask 1
                 End
               End
             End

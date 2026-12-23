@@ -1,0 +1,3030 @@
+# NEP Wave 3 Core Module: Deterministic Tenant/URL/SSRF Validator & LLM/Embed JSON Codec (CAP_NONE)
+# Regions: 0 new regions (imports nep.scratch_a, nep.scratch_b, nep.vec_cand, json.{src,tape,stack,out}).
+# All loops carry explicit LoopBound proofs for guaranteed O(N) termination and bit-exact Tier 0 == AOT parity.
+cap NONE
+default fg=1 pol=simd
+
+const SCRATCH_CAP = 1048576
+const CAND_CAP = 262144
+const JSON_SRC_CAP = 4194304
+const JSON_TAPE_CAP = 4194304
+const JSON_STACK_CAP = 256
+const JSON_OUT_CAP = 4194304
+const MAX_JSON_PARSE = 524288
+const MAX_URL_LEN = 2048
+const MAX_FACTS = 64
+const MAX_FACT_LEN = 8192
+const MAX_VF_LEN = 64
+const MAX_EDGES = 16
+const MAX_EDGE_STR = 512
+const MAX_SUMMARY_LEN = 65536
+const MAX_EMBED_DIM = 4096
+const JSON_OUT_VAL_OFF = 256
+
+const KIND_NULL = 1
+const KIND_FALSE = 2
+const KIND_TRUE = 3
+const KIND_NUMBER = 4
+const KIND_STRING = 5
+const KIND_ARRAY = 6
+const KIND_OBJECT = 7
+
+# Imported regions (exact frozen ABI, 0 new regions)
+import region nep.scratch_a 0
+import region nep.scratch_b 1
+import region nep.vec_cand 2
+import region json.src 3
+import region json.tape 4
+import region json.stack 5
+import region json.out 6
+
+# Imported functions (0..10)
+import func nep_guard::scan_pii 0
+import func json::parse 1
+import func json::node_kind 2
+import func json::node_off 3
+import func json::node_len 4
+import func json::node_size 5
+import func json::node_next 6
+import func json::last_status 7
+import func json::obj_find_key 8
+import func json::read_i64 9
+import func json::unescape_str 10
+
+# Exported functions (27..32, exact frozen ABI)
+export func nep_codec::validate_tenant_id 27
+export func nep_codec::check_ipv4_ssrf 28
+export func nep_codec::check_ipv6_ssrf 29
+export func nep_codec::validate_url_ssrf 30
+export func nep_codec::parse_llm_extract_json 31
+export func nep_codec::parse_embed_json 32
+
+# LoopBound proofs (1..7) - placed before data seg & proof auto
+proof 1 rule=loop_bound target=0 lo=0 hi=16 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=64 witness=0
+proof 3 rule=loop_bound target=0 lo=0 hi=256 witness=0
+proof 4 rule=loop_bound target=0 lo=0 hi=2048 witness=0
+proof 5 rule=loop_bound target=0 lo=0 hi=4096 witness=0
+proof 6 rule=loop_bound target=0 lo=0 hi=65536 witness=0
+proof 7 rule=loop_bound target=0 lo=0 hi=524288 witness=0
+
+data seg 0 {
+  SCH_HTTP = "http://"
+  SCH_HTTPS = "https://"
+  META_G_INT = "metadata.google.internal"
+  META_GOOG = "metadata.goog"
+  META_BARE = "metadata"
+  META_INST = "instance-data"
+  K_CHOICES = "choices"
+  K_MESSAGE = "message"
+  K_CONTENT = "content"
+  K_CANDIDATES = "candidates"
+  K_PARTS = "parts"
+  K_TEXT = "text"
+  K_EXTRACTED_FACTS = "extracted_facts"
+  K_FACTS = "facts"
+  K_UPDATED_SUM = "updated_entity_summary"
+  K_ACTION = "action"
+  K_SUP_ID = "superseded_memory_id"
+  K_TIER = "tier"
+  K_FACT_TEXT = "fact_text"
+  K_VALID_FROM = "valid_from"
+  K_EDGES = "edges"
+  K_SUBJECT = "subject"
+  K_SUBJECT_NAME = "subject_name"
+  K_PREDICATE = "predicate"
+  K_OBJECT = "object"
+  K_OBJECT_NAME = "object_name"
+  K_EMBEDDING = "embedding"
+  K_EMBEDDINGS = "embeddings"
+  K_VALUES = "values"
+  K_DATA = "data"
+  V_ADD = "add"
+  V_SUPERSEDE = "supersede"
+  V_CORE = "core"
+  V_PREF = "preference"
+  V_EPIS = "episodic"
+  V_WORK = "working"
+}
+
+# Region declarations (7 imported, 0 exported)
+proof auto rule=region_decl target=0 lo=0 hi=SCRATCH_CAP witness=u8:plain
+proof auto rule=region_decl target=1 lo=0 hi=SCRATCH_CAP witness=u8:plain
+proof auto rule=region_decl target=2 lo=0 hi=CAND_CAP witness=f64:plain
+proof auto rule=region_decl target=3 lo=0 hi=JSON_SRC_CAP witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=JSON_TAPE_CAP witness=i64:plain
+proof auto rule=region_decl target=5 lo=0 hi=JSON_STACK_CAP witness=i64:plain
+proof auto rule=region_decl target=6 lo=0 hi=JSON_OUT_CAP witness=u8:plain
+
+# Imported function signatures (0..10)
+proof auto rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=2 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=3 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=5 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=6 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=7 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=8 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=9 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=10 lo=2 hi=i64,i64 witness=i64
+
+# Local helper signatures (11..26)
+proof auto rule=func_sig target=11 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=12 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=13 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=14 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=15 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=16 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=17 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=18 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=19 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=20 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=21 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=22 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=23 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=24 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=25 lo=1 hi=i64 witness=f64
+proof auto rule=func_sig target=26 lo=3 hi=i64,i64,i64 witness=i64
+
+# Exported function signatures (27..32)
+proof auto rule=func_sig target=nep_codec::validate_tenant_id lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::check_ipv4_ssrf lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_codec::check_ipv6_ssrf lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_codec::validate_url_ssrf lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::parse_llm_extract_json lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=nep_codec::parse_embed_json lo=1 hi=i64 witness=i64
+
+# Imported function region effects (exact match with exporters)
+func_region_effect func=0 slot=0 pre=owned post=owned
+func_region_effect func=1 slots=3,4,5 pre=owned post=owned
+func_region_effect func=2 slot=4 pre=owned post=owned
+func_region_effect func=3 slot=4 pre=owned post=owned
+func_region_effect func=4 slot=4 pre=owned post=owned
+func_region_effect func=5 slot=4 pre=owned post=owned
+func_region_effect func=6 slot=4 pre=owned post=owned
+func_region_effect func=7 slot=4 pre=owned post=owned
+func_region_effect func=8 slots=3,4,6 pre=owned post=owned
+func_region_effect func=9 slots=3,4 pre=owned post=owned
+func_region_effect func=10 slots=3,4,6 pre=owned post=owned
+
+# Local helper region effects (11..26)
+func_region_effect func=11 slot=none pre=owned post=owned
+func_region_effect func=12 slot=none pre=owned post=owned
+func_region_effect func=13 slot=1 pre=owned post=owned
+func_region_effect func=14 slot=1 pre=owned post=owned
+func_region_effect func=15 slot=1 pre=owned post=owned
+func_region_effect func=16 slot=0 pre=owned post=owned
+func_region_effect func=17 slot=6 pre=owned post=owned
+func_region_effect func=18 slots=3,4,6 pre=owned post=owned
+func_region_effect func=19 slot=0 pre=owned post=owned
+func_region_effect func=20 slots=0,1 pre=owned post=owned
+func_region_effect func=21 slot=0 pre=owned post=owned
+func_region_effect func=22 slots=3,4,5,6 pre=owned post=owned
+func_region_effect func=23 slots=0,6 pre=owned post=owned
+func_region_effect func=24 slots=1,6 pre=owned post=owned
+func_region_effect func=25 slot=none pre=owned post=owned
+func_region_effect func=26 slots=2,3 pre=owned post=owned
+
+# Exported function region effects (exact frozen ABI)
+func_region_effect func=nep_codec::validate_tenant_id slot=0 pre=owned post=owned
+func_region_effect func=nep_codec::check_ipv4_ssrf slot=none pre=owned post=owned
+func_region_effect func=nep_codec::check_ipv6_ssrf slot=0 pre=owned post=owned
+func_region_effect func=nep_codec::validate_url_ssrf slots=0,1 pre=owned post=owned
+func_region_effect func=nep_codec::parse_llm_extract_json slots=0,1,3,4,5,6 pre=owned post=owned
+func_region_effect func=nep_codec::parse_embed_json slots=2,3,4,5,6 pre=owned post=owned
+
+# ============================================================================
+# Local Helpers (11..26)
+# ============================================================================
+
+# Func 11: to_lower_ascii(c) -> lowercased byte
+Func 11
+local %c = 0
+$f11_lA = CmpLt %c 65
+$f11_gA = MaskNot $f11_lA
+$f11_gZ = CmpGt %c 90
+$f11_lZ = MaskNot $f11_gZ
+$f11_up = MaskAnd $f11_gA $f11_lZ
+If $f11_up
+  $f11_lo = Add %c 32
+  Return $f11_lo
+End
+Return %c
+End
+
+# Func 12: hex_val(c) -> 0..15 or -1
+Func 12
+local %c = 0
+$f12_l0 = CmpLt %c 48
+$f12_g0 = MaskNot $f12_l0
+$f12_g9 = CmpGt %c 57
+$f12_l9 = MaskNot $f12_g9
+$f12_d = MaskAnd $f12_g0 $f12_l9
+If $f12_d
+  $f12_v0 = Sub %c 48
+  Return $f12_v0
+End
+$f12_la = CmpLt %c 97
+$f12_ga = MaskNot $f12_la
+$f12_gf = CmpGt %c 102
+$f12_lf = MaskNot $f12_gf
+$f12_lo = MaskAnd $f12_ga $f12_lf
+If $f12_lo
+  $f12_v1 = Sub %c 87
+  Return $f12_v1
+End
+$f12_lA = CmpLt %c 65
+$f12_gA = MaskNot $f12_lA
+$f12_gF = CmpGt %c 70
+$f12_lF = MaskNot $f12_gF
+$f12_hi = MaskAnd $f12_gA $f12_lF
+If $f12_hi
+  $f12_v2 = Sub %c 55
+  Return $f12_v2
+End
+Return -1
+End
+
+# Func 13: store_u16_b(off, val) -> 0 (LE into nep.scratch_b)
+Func 13
+local %off = 0
+local %val = 1
+$f13_b0 = BitAnd %val 255
+$f13_u0 = Cast u8x1 $f13_b0
+RegionStore u8x1 1 %off $f13_u0
+$f13_s1 = ShrU %val 8
+$f13_b1 = BitAnd $f13_s1 255
+$f13_u1 = Cast u8x1 $f13_b1
+$f13_p1 = Add %off 1
+RegionStore u8x1 1 $f13_p1 $f13_u1
+Return 0
+End
+
+# Func 14: store_u32_b(off, val) -> 0 (LE into nep.scratch_b)
+Func 14
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop proof=1
+    $f14_lt = CmpLt %i 4
+    $f14_dn = MaskNot $f14_lt
+    BrIf $f14_dn 1
+    $f14_sh = Mul %i 8
+    $f14_s = ShrU %val $f14_sh
+    $f14_m = BitAnd $f14_s 255
+    $f14_u = Cast u8x1 $f14_m
+    $f14_p = Add %off %i
+    RegionStore u8x1 1 $f14_p $f14_u
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 0
+End
+
+# Func 15: store_i64_b(off, val) -> 0 (LE into nep.scratch_b)
+Func 15
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop proof=1
+    $f15_lt = CmpLt %i 8
+    $f15_dn = MaskNot $f15_lt
+    BrIf $f15_dn 1
+    $f15_sh = Mul %i 8
+    $f15_s = ShrU %val $f15_sh
+    $f15_m = BitAnd $f15_s 255
+    $f15_u = Cast u8x1 $f15_m
+    $f15_p = Add %off %i
+    RegionStore u8x1 1 $f15_p $f15_u
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 0
+End
+
+# Func 16: match_ci_a_seg0(a_off, a_len, seg_off, seg_len) -> 1 | 0
+Func 16
+local %aoff = 0
+local %alen = 1
+local %soff = 2
+local %slen = 3
+local %i = 4
+$f16_eq_len = CmpEq %alen %slen
+$f16_ne_len = MaskNot $f16_eq_len
+If $f16_ne_len
+  Return 0
+End
+%i = 0
+Block
+  Loop proof=2
+    $f16_lt = CmpLt %i %slen
+    $f16_dn = MaskNot $f16_lt
+    BrIf $f16_dn 1
+    $f16_ap = Add %aoff %i
+    $f16_sp = Add %soff %i
+    $f16_au = RegionLoad u8x1 0 $f16_ap
+    $f16_ai = Cast $f16_au
+    $f16_al = Call 11($f16_ai)
+    $f16_ku = ConstDataLoad u8x1 0 $f16_sp
+    $f16_ki = Cast $f16_ku
+    $f16_eq = CmpEq $f16_al $f16_ki
+    $f16_ne = MaskNot $f16_eq
+    If $f16_ne
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 1
+End
+
+# Func 17: match_ci_out_seg0(out_off, out_len, seg_off, seg_len) -> 1 | 0
+Func 17
+local %ooff = 0
+local %olen = 1
+local %soff = 2
+local %slen = 3
+local %i = 4
+$f17_eq_len = CmpEq %olen %slen
+$f17_ne_len = MaskNot $f17_eq_len
+If $f17_ne_len
+  Return 0
+End
+%i = 0
+Block
+  Loop proof=2
+    $f17_lt = CmpLt %i %slen
+    $f17_dn = MaskNot $f17_lt
+    BrIf $f17_dn 1
+    $f17_op = Add %ooff %i
+    $f17_sp = Add %soff %i
+    $f17_ou = RegionLoad u8x1 6 $f17_op
+    $f17_oi = Cast $f17_ou
+    $f17_ol = Call 11($f17_oi)
+    $f17_ku = ConstDataLoad u8x1 0 $f17_sp
+    $f17_ki = Cast $f17_ku
+    $f17_eq = CmpEq $f17_ol $f17_ki
+    $f17_ne = MaskNot $f17_eq
+    If $f17_ne
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 1
+End
+
+# Func 18: find_key_seg0(obj_idx, seg_off, seg_len) -> val_idx | -1
+Func 18
+local %obj = 0
+local %soff = 1
+local %slen = 2
+local %i = 3
+$f18_olen = RegionLen 6
+$f18_sm = CmpLt $f18_olen 256
+If $f18_sm
+  $f18_g = Sub 256 $f18_olen
+  RegionGrow 6 $f18_g
+End
+%i = 0
+Block
+  Loop proof=2
+    $f18_lt = CmpLt %i %slen
+    $f18_dn = MaskNot $f18_lt
+    BrIf $f18_dn 1
+    $f18_sp = Add %soff %i
+    $f18_b = ConstDataLoad u8x1 0 $f18_sp
+    RegionStore u8x1 6 %i $f18_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f18_res = Call json::obj_find_key(%obj, 0, %slen)
+Return $f18_res
+End
+
+# Func 19: parse_port_a(off, len) -> port (1..65535) | -1 (syntax) | -3 (range)
+Func 19
+local %off = 0
+local %len = 1
+local %i = 2
+local %acc = 3
+$f19_z = CmpLt %len 1
+If $f19_z
+  Return -1
+End
+%acc = 0
+%i = 0
+Block
+  Loop proof=4
+    $f19_lt = CmpLt %i %len
+    $f19_dn = MaskNot $f19_lt
+    BrIf $f19_dn 1
+    $f19_p = Add %off %i
+    $f19_bu = RegionLoad u8x1 0 $f19_p
+    $f19_bi = Cast $f19_bu
+    $f19_l0 = CmpLt $f19_bi 48
+    $f19_g9 = CmpGt $f19_bi 57
+    $f19_nd = MaskOr $f19_l0 $f19_g9
+    If $f19_nd
+      Return -1
+    End
+    $f19_d = Sub $f19_bi 48
+    $f19_cap = CmpLt %acc 100000
+    If $f19_cap
+      $f19_t = Mul %acc 10
+      %acc = Add $f19_t $f19_d
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f19_lo = CmpLt %acc 1
+$f19_hi = CmpGt %acc 65535
+$f19_oob = MaskOr $f19_lo $f19_hi
+If $f19_oob
+  Return -3
+End
+Return %acc
+End
+
+# Func 20: parse_ipv4_or_obf(a_off, a_len, b_tmp_off) -> 0=dns, 1=strict_ipv4(u32 LE at b_tmp_off), -2=obf_ipv4, -1=bad
+# Checks labels separated by '.'. Rejects empty labels (leading '.' or '..') with -1.
+# If ALL labels are numeric (decimal or 0x/0X hex):
+#   - count != 4 -> obfuscated IPv4 (-2)
+#   - count == 4 and any label is hex, has leading zero (len>1 && first=='0'), or value>255 -> obfuscated IPv4 (-2)
+#   - count == 4 and all 4 are strict 0..255 decimal -> writes u32 LE at nep.scratch_b[b_tmp_off..+8), returns 1.
+# Otherwise validates DNS characters ([A-Za-z0-9-.]) and returns 0 (or -1 if invalid char).
+Func 20
+local %aoff = 0
+local %alen = 1
+local %boff = 2
+local %pos = 3
+local %end = 4
+local %parts = 5
+local %all_num = 6
+local %any_obf = 7
+local %ip32 = 8
+local %lstart = 9
+local %llen = 10
+local %i = 11
+local %is_hex = 12
+local %is_num = 13
+local %val = 14
+local %first = 15
+
+%end = Add %aoff %alen
+%pos = %aoff
+%parts = 0
+%all_num = 1
+%any_obf = 0
+%ip32 = 0
+
+Block
+  Loop proof=4
+    $f20_lt = CmpLt %pos %end
+    $f20_dn = MaskNot $f20_lt
+    BrIf $f20_dn 1
+
+    %lstart = %pos
+    # Scan until '.' or end
+    Block
+      Loop proof=4
+        $f20_lt2 = CmpLt %pos %end
+        $f20_dn2 = MaskNot $f20_lt2
+        BrIf $f20_dn2 1
+        $f20_bu = RegionLoad u8x1 0 %pos
+        $f20_bi = Cast $f20_bu
+        $f20_isdot = CmpEq $f20_bi 46
+        BrIf $f20_isdot 1
+        %pos = Add %pos 1
+        Br 0
+      End
+    End
+    %llen = Sub %pos %lstart
+    $f20_empty = CmpEq %llen 0
+    If $f20_empty
+      Return -1
+    End
+    # Check if next is '.' and advance
+    $f20_more = CmpLt %pos %end
+    If $f20_more
+      %pos = Add %pos 1
+      # Trailing dot should already be stripped; if another empty label follows, fail
+      $f20_trail = CmpEq %pos %end
+      If $f20_trail
+        Return -1
+      End
+    End
+
+    # Inspect label [lstart .. lstart+llen)
+    $f20_fu = RegionLoad u8x1 0 %lstart
+    %first = Cast $f20_fu
+    %is_hex = 0
+    %is_num = 1
+    %val = 0
+
+    # Check 0x / 0X prefix
+    $f20_gt2 = CmpGt %llen 2
+    $f20_f0 = CmpEq %first 48
+    $f20_hx_chk = MaskAnd $f20_gt2 $f20_f0
+    If $f20_hx_chk
+      $f20_p1 = Add %lstart 1
+      $f20_s1u = RegionLoad u8x1 0 $f20_p1
+      $f20_s1 = Cast $f20_s1u
+      $f20_lx = CmpEq $f20_s1 120
+      $f20_ux = CmpEq $f20_s1 88
+      $f20_x = MaskOr $f20_lx $f20_ux
+      If $f20_x
+        %is_hex = 1
+      End
+    End
+
+    $f20_ih1 = CmpEq %is_hex 1
+    If $f20_ih1
+      %i = 2
+      Block
+        Loop proof=4
+          $f20_hlt = CmpLt %i %llen
+          $f20_hdn = MaskNot $f20_hlt
+          BrIf $f20_hdn 1
+          $f20_hp = Add %lstart %i
+          $f20_hbu = RegionLoad u8x1 0 $f20_hp
+          $f20_hbi = Cast $f20_hbu
+          $f20_hv = Call 12($f20_hbi)
+          $f20_hbad = CmpLt $f20_hv 0
+          If $f20_hbad
+            %is_num = 0
+            # Validate DNS char
+            $f20_la = CmpLt $f20_hbi 65
+            $f20_ga = MaskNot $f20_la
+            $f20_gz = CmpGt $f20_hbi 90
+            $f20_lz = MaskNot $f20_gz
+            $f20_u = MaskAnd $f20_ga $f20_lz
+            $f20_lla = CmpLt $f20_hbi 97
+            $f20_gla = MaskNot $f20_lla
+            $f20_glz = CmpGt $f20_hbi 122
+            $f20_llz = MaskNot $f20_glz
+            $f20_l = MaskAnd $f20_gla $f20_llz
+            $f20_hy = CmpEq $f20_hbi 45
+            $f20_ul = MaskOr $f20_u $f20_l
+            $f20_okc = MaskOr $f20_ul $f20_hy
+            $f20_badc = MaskNot $f20_okc
+            If $f20_badc
+              Return -1
+            End
+          End
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      $f20_still_hx = CmpEq %is_num 1
+      If $f20_still_hx
+        %any_obf = 1
+      End
+    Else
+      %i = 0
+      Block
+        Loop proof=4
+          $f20_dlt = CmpLt %i %llen
+          $f20_ddn = MaskNot $f20_dlt
+          BrIf $f20_ddn 1
+          $f20_dp = Add %lstart %i
+          $f20_dbu = RegionLoad u8x1 0 $f20_dp
+          $f20_dbi = Cast $f20_dbu
+          $f20_l0 = CmpLt $f20_dbi 48
+          $f20_g9 = CmpGt $f20_dbi 57
+          $f20_nd = MaskOr $f20_l0 $f20_g9
+          If $f20_nd
+            %is_num = 0
+            # Must be valid DNS character [A-Za-z-_]
+            $f20_la2 = CmpLt $f20_dbi 65
+            $f20_ga2 = MaskNot $f20_la2
+            $f20_gz2 = CmpGt $f20_dbi 90
+            $f20_lz2 = MaskNot $f20_gz2
+            $f20_u2 = MaskAnd $f20_ga2 $f20_lz2
+            $f20_lla2 = CmpLt $f20_dbi 97
+            $f20_gla2 = MaskNot $f20_lla2
+            $f20_glz2 = CmpGt $f20_dbi 122
+            $f20_llz2 = MaskNot $f20_glz2
+            $f20_l2 = MaskAnd $f20_gla2 $f20_llz2
+            $f20_hy2 = CmpEq $f20_dbi 45
+            $f20_us2 = CmpEq $f20_dbi 95
+            $f20_ul2 = MaskOr $f20_u2 $f20_l2
+            $f20_hu2 = MaskOr $f20_hy2 $f20_us2
+            $f20_okc2 = MaskOr $f20_ul2 $f20_hu2
+            $f20_badc2 = MaskNot $f20_okc2
+            If $f20_badc2
+              Return -1
+            End
+          Else
+            $f20_d = Sub $f20_dbi 48
+            $f20_vc = CmpLt %val 1000
+            If $f20_vc
+              $f20_vt = Mul %val 10
+              %val = Add $f20_vt $f20_d
+            End
+          End
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      $f20_isn1 = CmpEq %is_num 1
+      If $f20_isn1
+        # Leading zero (octal/padded) or > 255 -> obfuscated
+        $f20_lgt1 = CmpGt %llen 1
+        $f20_fz = CmpEq %first 48
+        $f20_lz0 = MaskAnd $f20_lgt1 $f20_fz
+        $f20_gt255 = CmpGt %val 255
+        $f20_ob = MaskOr $f20_lz0 $f20_gt255
+        If $f20_ob
+          %any_obf = 1
+        End
+      End
+    End
+
+    $f20_n0 = CmpEq %is_num 0
+    If $f20_n0
+      %all_num = 0
+    Else
+      $f20_p4 = CmpLt %parts 4
+      If $f20_p4
+        $f20_sh = Shl %ip32 8
+        $f20_vm = BitAnd %val 255
+        %ip32 = BitOr $f20_sh $f20_vm
+      End
+    End
+
+    %parts = Add %parts 1
+    Br 0
+  End
+End
+
+$f20_is_an = CmpEq %all_num 1
+If $f20_is_an
+  $f20_not4 = CmpEq %parts 4
+  $f20_n4 = MaskNot $f20_not4
+  $f20_ob1 = CmpEq %any_obf 1
+  $f20_badip = MaskOr $f20_n4 $f20_ob1
+  If $f20_badip
+    Return -2
+  End
+  _ = Call 15(%boff, %ip32)
+  Return 1
+End
+Return 0
+End
+
+# Func 21: parse_ipv6_to_a(a_off, a_len, dst16_off) -> 0 ok | -1 bad syntax
+# Parses RFC 4291 IPv6 literal (with optional '::' and optional dotted-decimal IPv4 tail)
+# into 16 network-order bytes at nep.scratch_a[dst16_off..+16).
+Func 21
+local %aoff = 0
+local %alen = 1
+local %dst = 2
+local %pos = 3
+local %end = 4
+local %left = 5
+local %right = 6
+local %has_dc = 7
+local %tstart = 8
+local %tlen = 9
+local %has_dot = 10
+local %i = 11
+local %val = 12
+local %octs = 13
+local %o_start = 14
+local %o_val = 15
+local %o_len = 16
+local %tot = 17
+local %idx = 18
+
+$f21_b0 = CmpLt %alen 2
+$f21_b1 = CmpGt %alen 64
+$f21_bad = MaskOr $f21_b0 $f21_b1
+If $f21_bad
+  Return -1
+End
+
+%pos = %aoff
+%end = Add %aoff %alen
+%left = 0
+%right = 0
+%has_dc = 0
+
+# Handle leading "::" (single leading ':' is invalid)
+$f21_b0u = RegionLoad u8x1 0 %pos
+$f21_b0i = Cast $f21_b0u
+$f21_c0 = CmpEq $f21_b0i 58
+If $f21_c0
+  $f21_p1 = Add %pos 1
+  $f21_in1 = CmpLt $f21_p1 %end
+  $f21_n1 = MaskNot $f21_in1
+  If $f21_n1
+    Return -1
+  End
+  $f21_b1u = RegionLoad u8x1 0 $f21_p1
+  $f21_b1i = Cast $f21_b1u
+  $f21_c1 = CmpEq $f21_b1i 58
+  $f21_nc1 = MaskNot $f21_c1
+  If $f21_nc1
+    Return -1
+  End
+  %has_dc = 1
+  %pos = Add %pos 2
+End
+
+# Parse colon-separated groups
+Block
+  Loop proof=2
+    $f21_lt = CmpLt %pos %end
+    $f21_dn = MaskNot $f21_lt
+    BrIf $f21_dn 1
+
+    # Check if next is ':' (illegal triple colon or duplicate '::')
+    $f21_cu = RegionLoad u8x1 0 %pos
+    $f21_ci = Cast $f21_cu
+    $f21_isc = CmpEq $f21_ci 58
+    If $f21_isc
+      Return -1
+    End
+
+    %tstart = %pos
+    %has_dot = 0
+    Block
+      Loop proof=2
+        $f21_lt2 = CmpLt %pos %end
+        $f21_dn2 = MaskNot $f21_lt2
+        BrIf $f21_dn2 1
+        $f21_tu = RegionLoad u8x1 0 %pos
+        $f21_ti = Cast $f21_tu
+        $f21_tc = CmpEq $f21_ti 58
+        BrIf $f21_tc 1
+        $f21_td = CmpEq $f21_ti 46
+        If $f21_td
+          %has_dot = 1
+        End
+        %pos = Add %pos 1
+        Br 0
+      End
+    End
+    %tlen = Sub %pos %tstart
+
+    $f21_hd1 = CmpEq %has_dot 1
+    If $f21_hd1
+      # IPv4 tail MUST be at the very end of the IPv6 address
+      $f21_at_end = CmpEq %pos %end
+      $f21_not_end = MaskNot $f21_at_end
+      If $f21_not_end
+        Return -1
+      End
+      # Must fit 2 groups (4 bytes)
+      %tot = Add %left %right
+      $f21_ov4 = CmpGt %tot 6
+      If $f21_ov4
+        Return -1
+      End
+      # Parse strict 4 decimal octets 0..255 (no leading zeros)
+      %octs = 0
+      %i = %tstart
+      Block
+        Loop proof=1
+          $f21_olt = CmpLt %octs 4
+          $f21_odn = MaskNot $f21_olt
+          BrIf $f21_odn 1
+          %o_start = %i
+          %o_val = 0
+          Block
+            Loop proof=2
+              $f21_ilt = CmpLt %i %end
+              $f21_idn = MaskNot $f21_ilt
+              BrIf $f21_idn 1
+              $f21_ou = RegionLoad u8x1 0 %i
+              $f21_oi = Cast $f21_ou
+              $f21_od = CmpEq $f21_oi 46
+              BrIf $f21_od 1
+              $f21_l0 = CmpLt $f21_oi 48
+              $f21_g9 = CmpGt $f21_oi 57
+              $f21_nd = MaskOr $f21_l0 $f21_g9
+              If $f21_nd
+                Return -1
+              End
+              $f21_dg = Sub $f21_oi 48
+              $f21_ot = Mul %o_val 10
+              %o_val = Add $f21_ot $f21_dg
+              %i = Add %i 1
+              Br 0
+            End
+          End
+          %o_len = Sub %i %o_start
+          $f21_ol0 = CmpLt %o_len 1
+          $f21_ol3 = CmpGt %o_len 3
+          $f21_og255 = CmpGt %o_val 255
+          $f21_ob0 = MaskOr $f21_ol0 $f21_ol3
+          $f21_ob1 = MaskOr $f21_ob0 $f21_og255
+          If $f21_ob1
+            Return -1
+          End
+          # Reject leading zero
+          $f21_olgt1 = CmpGt %o_len 1
+          If $f21_olgt1
+            $f21_ofu = RegionLoad u8x1 0 %o_start
+            $f21_ofi = Cast $f21_ofu
+            $f21_ofz = CmpEq $f21_ofi 48
+            If $f21_ofz
+              Return -1
+            End
+          End
+          # Store octet byte at dst + tot*2 + octs
+          $f21_wbase = Mul %tot 2
+          $f21_wo1 = Add %dst $f21_wbase
+          $f21_wo2 = Add $f21_wo1 %octs
+          $f21_ob = Cast u8x1 %o_val
+          RegionStore u8x1 0 $f21_wo2 $f21_ob
+
+          %octs = Add %octs 1
+          $f21_more4 = CmpLt %octs 4
+          If $f21_more4
+            # Must be at '.'
+            $f21_hasdot2 = CmpLt %i %end
+            $f21_nodot2 = MaskNot $f21_hasdot2
+            If $f21_nodot2
+              Return -1
+            End
+            %i = Add %i 1
+          Else
+            # Must be at end
+            $f21_ate = CmpEq %i %end
+            $f21_nae = MaskNot $f21_ate
+            If $f21_nae
+              Return -1
+            End
+          End
+          Br 0
+        End
+      End
+      $f21_dc1 = CmpEq %has_dc 1
+      If $f21_dc1
+        %right = Add %right 2
+      Else
+        %left = Add %left 2
+      End
+      Br 2
+    End
+
+    # Hex group: 1..4 hex digits
+    $f21_hl0 = CmpLt %tlen 1
+    $f21_hl4 = CmpGt %tlen 4
+    $f21_hlb = MaskOr $f21_hl0 $f21_hl4
+    If $f21_hlb
+      Return -1
+    End
+    %tot = Add %left %right
+    $f21_ov8 = CmpGt %tot 7
+    If $f21_ov8
+      Return -1
+    End
+    %val = 0
+    %i = 0
+    Block
+      Loop proof=1
+        $f21_hlt = CmpLt %i %tlen
+        $f21_hdn = MaskNot $f21_hlt
+        BrIf $f21_hdn 1
+        $f21_hp = Add %tstart %i
+        $f21_hu = RegionLoad u8x1 0 $f21_hp
+        $f21_hi = Cast $f21_hu
+        $f21_hv = Call 12($f21_hi)
+        $f21_hbad = CmpLt $f21_hv 0
+        If $f21_hbad
+          Return -1
+        End
+        $f21_vs = Shl %val 4
+        %val = BitOr $f21_vs $f21_hv
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    # Store 2 big-endian bytes at dst + tot*2
+    $f21_gbase = Mul %tot 2
+    $f21_go0 = Add %dst $f21_gbase
+    $f21_go1 = Add $f21_go0 1
+    $f21_hi8 = ShrU %val 8
+    $f21_lo8 = BitAnd %val 255
+    $f21_hb = Cast u8x1 $f21_hi8
+    $f21_lb = Cast u8x1 $f21_lo8
+    RegionStore u8x1 0 $f21_go0 $f21_hb
+    RegionStore u8x1 0 $f21_go1 $f21_lb
+
+    $f21_dc2 = CmpEq %has_dc 1
+    If $f21_dc2
+      %right = Add %right 1
+    Else
+      %left = Add %left 1
+    End
+
+    # Consume separator ':' or '::'
+    $f21_rem = CmpLt %pos %end
+    If $f21_rem
+      # Must be ':'
+      %pos = Add %pos 1
+      # Trailing single ':' is invalid
+      $f21_tr = CmpEq %pos %end
+      If $f21_tr
+        Return -1
+      End
+      # Check if second ':' ('::')
+      $f21_nu = RegionLoad u8x1 0 %pos
+      $f21_ni = Cast $f21_nu
+      $f21_is2c = CmpEq $f21_ni 58
+      If $f21_is2c
+        $f21_dup = CmpEq %has_dc 1
+        If $f21_dup
+          Return -1
+        End
+        %has_dc = 1
+        %pos = Add %pos 1
+      End
+    End
+    Br 0
+  End
+End
+
+# Final group count validation & '::' expansion
+%tot = Add %left %right
+$f21_fdc = CmpEq %has_dc 1
+If $f21_fdc
+  $f21_too = CmpGt %tot 7
+  If $f21_too
+    Return -1
+  End
+  # Move right groups from [left .. left+right) to [8-right .. 8) backwards
+  %i = Sub %right 1
+  Block
+    Loop proof=1
+      $f21_ge0 = CmpLt %i 0
+      BrIf $f21_ge0 1
+      $f21_src_g = Add %left %i
+      $f21_dst_base = Sub 8 %right
+      $f21_dst_g = Add $f21_dst_base %i
+      $f21_sb = Mul $f21_src_g 2
+      $f21_db = Mul $f21_dst_g 2
+      $f21_so0 = Add %dst $f21_sb
+      $f21_so1 = Add $f21_so0 1
+      $f21_do0 = Add %dst $f21_db
+      $f21_do1 = Add $f21_do0 1
+      $f21_v0 = RegionLoad u8x1 0 $f21_so0
+      $f21_v1 = RegionLoad u8x1 0 $f21_so1
+      RegionStore u8x1 0 $f21_do0 $f21_v0
+      RegionStore u8x1 0 $f21_do1 $f21_v1
+      %i = Sub %i 1
+      Br 0
+    End
+  End
+  # Zero fill [left .. 8-right)
+  %idx = %left
+  $f21_zend = Sub 8 %right
+  $f21_z0 = Cast u8x1 0
+  Block
+    Loop proof=1
+      $f21_zlt = CmpLt %idx $f21_zend
+      $f21_zdn = MaskNot $f21_zlt
+      BrIf $f21_zdn 1
+      $f21_zb = Mul %idx 2
+      $f21_zo0 = Add %dst $f21_zb
+      $f21_zo1 = Add $f21_zo0 1
+      RegionStore u8x1 0 $f21_zo0 $f21_z0
+      RegionStore u8x1 0 $f21_zo1 $f21_z0
+      %idx = Add %idx 1
+      Br 0
+    End
+  End
+Else
+  $f21_eq8 = CmpEq %tot 8
+  $f21_ne8 = MaskNot $f21_eq8
+  If $f21_ne8
+    Return -1
+  End
+End
+Return 0
+End
+
+# Func 22: unwrap_envelope_and_reparse() -> 0 ok | <0 err
+# If root 0 has OpenAI choices[0].message.content or Gemini candidates[0].content.parts[0].text,
+# unescapes string, strips optional ```[lang]\n...\n``` markdown fence, copies into json.src[0..),
+# and re-parses so root 0 is the inner extraction JSON object.
+Func 22
+local %str_idx = 0
+local %ulen = 1
+local %start = 2
+local %end = 3
+local %i = 4
+local %slen = 5
+
+%str_idx = -1
+
+# Check OpenAI envelope: choices[0].message.content
+$f22_ch = Call 18(0, K_CHOICES.off, K_CHOICES.len)
+$f22_ch_ok = CmpLt $f22_ch 0
+$f22_ch_has = MaskNot $f22_ch_ok
+If $f22_ch_has
+  $f22_ck = Call json::node_kind($f22_ch)
+  $f22_cs = Call json::node_size($f22_ch)
+  $f22_cka = CmpEq $f22_ck KIND_ARRAY
+  $f22_cs1 = CmpGt $f22_cs 0
+  $f22_cv = MaskAnd $f22_cka $f22_cs1
+  $f22_cnv = MaskNot $f22_cv
+  If $f22_cnv
+    Return -4
+  End
+  $f22_c0 = Add $f22_ch 1
+  $f22_msg = Call 18($f22_c0, K_MESSAGE.off, K_MESSAGE.len)
+  $f22_mb = CmpLt $f22_msg 0
+  If $f22_mb
+    Return -4
+  End
+  $f22_cnt = Call 18($f22_msg, K_CONTENT.off, K_CONTENT.len)
+  $f22_cb = CmpLt $f22_cnt 0
+  If $f22_cb
+    Return -4
+  End
+  %str_idx = $f22_cnt
+Else
+  # Check Gemini envelope: candidates[0].content.parts[0].text
+  $f22_ca = Call 18(0, K_CANDIDATES.off, K_CANDIDATES.len)
+  $f22_ca_no = CmpLt $f22_ca 0
+  $f22_ca_has = MaskNot $f22_ca_no
+  If $f22_ca_has
+    $f22_gk = Call json::node_kind($f22_ca)
+    $f22_gs = Call json::node_size($f22_ca)
+    $f22_gka = CmpEq $f22_gk KIND_ARRAY
+    $f22_gs1 = CmpGt $f22_gs 0
+    $f22_gv = MaskAnd $f22_gka $f22_gs1
+    $f22_gnv = MaskNot $f22_gv
+    If $f22_gnv
+      Return -4
+    End
+    $f22_g0 = Add $f22_ca 1
+    $f22_gcnt = Call 18($f22_g0, K_CONTENT.off, K_CONTENT.len)
+    $f22_gcb = CmpLt $f22_gcnt 0
+    If $f22_gcb
+      Return -4
+    End
+    $f22_pts = Call 18($f22_gcnt, K_PARTS.off, K_PARTS.len)
+    $f22_pb = CmpLt $f22_pts 0
+    If $f22_pb
+      Return -4
+    End
+    $f22_pk = Call json::node_kind($f22_pts)
+    $f22_ps = Call json::node_size($f22_pts)
+    $f22_pka = CmpEq $f22_pk KIND_ARRAY
+    $f22_ps1 = CmpGt $f22_ps 0
+    $f22_pv = MaskAnd $f22_pka $f22_ps1
+    $f22_pnv = MaskNot $f22_pv
+    If $f22_pnv
+      Return -4
+    End
+    $f22_p0 = Add $f22_pts 1
+    $f22_txt = Call 18($f22_p0, K_TEXT.off, K_TEXT.len)
+    $f22_tb = CmpLt $f22_txt 0
+    If $f22_tb
+      Return -4
+    End
+    %str_idx = $f22_txt
+  End
+End
+
+# Direct JSON if neither envelope was found
+$f22_direct = CmpLt %str_idx 0
+If $f22_direct
+  Return 0
+End
+
+$f22_sk = Call json::node_kind(%str_idx)
+$f22_is_str = CmpEq $f22_sk KIND_STRING
+$f22_not_str = MaskNot $f22_is_str
+If $f22_not_str
+  Return -4
+End
+
+%ulen = Call json::unescape_str(%str_idx, JSON_OUT_VAL_OFF)
+$f22_ubad = CmpLt %ulen 2
+$f22_ubig = CmpGt %ulen MAX_JSON_PARSE
+$f22_uf = MaskOr $f22_ubad $f22_ubig
+If $f22_uf
+  Return -4
+End
+
+%start = JSON_OUT_VAL_OFF
+%end = Add JSON_OUT_VAL_OFF %ulen
+
+# Trim leading ASCII whitespace (<= 32)
+Block
+  Loop proof=7
+    $f22_wlt = CmpLt %start %end
+    $f22_wdn = MaskNot $f22_wlt
+    BrIf $f22_wdn 1
+    $f22_wu = RegionLoad u8x1 6 %start
+    $f22_wi = Cast $f22_wu
+    $f22_gt32 = CmpGt $f22_wi 32
+    BrIf $f22_gt32 1
+    %start = Add %start 1
+    Br 0
+  End
+End
+
+# Trim trailing ASCII whitespace (<= 32)
+Block
+  Loop proof=7
+    $f22_tlt = CmpLt %start %end
+    $f22_tdn = MaskNot $f22_tlt
+    BrIf $f22_tdn 1
+    $f22_tp = Sub %end 1
+    $f22_tu = RegionLoad u8x1 6 $f22_tp
+    $f22_ti = Cast $f22_tu
+    $f22_tgt32 = CmpGt $f22_ti 32
+    BrIf $f22_tgt32 1
+    %end = $f22_tp
+    Br 0
+  End
+End
+
+# Strip optional markdown code fence ```[lang]\n...\n```
+$f22_rem0 = Sub %end %start
+$f22_ge6 = CmpGt $f22_rem0 5
+If $f22_ge6
+  $f22_bt0 = RegionLoad u8x1 6 %start
+  $f22_p1 = Add %start 1
+  $f22_p2 = Add %start 2
+  $f22_bt1 = RegionLoad u8x1 6 $f22_p1
+  $f22_bt2 = RegionLoad u8x1 6 $f22_p2
+  $f22_i0 = Cast $f22_bt0
+  $f22_i1 = Cast $f22_bt1
+  $f22_i2 = Cast $f22_bt2
+  $f22_eq0 = CmpEq $f22_i0 96
+  $f22_eq1 = CmpEq $f22_i1 96
+  $f22_eq2 = CmpEq $f22_i2 96
+  $f22_e01 = MaskAnd $f22_eq0 $f22_eq1
+  $f22_f0 = MaskAnd $f22_e01 $f22_eq2
+  If $f22_f0
+    %start = Add %start 3
+    # Skip optional info string (e.g. "json") up to '\n'
+    Block
+      Loop proof=2
+        $f22_flt = CmpLt %start %end
+        $f22_fdn = MaskNot $f22_flt
+        BrIf $f22_fdn 1
+        $f22_fu = RegionLoad u8x1 6 %start
+        $f22_fi = Cast $f22_fu
+        %start = Add %start 1
+        $f22_nl = CmpEq $f22_fi 10
+        BrIf $f22_nl 1
+        Br 0
+      End
+    End
+    # Strip trailing ``` if present
+    $f22_rem1 = Sub %end %start
+    $f22_ge3 = CmpGt $f22_rem1 2
+    If $f22_ge3
+      $f22_e1 = Sub %end 1
+      $f22_e2 = Sub %end 2
+      $f22_e3 = Sub %end 3
+      $f22_eb1 = RegionLoad u8x1 6 $f22_e1
+      $f22_eb2 = RegionLoad u8x1 6 $f22_e2
+      $f22_eb3 = RegionLoad u8x1 6 $f22_e3
+      $f22_ei1 = Cast $f22_eb1
+      $f22_ei2 = Cast $f22_eb2
+      $f22_ei3 = Cast $f22_eb3
+      $f22_ce1 = CmpEq $f22_ei1 96
+      $f22_ce2 = CmpEq $f22_ei2 96
+      $f22_ce3 = CmpEq $f22_ei3 96
+      $f22_ce12 = MaskAnd $f22_ce1 $f22_ce2
+      $f22_f1 = MaskAnd $f22_ce12 $f22_ce3
+      If $f22_f1
+        %end = $f22_e3
+      End
+    End
+  End
+End
+
+%slen = Sub %end %start
+$f22_sbad = CmpLt %slen 2
+If $f22_sbad
+  Return -5
+End
+
+# Ensure json.src has capacity for slen
+$f22_cur = RegionLen 3
+$f22_sm = CmpLt $f22_cur %slen
+If $f22_sm
+  $f22_gr = Sub %slen $f22_cur
+  RegionGrow 3 $f22_gr
+End
+
+%i = 0
+Block
+  Loop proof=7
+    $f22_clt = CmpLt %i %slen
+    $f22_cdn = MaskNot $f22_clt
+    BrIf $f22_cdn 1
+    $f22_sp = Add %start %i
+    $f22_b = RegionLoad u8x1 6 $f22_sp
+    RegionStore u8x1 3 %i $f22_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f22_rc = Call json::parse(%slen)
+$f22_pbad = CmpLt $f22_rc 1
+If $f22_pbad
+  Return -5
+End
+$f22_rk = Call json::node_kind(0)
+$f22_isobj = CmpEq $f22_rk KIND_OBJECT
+$f22_nobj = MaskNot $f22_isobj
+If $f22_nobj
+  Return -5
+End
+Return 0
+End
+
+# Func 23: copy_out_to_a_and_scan_pii(out_off, len) -> scan_pii rc (0 clean, !=0 PII)
+Func 23
+local %ooff = 0
+local %len = 1
+local %i = 2
+$f23_z = CmpLt %len 1
+If $f23_z
+  Return 0
+End
+$f23_alen = RegionLen 0
+$f23_ov = CmpGt %len $f23_alen
+If $f23_ov
+  Return -1
+End
+%i = 0
+Block
+  Loop proof=6
+    $f23_lt = CmpLt %i %len
+    $f23_dn = MaskNot $f23_lt
+    BrIf $f23_dn 1
+    $f23_p = Add %ooff %i
+    $f23_b = RegionLoad u8x1 6 $f23_p
+    RegionStore u8x1 0 %i $f23_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f23_rc = Call nep_guard::scan_pii(0, %len)
+Return $f23_rc
+End
+
+# Func 24: copy_out_to_b(out_off, b_off, len) -> 0
+Func 24
+local %ooff = 0
+local %boff = 1
+local %len = 2
+local %i = 3
+%i = 0
+Block
+  Loop proof=6
+    $f24_lt = CmpLt %i %len
+    $f24_dn = MaskNot $f24_lt
+    BrIf $f24_dn 1
+    $f24_sp = Add %ooff %i
+    $f24_dp = Add %boff %i
+    $f24_b = RegionLoad u8x1 6 $f24_sp
+    RegionStore u8x1 1 $f24_dp $f24_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 0
+End
+
+# Func 25: pow10_pos(exp: i64) -> f64 (exact 10^exp for 0 <= exp <= 308 via binary exponentiation)
+Func f64x1 25
+local %e = 0
+local %res = 1
+local %base = 2
+$f25_c1 = ConstF64 const=1.0
+$f25_c10 = ConstF64 const=10.0
+%res = $f25_c1
+%base = $f25_c10
+Block
+  Loop proof=1
+    $f25_gt0 = CmpGt %e 0
+    $f25_dn = MaskNot $f25_gt0
+    BrIf $f25_dn 1
+    $f25_odd = BitAnd %e 1
+    $f25_is1 = CmpEq $f25_odd 1
+    If $f25_is1
+      $f25_nr = Mul f64x1 %res %base
+      %res = $f25_nr
+    End
+    %e = ShrU %e 1
+    $f25_more = CmpGt %e 0
+    If $f25_more
+      $f25_nb = Mul f64x1 %base %base
+      %base = $f25_nb
+    End
+    Br 0
+  End
+End
+Return f64x1 %res
+End
+
+# Func 26: parse_f64_to_cand(src_off, src_len, cand_idx) -> 0 ok | -6 err
+# Pure CAP_NONE RFC 8259 ASCII f64 parser into nep.vec_cand[cand_idx]. Rejects NaN/Inf.
+Func 26
+local %off = 0
+local %len = 1
+local %cidx = 2
+local %pos = 3
+local %end = 4
+local %neg = 5
+local %mant = 6
+local %sig = 7
+local %dec_exp = 8
+local %has_int = 9
+local %has_frac = 10
+local %exp_neg = 11
+local %exp_mag = 12
+local %has_exp = 13
+local %val = 14
+
+$f26_b0 = CmpLt %len 1
+$f26_b1 = CmpGt %len 256
+$f26_bad = MaskOr $f26_b0 $f26_b1
+If $f26_bad
+  Return -6
+End
+
+%pos = %off
+%end = Add %off %len
+%neg = 0
+%mant = 0
+%sig = 0
+%dec_exp = 0
+%has_int = 0
+%has_frac = 0
+
+# Optional '-'
+$f26_f0u = RegionLoad u8x1 3 %pos
+$f26_f0 = Cast $f26_f0u
+$f26_ism = CmpEq $f26_f0 45
+If $f26_ism
+  %neg = 1
+  %pos = Add %pos 1
+End
+
+# Integer digits
+Block
+  Loop proof=3
+    $f26_ilt = CmpLt %pos %end
+    $f26_idn = MaskNot $f26_ilt
+    BrIf $f26_idn 1
+    $f26_bu = RegionLoad u8x1 3 %pos
+    $f26_bi = Cast $f26_bu
+    $f26_l0 = CmpLt $f26_bi 48
+    $f26_g9 = CmpGt $f26_bi 57
+    $f26_nd = MaskOr $f26_l0 $f26_g9
+    BrIf $f26_nd 1
+    %has_int = 1
+    $f26_d = Sub $f26_bi 48
+    $f26_sz = CmpEq %sig 0
+    $f26_dz = CmpEq $f26_d 0
+    $f26_skip = MaskAnd $f26_sz $f26_dz
+    $f26_keep = MaskNot $f26_skip
+    If $f26_keep
+      $f26_s18 = CmpLt %sig 18
+      If $f26_s18
+        $f26_mt = Mul %mant 10
+        %mant = Add $f26_mt $f26_d
+        %sig = Add %sig 1
+      Else
+        %dec_exp = Add %dec_exp 1
+      End
+    End
+    %pos = Add %pos 1
+    Br 0
+  End
+End
+
+$f26_ni = CmpEq %has_int 0
+If $f26_ni
+  Return -6
+End
+
+# Optional '.' and fractional digits
+$f26_m1 = CmpLt %pos %end
+If $f26_m1
+  $f26_du = RegionLoad u8x1 3 %pos
+  $f26_di = Cast $f26_du
+  $f26_isdot = CmpEq $f26_di 46
+  If $f26_isdot
+    %pos = Add %pos 1
+    Block
+      Loop proof=3
+        $f26_flt = CmpLt %pos %end
+        $f26_fdn = MaskNot $f26_flt
+        BrIf $f26_fdn 1
+        $f26_fbu = RegionLoad u8x1 3 %pos
+        $f26_fbi = Cast $f26_fbu
+        $f26_fl0 = CmpLt $f26_fbi 48
+        $f26_fg9 = CmpGt $f26_fbi 57
+        $f26_fnd = MaskOr $f26_fl0 $f26_fg9
+        BrIf $f26_fnd 1
+        %has_frac = 1
+        $f26_fd = Sub $f26_fbi 48
+        $f26_fsz = CmpEq %sig 0
+        $f26_fdz = CmpEq $f26_fd 0
+        $f26_fskip = MaskAnd $f26_fsz $f26_fdz
+        If $f26_fskip
+          %dec_exp = Sub %dec_exp 1
+        Else
+          $f26_fs18 = CmpLt %sig 18
+          If $f26_fs18
+            $f26_fmt = Mul %mant 10
+            %mant = Add $f26_fmt $f26_fd
+            %sig = Add %sig 1
+            %dec_exp = Sub %dec_exp 1
+          End
+        End
+        %pos = Add %pos 1
+        Br 0
+      End
+    End
+    $f26_nf = CmpEq %has_frac 0
+    If $f26_nf
+      Return -6
+    End
+  End
+End
+
+# Optional 'e'/'E' exponent
+$f26_m2 = CmpLt %pos %end
+If $f26_m2
+  $f26_eu = RegionLoad u8x1 3 %pos
+  $f26_ei = Cast $f26_eu
+  $f26_le = CmpEq $f26_ei 101
+  $f26_ue = CmpEq $f26_ei 69
+  $f26_ise = MaskOr $f26_le $f26_ue
+  If $f26_ise
+    %pos = Add %pos 1
+    %exp_neg = 0
+    %exp_mag = 0
+    %has_exp = 0
+    $f26_m3 = CmpLt %pos %end
+    If $f26_m3
+      $f26_su = RegionLoad u8x1 3 %pos
+      $f26_si = Cast $f26_su
+      $f26_em = CmpEq $f26_si 45
+      If $f26_em
+        %exp_neg = 1
+        %pos = Add %pos 1
+      Else
+        $f26_ep = CmpEq $f26_si 43
+        If $f26_ep
+          %pos = Add %pos 1
+        End
+      End
+    End
+    Block
+      Loop proof=3
+        $f26_elt = CmpLt %pos %end
+        $f26_edn = MaskNot $f26_elt
+        BrIf $f26_edn 1
+        $f26_ebu = RegionLoad u8x1 3 %pos
+        $f26_ebi = Cast $f26_ebu
+        $f26_el0 = CmpLt $f26_ebi 48
+        $f26_eg9 = CmpGt $f26_ebi 57
+        $f26_end = MaskOr $f26_el0 $f26_eg9
+        BrIf $f26_end 1
+        %has_exp = 1
+        $f26_ed = Sub $f26_ebi 48
+        $f26_ecap = CmpLt %exp_mag 1000
+        If $f26_ecap
+          $f26_et = Mul %exp_mag 10
+          %exp_mag = Add $f26_et $f26_ed
+        End
+        %pos = Add %pos 1
+        Br 0
+      End
+    End
+    $f26_nexp = CmpEq %has_exp 0
+    If $f26_nexp
+      Return -6
+    End
+    $f26_en1 = CmpEq %exp_neg 1
+    If $f26_en1
+      %dec_exp = Sub %dec_exp %exp_mag
+    Else
+      %dec_exp = Add %dec_exp %exp_mag
+    End
+  End
+End
+
+# Must consume all bytes
+$f26_ate = CmpEq %pos %end
+$f26_nae = MaskNot $f26_ate
+If $f26_nae
+  Return -6
+End
+
+$f26_cz = ConstF64 const=0.0
+$f26_mz = CmpEq %mant 0
+If $f26_mz
+  RegionStore f64x1 2 %cidx $f26_cz
+  Return 0
+End
+
+# Approximate log10 magnitude: sig - 1 + dec_exp
+$f26_sm1 = Sub %sig 1
+$f26_mag = Add $f26_sm1 %dec_exp
+$f26_ovf = CmpGt $f26_mag 309
+If $f26_ovf
+  Return -6
+End
+$f26_udf = CmpLt $f26_mag -325
+If $f26_udf
+  RegionStore f64x1 2 %cidx $f26_cz
+  Return 0
+End
+
+$f26_mf = Cast f64x1 %mant
+%val = $f26_mf
+
+$f26_epos = CmpGt %dec_exp 0
+If $f26_epos
+  $f26_gt308 = CmpGt %dec_exp 308
+  If $f26_gt308
+    $f26_c10 = ConstF64 const=10.0
+    $f26_v1 = Mul f64x1 %val $f26_c10
+    %val = $f26_v1
+    %dec_exp = Sub %dec_exp 1
+  End
+  $f26_p10 = Call f64x1 25(%dec_exp)
+  $f26_v2 = Mul f64x1 %val $f26_p10
+  %val = $f26_v2
+Else
+  $f26_eneg = CmpLt %dec_exp 0
+  If $f26_eneg
+    $f26_ne0 = Sub 0 %dec_exp
+    %exp_mag = $f26_ne0
+    $f26_gt300 = CmpGt %exp_mag 300
+    If $f26_gt300
+      $f26_p300 = Call f64x1 25(300)
+      $f26_v3 = Div f64x1 %val $f26_p300
+      %val = $f26_v3
+      %exp_mag = Sub %exp_mag 300
+    End
+    $f26_p10n = Call f64x1 25(%exp_mag)
+    $f26_v4 = Div f64x1 %val $f26_p10n
+    %val = $f26_v4
+  End
+End
+
+# Reject Inf / NaN: val - val == 0.0 iff finite
+$f26_df = Sub f64x1 %val %val
+$f26_fin = CmpEq $f26_df $f26_cz
+$f26_nfin = MaskNot $f26_fin
+If $f26_nfin
+  Return -6
+End
+
+$f26_isneg = CmpEq %neg 1
+If $f26_isneg
+  $f26_nv = Sub f64x1 $f26_cz %val
+  %val = $f26_nv
+End
+
+RegionStore f64x1 2 %cidx %val
+Return 0
+End
+
+# ============================================================================
+# Exported Functions (Frozen ABI: 27..32)
+# ============================================================================
+
+# Func 27: nep_codec::validate_tenant_id(a_off, len) -> 1 | 0
+Func nep_codec::validate_tenant_id
+local %off = 0
+local %len = 1
+local %alen = 2
+local %i = 3
+
+$f27_b0 = CmpLt %off 0
+$f27_b1 = CmpLt %len 1
+$f27_b2 = CmpGt %len 64
+$f27_ba = MaskOr $f27_b0 $f27_b1
+$f27_bb = MaskOr $f27_ba $f27_b2
+If $f27_bb
+  Return 0
+End
+
+%alen = RegionLen 0
+$f27_end = Add %off %len
+$f27_ov = CmpGt $f27_end %alen
+If $f27_ov
+  Return 0
+End
+
+%i = 0
+Block
+  Loop proof=2
+    $f27_lt = CmpLt %i %len
+    $f27_dn = MaskNot $f27_lt
+    BrIf $f27_dn 1
+    $f27_p = Add %off %i
+    $f27_bu = RegionLoad u8x1 0 $f27_p
+    $f27_c = Cast $f27_bu
+    # [0-9]
+    $f27_l0 = CmpLt $f27_c 48
+    $f27_g0 = MaskNot $f27_l0
+    $f27_g9 = CmpGt $f27_c 57
+    $f27_l9 = MaskNot $f27_g9
+    $f27_dig = MaskAnd $f27_g0 $f27_l9
+    # [A-Z]
+    $f27_lA = CmpLt $f27_c 65
+    $f27_gA = MaskNot $f27_lA
+    $f27_gZ = CmpGt $f27_c 90
+    $f27_lZ = MaskNot $f27_gZ
+    $f27_up = MaskAnd $f27_gA $f27_lZ
+    # [a-z]
+    $f27_la = CmpLt $f27_c 97
+    $f27_ga = MaskNot $f27_la
+    $f27_gz = CmpGt $f27_c 122
+    $f27_lz = MaskNot $f27_gz
+    $f27_lo = MaskAnd $f27_ga $f27_lz
+    # '_' or '-'
+    $f27_us = CmpEq $f27_c 95
+    $f27_hy = CmpEq $f27_c 45
+
+    $f27_m0 = MaskOr $f27_dig $f27_up
+    $f27_m1 = MaskOr $f27_lo $f27_us
+    $f27_m2 = MaskOr $f27_m0 $f27_m1
+    $f27_ok = MaskOr $f27_m2 $f27_hy
+    $f27_bad = MaskNot $f27_ok
+    If $f27_bad
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 1
+End
+
+# Func 28: nep_codec::check_ipv4_ssrf(ipv4_host_u32) -> 0 ok | -2 blocked
+Func nep_codec::check_ipv4_ssrf
+local %ip = 0
+$f28_ip32 = BitAnd %ip 4294967295
+# 169.254.0.0/16 link-local & AWS/GCP/Azure IMDS
+$f28_hi16 = ShrU $f28_ip32 16
+$f28_is_ll = CmpEq $f28_hi16 43518
+If $f28_is_ll
+  Return -2
+End
+# 0.0.0.0/8 unspecified
+$f28_hi8 = ShrU $f28_ip32 24
+$f28_is_z = CmpEq $f28_hi8 0
+If $f28_is_z
+  Return -2
+End
+# 100.100.100.200 (Alibaba Cloud IMDS)
+$f28_ali = CmpEq $f28_ip32 1684301000
+If $f28_ali
+  Return -2
+End
+Return 0
+End
+
+# Func 29: nep_codec::check_ipv6_ssrf(a_off16) -> 0 ok | -2 blocked
+Func nep_codec::check_ipv6_ssrf
+local %off = 0
+local %alen = 1
+local %i = 2
+local %or07 = 3
+local %b0 = 4
+local %b1 = 5
+local %b2 = 6
+local %b3 = 7
+local %b8 = 8
+local %b9 = 9
+local %b10 = 10
+local %b11 = 11
+local %b12 = 12
+local %b13 = 13
+local %b14 = 14
+local %b15 = 15
+local %or411 = 16
+
+%alen = RegionLen 0
+$f29_neg = CmpLt %off 0
+$f29_end = Add %off 16
+$f29_ov = CmpGt $f29_end %alen
+$f29_bad = MaskOr $f29_neg $f29_ov
+If $f29_bad
+  Return -2
+End
+
+$f29_u0 = RegionLoad u8x1 0 %off
+%b0 = Cast $f29_u0
+$f29_p1 = Add %off 1
+$f29_u1 = RegionLoad u8x1 0 $f29_p1
+%b1 = Cast $f29_u1
+$f29_p2 = Add %off 2
+$f29_u2 = RegionLoad u8x1 0 $f29_p2
+%b2 = Cast $f29_u2
+$f29_p3 = Add %off 3
+$f29_u3 = RegionLoad u8x1 0 $f29_p3
+%b3 = Cast $f29_u3
+
+# Block fe80::/10 link-local
+$f29_isfe = CmpEq %b0 254
+$f29_m1 = BitAnd %b1 192
+$f29_is80 = CmpEq $f29_m1 128
+$f29_ll = MaskAnd $f29_isfe $f29_is80
+If $f29_ll
+  Return -2
+End
+
+# Block fd00:ec2::/32 (AWS EC2 IPv6 IMDS fd00:ec2::254)
+$f29_ec0 = CmpEq %b0 253
+$f29_ec1 = CmpEq %b1 0
+$f29_ec2 = CmpEq %b2 14
+$f29_ec3 = CmpEq %b3 194
+$f29_eca = MaskAnd $f29_ec0 $f29_ec1
+$f29_ecb = MaskAnd $f29_ec2 $f29_ec3
+$f29_ec = MaskAnd $f29_eca $f29_ecb
+If $f29_ec
+  Return -2
+End
+
+# Preload tail bytes [8..16)
+$f29_p8 = Add %off 8
+$f29_p9 = Add %off 9
+$f29_p10 = Add %off 10
+$f29_p11 = Add %off 11
+$f29_p12 = Add %off 12
+$f29_p13 = Add %off 13
+$f29_p14 = Add %off 14
+$f29_p15 = Add %off 15
+$f29_u8 = RegionLoad u8x1 0 $f29_p8
+$f29_u9 = RegionLoad u8x1 0 $f29_p9
+$f29_u10 = RegionLoad u8x1 0 $f29_p10
+$f29_u11 = RegionLoad u8x1 0 $f29_p11
+$f29_u12 = RegionLoad u8x1 0 $f29_p12
+$f29_u13 = RegionLoad u8x1 0 $f29_p13
+$f29_u14 = RegionLoad u8x1 0 $f29_p14
+$f29_u15 = RegionLoad u8x1 0 $f29_p15
+%b8 = Cast $f29_u8
+%b9 = Cast $f29_u9
+%b10 = Cast $f29_u10
+%b11 = Cast $f29_u11
+%b12 = Cast $f29_u12
+%b13 = Cast $f29_u13
+%b14 = Cast $f29_u14
+%b15 = Cast $f29_u15
+
+# NAT64 64:ff9b::/96 (RFC 6052) and 64:ff9b:1::/48 (RFC 8215) -> check embedded IPv4 in [12..16)
+$f29_n0 = CmpEq %b0 0
+$f29_n1 = CmpEq %b1 100
+$f29_n2 = CmpEq %b2 255
+$f29_n3 = CmpEq %b3 155
+$f29_na = MaskAnd $f29_n0 $f29_n1
+$f29_nb = MaskAnd $f29_n2 $f29_n3
+$f29_is_n64 = MaskAnd $f29_na $f29_nb
+If $f29_is_n64
+  %or411 = 0
+  %i = 4
+  Block
+    Loop proof=1
+      $f29_nlt = CmpLt %i 12
+      $f29_ndn = MaskNot $f29_nlt
+      BrIf $f29_ndn 1
+      $f29_npi = Add %off %i
+      $f29_nui = RegionLoad u8x1 0 $f29_npi
+      $f29_nvi = Cast $f29_nui
+      %or411 = BitOr %or411 $f29_nvi
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f29_n64_wk = CmpEq %or411 0
+  $f29_p4 = Add %off 4
+  $f29_p5 = Add %off 5
+  $f29_u4 = RegionLoad u8x1 0 $f29_p4
+  $f29_u5 = RegionLoad u8x1 0 $f29_p5
+  $f29_v4 = Cast $f29_u4
+  $f29_v5 = Cast $f29_u5
+  $f29_l4 = CmpEq $f29_v4 0
+  $f29_l5 = CmpEq $f29_v5 1
+  $f29_n64_loc = MaskAnd $f29_l4 $f29_l5
+  $f29_n64_any = MaskOr $f29_n64_wk $f29_n64_loc
+  If $f29_n64_any
+    $f29_ns24 = Shl %b12 24
+    $f29_ns16 = Shl %b13 16
+    $f29_ns8 = Shl %b14 8
+    $f29_no0 = BitOr $f29_ns24 $f29_ns16
+    $f29_no1 = BitOr $f29_ns8 %b15
+    $f29_nip4 = BitOr $f29_no0 $f29_no1
+    $f29_nrc = Call nep_codec::check_ipv4_ssrf($f29_nip4)
+    Return $f29_nrc
+  End
+End
+
+# Check bytes [0..8) all zero
+%or07 = 0
+%i = 0
+Block
+  Loop proof=1
+    $f29_lt = CmpLt %i 8
+    $f29_dn = MaskNot $f29_lt
+    BrIf $f29_dn 1
+    $f29_pi = Add %off %i
+    $f29_ui = RegionLoad u8x1 0 $f29_pi
+    $f29_vi = Cast $f29_ui
+    %or07 = BitOr %or07 $f29_vi
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f29_z07 = CmpEq %or07 0
+If $f29_z07
+  # RFC 2765 IPv4-translated ::ffff:0:0:0/96 -> delegate last 4B to check_ipv4_ssrf
+  $f29_t8 = CmpEq %b8 255
+  $f29_t9 = CmpEq %b9 255
+  $f29_t10 = CmpEq %b10 0
+  $f29_t11 = CmpEq %b11 0
+  $f29_ta = MaskAnd $f29_t8 $f29_t9
+  $f29_tb = MaskAnd $f29_t10 $f29_t11
+  $f29_trans = MaskAnd $f29_ta $f29_tb
+  If $f29_trans
+    $f29_ts24 = Shl %b12 24
+    $f29_ts16 = Shl %b13 16
+    $f29_ts8 = Shl %b14 8
+    $f29_to0 = BitOr $f29_ts24 $f29_ts16
+    $f29_to1 = BitOr $f29_ts8 %b15
+    $f29_tip4 = BitOr $f29_to0 $f29_to1
+    $f29_trc = Call nep_codec::check_ipv4_ssrf($f29_tip4)
+    Return $f29_trc
+  End
+
+  $f29_z8 = CmpEq %b8 0
+  $f29_z9 = CmpEq %b9 0
+  $f29_z09 = MaskAnd $f29_z8 $f29_z9
+  If $f29_z09
+    # IPv4-mapped ::ffff:0:0/96 -> delegate last 4B to check_ipv4_ssrf
+    $f29_f10 = CmpEq %b10 255
+    $f29_f11 = CmpEq %b11 255
+    $f29_mapped = MaskAnd $f29_f10 $f29_f11
+    If $f29_mapped
+      $f29_s24 = Shl %b12 24
+      $f29_s16 = Shl %b13 16
+      $f29_s8 = Shl %b14 8
+      $f29_o0 = BitOr $f29_s24 $f29_s16
+      $f29_o1 = BitOr $f29_s8 %b15
+      $f29_ip4 = BitOr $f29_o0 $f29_o1
+      $f29_rc = Call nep_codec::check_ipv4_ssrf($f29_ip4)
+      Return $f29_rc
+    End
+
+    # ::/96 (includes :: all-zero and IPv4-compatible) -> allow ONLY ::1 loopback
+    $f29_z10 = CmpEq %b10 0
+    $f29_z11 = CmpEq %b11 0
+    $f29_z96 = MaskAnd $f29_z10 $f29_z11
+    If $f29_z96
+      $f29_z12 = CmpEq %b12 0
+      $f29_z13 = CmpEq %b13 0
+      $f29_z14 = CmpEq %b14 0
+      $f29_is1 = CmpEq %b15 1
+      $f29_a0 = MaskAnd $f29_z12 $f29_z13
+      $f29_a1 = MaskAnd $f29_z14 $f29_is1
+      $f29_lo1 = MaskAnd $f29_a0 $f29_a1
+      If $f29_lo1
+        Return 0
+      End
+      Return -2
+    End
+  End
+End
+
+Return 0
+End
+
+# Func 30: nep_codec::validate_url_ssrf(a_off, len, b_meta_off) -> 0 ok | -1 syntax | -2 ssrf | -3 port
+Func nep_codec::validate_url_ssrf
+local %aoff = 0
+local %len = 1
+local %boff = 2
+local %alen = 3
+local %blen = 4
+local %end = 5
+local %i = 6
+local %scheme = 7
+local %def_port = 8
+local %auth_start = 9
+local %auth_end = 10
+local %path_off = 11
+local %path_len = 12
+local %host_off = 13
+local %host_len = 14
+local %port = 15
+local %host_kind = 16
+local %ipv4 = 17
+local %trim_len = 18
+local %tmp16 = 19
+local %rc = 20
+
+%alen = RegionLen 0
+%blen = RegionLen 1
+$f30_b0 = CmpLt %aoff 0
+$f30_b1 = CmpLt %len 1
+$f30_b2 = CmpGt %len MAX_URL_LEN
+$f30_b3 = CmpLt %boff 0
+$f30_ba = MaskOr $f30_b0 $f30_b1
+$f30_bb = MaskOr $f30_b2 $f30_b3
+$f30_bc = MaskOr $f30_ba $f30_bb
+If $f30_bc
+  Return -1
+End
+%end = Add %aoff %len
+$f30_ov_a = CmpGt %end %alen
+$f30_bend = Add %boff 64
+$f30_ov_b = CmpGt $f30_bend %blen
+$f30_ov = MaskOr $f30_ov_a $f30_ov_b
+If $f30_ov
+  Return -1
+End
+
+# Reject ctrl / space / non-ASCII (<=32 or >=127)
+%i = %aoff
+Block
+  Loop proof=4
+    $f30_lt = CmpLt %i %end
+    $f30_dn = MaskNot $f30_lt
+    BrIf $f30_dn 1
+    $f30_bu = RegionLoad u8x1 0 %i
+    $f30_bi = Cast $f30_bu
+    $f30_le32 = CmpLt $f30_bi 33
+    $f30_ge127 = CmpGt $f30_bi 126
+    $f30_badc = MaskOr $f30_le32 $f30_ge127
+    If $f30_badc
+      Return -1
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Match scheme http:// (1) or https:// (2) CI
+%scheme = 0
+%def_port = 0
+%auth_start = 0
+$f30_ge7 = CmpGt %len 7
+If $f30_ge7
+  $f30_mh = Call 16(%aoff, 7, SCH_HTTP.off, SCH_HTTP.len)
+  $f30_ish = CmpEq $f30_mh 1
+  If $f30_ish
+    %scheme = 1
+    %def_port = 80
+    %auth_start = Add %aoff 7
+  End
+End
+$f30_s0 = CmpEq %scheme 0
+$f30_ge8 = CmpGt %len 8
+$f30_try_s = MaskAnd $f30_s0 $f30_ge8
+If $f30_try_s
+  $f30_ms = Call 16(%aoff, 8, SCH_HTTPS.off, SCH_HTTPS.len)
+  $f30_iss = CmpEq $f30_ms 1
+  If $f30_iss
+    %scheme = 2
+    %def_port = 443
+    %auth_start = Add %aoff 8
+  End
+End
+$f30_nosch = CmpEq %scheme 0
+If $f30_nosch
+  Return -1
+End
+
+# Find end of authority: first '/', '?', '#' or url end
+%auth_end = %auth_start
+Block
+  Loop proof=4
+    $f30_alt = CmpLt %auth_end %end
+    $f30_adn = MaskNot $f30_alt
+    BrIf $f30_adn 1
+    $f30_au = RegionLoad u8x1 0 %auth_end
+    $f30_ai = Cast $f30_au
+    $f30_sl = CmpEq $f30_ai 47
+    $f30_qm = CmpEq $f30_ai 63
+    $f30_hs = CmpEq $f30_ai 35
+    $f30_s01 = MaskOr $f30_sl $f30_qm
+    $f30_sep = MaskOr $f30_s01 $f30_hs
+    BrIf $f30_sep 1
+    # Reject '@' (userinfo) and '\' in authority
+    $f30_at = CmpEq $f30_ai 64
+    $f30_bs = CmpEq $f30_ai 92
+    $f30_ab = MaskOr $f30_at $f30_bs
+    If $f30_ab
+      Return -1
+    End
+    %auth_end = Add %auth_end 1
+    Br 0
+  End
+End
+
+$f30_aempty = CmpEq %auth_start %auth_end
+If $f30_aempty
+  Return -1
+End
+
+%path_off = %auth_end
+%path_len = Sub %end %auth_end
+%port = %def_port
+%host_kind = 0
+%ipv4 = 0
+
+# Check if IPv6 bracketed literal '['
+$f30_f0u = RegionLoad u8x1 0 %auth_start
+$f30_f0 = Cast $f30_f0u
+$f30_is6 = CmpEq $f30_f0 91
+If $f30_is6
+  # Find closing ']'
+  %i = Add %auth_start 1
+  %host_off = %i
+  %host_len = -1
+  Block
+    Loop proof=4
+      $f30_6lt = CmpLt %i %auth_end
+      $f30_6dn = MaskNot $f30_6lt
+      BrIf $f30_6dn 1
+      $f30_6u = RegionLoad u8x1 0 %i
+      $f30_6c = Cast $f30_6u
+      $f30_ob = CmpEq $f30_6c 91
+      If $f30_ob
+        Return -1
+      End
+      $f30_cb = CmpEq $f30_6c 93
+      If $f30_cb
+        %host_len = Sub %i %host_off
+        Br 2
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f30_no6 = CmpLt %host_len 1
+  If $f30_no6
+    Return -1
+  End
+  # Inspect trailing after ']'
+  $f30_after = Add %i 1
+  $f30_more6 = CmpLt $f30_after %auth_end
+  If $f30_more6
+    $f30_cu = RegionLoad u8x1 0 $f30_after
+    $f30_cc = Cast $f30_cu
+    $f30_iscol = CmpEq $f30_cc 58
+    $f30_nocol = MaskNot $f30_iscol
+    If $f30_nocol
+      Return -1
+    End
+    $f30_ps = Add $f30_after 1
+    $f30_pl = Sub %auth_end $f30_ps
+    %port = Call 19($f30_ps, $f30_pl)
+    $f30_pbad6 = CmpLt %port 0
+    If $f30_pbad6
+      Return %port
+    End
+  End
+
+  # Pick 16B scratch slot in nep.scratch_a without overlapping [aoff..end)
+  %tmp16 = Sub %alen 16
+  $f30_ovtmp = CmpGt %end %tmp16
+  If $f30_ovtmp
+    $f30_lo16 = CmpLt %aoff 16
+    If $f30_lo16
+      Return -1
+    End
+    %tmp16 = 0
+  End
+  # Save original 16B of scratch_a[tmp16..+16) into scratch_b[boff..+16)
+  %i = 0
+  Block
+    Loop proof=1
+      $f30_slt = CmpLt %i 16
+      $f30_sdn = MaskNot $f30_slt
+      BrIf $f30_sdn 1
+      $f30_sp = Add %tmp16 %i
+      $f30_dp = Add %boff %i
+      $f30_sb = RegionLoad u8x1 0 $f30_sp
+      RegionStore u8x1 1 $f30_dp $f30_sb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %rc = Call 21(%host_off, %host_len, %tmp16)
+  $f30_p6ok = CmpEq %rc 0
+  If $f30_p6ok
+    %rc = Call nep_codec::check_ipv6_ssrf(%tmp16)
+  End
+  # Restore scratch_a[tmp16..+16)
+  %i = 0
+  Block
+    Loop proof=1
+      $f30_rlt = CmpLt %i 16
+      $f30_rdn = MaskNot $f30_rlt
+      BrIf $f30_rdn 1
+      $f30_sp2 = Add %boff %i
+      $f30_dp2 = Add %tmp16 %i
+      $f30_rb = RegionLoad u8x1 1 $f30_sp2
+      RegionStore u8x1 0 $f30_dp2 $f30_rb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f30_r6bad = CmpLt %rc 0
+  If $f30_r6bad
+    Return %rc
+  End
+  %host_kind = 2
+  %ipv4 = 0
+Else
+  # Non-bracketed host[:port]
+  %host_off = %auth_start
+  %host_len = Sub %auth_end %auth_start
+  %i = %auth_start
+  %tmp16 = -1
+  Block
+    Loop proof=4
+      $f30_hlt = CmpLt %i %auth_end
+      $f30_hdn = MaskNot $f30_hlt
+      BrIf $f30_hdn 1
+      $f30_hu = RegionLoad u8x1 0 %i
+      $f30_hc = Cast $f30_hu
+      $f30_bkt = CmpEq $f30_hc 93
+      $f30_obk = CmpEq $f30_hc 91
+      $f30_bkbad = MaskOr $f30_bkt $f30_obk
+      If $f30_bkbad
+        Return -1
+      End
+      $f30_ic = CmpEq $f30_hc 58
+      If $f30_ic
+        $f30_hadc = CmpLt %tmp16 0
+        $f30_dup = MaskNot $f30_hadc
+        If $f30_dup
+          Return -1
+        End
+        %tmp16 = %i
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f30_hascol = CmpLt %tmp16 0
+  $f30_gotcol = MaskNot $f30_hascol
+  If $f30_gotcol
+    %host_len = Sub %tmp16 %auth_start
+    $f30_ps2 = Add %tmp16 1
+    $f30_pl2 = Sub %auth_end $f30_ps2
+    %port = Call 19($f30_ps2, $f30_pl2)
+    $f30_pbad4 = CmpLt %port 0
+    If $f30_pbad4
+      Return %port
+    End
+  End
+  $f30_hempty = CmpLt %host_len 1
+  If $f30_hempty
+    Return -1
+  End
+
+  # Strip trailing '.' for metadata & IPv4 checks
+  %trim_len = %host_len
+  Block
+    Loop proof=4
+      $f30_tpos = CmpGt %trim_len 0
+      $f30_tdn = MaskNot $f30_tpos
+      BrIf $f30_tdn 1
+      $f30_lm1 = Sub %trim_len 1
+      $f30_lp = Add %host_off $f30_lm1
+      $f30_lu = RegionLoad u8x1 0 $f30_lp
+      $f30_lc = Cast $f30_lu
+      $f30_isdot = CmpEq $f30_lc 46
+      $f30_ndot = MaskNot $f30_isdot
+      BrIf $f30_ndot 1
+      %trim_len = $f30_lm1
+      Br 0
+    End
+  End
+  $f30_tempty = CmpLt %trim_len 1
+  If $f30_tempty
+    Return -1
+  End
+
+  # Block cloud metadata hostnames (CI)
+  $f30_m1 = Call 16(%host_off, %trim_len, META_G_INT.off, META_G_INT.len)
+  $f30_m2 = Call 16(%host_off, %trim_len, META_GOOG.off, META_GOOG.len)
+  $f30_m3 = Call 16(%host_off, %trim_len, META_BARE.off, META_BARE.len)
+  $f30_m4 = Call 16(%host_off, %trim_len, META_INST.off, META_INST.len)
+  $f30_mo1 = BitOr $f30_m1 $f30_m2
+  $f30_mo2 = BitOr $f30_m3 $f30_m4
+  $f30_mo = BitOr $f30_mo1 $f30_mo2
+  $f30_ismeta = CmpGt $f30_mo 0
+  If $f30_ismeta
+    Return -2
+  End
+
+  # Classify strict IPv4 / obfuscated IPv4 / DNS
+  $f30_b56 = Add %boff 56
+  %rc = Call 20(%host_off, %trim_len, $f30_b56)
+  $f30_rbad = CmpLt %rc 0
+  If $f30_rbad
+    Return %rc
+  End
+  $f30_is4 = CmpEq %rc 1
+  If $f30_is4
+    # Load u32 LE from b_meta_off+56
+    %ipv4 = 0
+    %i = 0
+    Block
+      Loop proof=1
+        $f30_4lt = CmpLt %i 4
+        $f30_4dn = MaskNot $f30_4lt
+        BrIf $f30_4dn 1
+        $f30_4p = Add $f30_b56 %i
+        $f30_4u = RegionLoad u8x1 1 $f30_4p
+        $f30_4v = Cast $f30_4u
+        $f30_4sh = Mul %i 8
+        $f30_4sv = Shl $f30_4v $f30_4sh
+        %ipv4 = BitOr %ipv4 $f30_4sv
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    $f30_ssrf4 = Call nep_codec::check_ipv4_ssrf(%ipv4)
+    $f30_s4bad = CmpLt $f30_ssrf4 0
+    If $f30_s4bad
+      Return -2
+    End
+    %host_kind = 1
+  Else
+    %host_kind = 0
+    %ipv4 = 0
+  End
+End
+
+# Write 8 LE i64s at nep.scratch_b[b_meta_off..+64)
+_ = Call 15(%boff, %scheme)
+$f30_o8 = Add %boff 8
+_ = Call 15($f30_o8, %host_off)
+$f30_o16 = Add %boff 16
+_ = Call 15($f30_o16, %host_len)
+$f30_o24 = Add %boff 24
+_ = Call 15($f30_o24, %port)
+$f30_o32 = Add %boff 32
+_ = Call 15($f30_o32, %path_off)
+$f30_o40 = Add %boff 40
+_ = Call 15($f30_o40, %path_len)
+$f30_o48 = Add %boff 48
+_ = Call 15($f30_o48, %host_kind)
+$f30_o56 = Add %boff 56
+_ = Call 15($f30_o56, %ipv4)
+
+Return 0
+End
+
+# Func 31: nep_codec::parse_llm_extract_json(src_len, b_out_off) -> bytes_written (>=36) | <0
+Func nep_codec::parse_llm_extract_json
+local %src_len = 0
+local %boff = 1
+local %blen = 2
+local %wp = 3
+local %kept = 4
+local %pii_facts = 5
+local %has_sum = 6
+local %pii_sum = 7
+local %sum_len = 8
+local %arr_idx = 9
+local %n_raw = 10
+local %fi = 11
+local %elem = 12
+local %fact_start = 13
+local %action = 14
+local %tier = 15
+local %sup_id = 16
+local %flen = 17
+local %vflen = 18
+local %edges_idx = 19
+local %n_edges = 20
+local %ei = 21
+local %e_elem = 22
+local %fact_pii = 23
+local %tmp_len = 24
+local %tmp_node = 25
+
+$f31_s0 = CmpLt %src_len 2
+$f31_s1 = CmpGt %src_len MAX_JSON_PARSE
+$f31_slen = RegionLen 3
+$f31_s2 = CmpGt %src_len $f31_slen
+$f31_b0 = CmpLt %boff 0
+%blen = RegionLen 1
+$f31_bmin = Add %boff 36
+$f31_b1 = CmpGt $f31_bmin %blen
+$f31_e0 = MaskOr $f31_s0 $f31_s1
+$f31_e1 = MaskOr $f31_s2 $f31_b0
+$f31_e2 = MaskOr $f31_e0 $f31_e1
+$f31_err = MaskOr $f31_e2 $f31_b1
+If $f31_err
+  Return -1
+End
+
+$f31_pr = Call json::parse(%src_len)
+$f31_pbad = CmpLt $f31_pr 1
+If $f31_pbad
+  Return -2
+End
+$f31_rk = Call json::node_kind(0)
+$f31_ro = CmpEq $f31_rk KIND_OBJECT
+$f31_nro = MaskNot $f31_ro
+If $f31_nro
+  Return -3
+End
+
+# Unwrap OpenAI / Gemini envelope + strip optional markdown fence if present
+$f31_urc = Call 22()
+$f31_ubad = CmpLt $f31_urc 0
+If $f31_ubad
+  Return $f31_urc
+End
+
+%kept = 0
+%pii_facts = 0
+%has_sum = 0
+%pii_sum = 0
+%sum_len = 0
+%wp = Add %boff 36
+
+# 1. Optional updated_entity_summary (PII-gated)
+$f31_sidx = Call 18(0, K_UPDATED_SUM.off, K_UPDATED_SUM.len)
+$f31_hs_no = CmpLt $f31_sidx 0
+$f31_hs_has = MaskNot $f31_hs_no
+If $f31_hs_has
+  $f31_sk = Call json::node_kind($f31_sidx)
+  $f31_sn = CmpEq $f31_sk KIND_NULL
+  $f31_ss = CmpEq $f31_sk KIND_STRING
+  $f31_sok = MaskOr $f31_sn $f31_ss
+  $f31_sbad = MaskNot $f31_sok
+  If $f31_sbad
+    Return -6
+  End
+  If $f31_ss
+    %tmp_len = Call json::unescape_str($f31_sidx, JSON_OUT_VAL_OFF)
+    $f31_ulb = CmpLt %tmp_len 0
+    $f31_ulh = CmpGt %tmp_len MAX_SUMMARY_LEN
+    $f31_ulf = MaskOr $f31_ulb $f31_ulh
+    If $f31_ulf
+      Return -6
+    End
+    $f31_spos = CmpGt %tmp_len 0
+    If $f31_spos
+      $f31_spii = Call 23(JSON_OUT_VAL_OFF, %tmp_len)
+      $f31_sclean = CmpEq $f31_spii 0
+      If $f31_sclean
+        $f31_need_s = Add %wp %tmp_len
+        $f31_ovs = CmpGt $f31_need_s %blen
+        If $f31_ovs
+          Return -8
+        End
+        _ = Call 24(JSON_OUT_VAL_OFF, %wp, %tmp_len)
+        %wp = $f31_need_s
+        %sum_len = %tmp_len
+        %has_sum = 1
+      Else
+        %pii_sum = 1
+        %has_sum = 0
+        %sum_len = 0
+      End
+    End
+  End
+End
+
+# 2. extracted_facts or facts array
+%arr_idx = Call 18(0, K_EXTRACTED_FACTS.off, K_EXTRACTED_FACTS.len)
+$f31_no_ef = CmpLt %arr_idx 0
+If $f31_no_ef
+  %arr_idx = Call 18(0, K_FACTS.off, K_FACTS.len)
+End
+
+$f31_has_arr_n = CmpLt %arr_idx 0
+$f31_has_arr = MaskNot $f31_has_arr_n
+If $f31_has_arr
+  $f31_ak = Call json::node_kind(%arr_idx)
+  $f31_an = CmpEq $f31_ak KIND_NULL
+  $f31_aa = CmpEq $f31_ak KIND_ARRAY
+  $f31_aok = MaskOr $f31_an $f31_aa
+  $f31_abad = MaskNot $f31_aok
+  If $f31_abad
+    Return -7
+  End
+  If $f31_aa
+    %n_raw = Call json::node_size(%arr_idx)
+    $f31_cap64 = CmpGt %n_raw MAX_FACTS
+    If $f31_cap64
+      %n_raw = MAX_FACTS
+    End
+    %elem = Add %arr_idx 1
+    %fi = 0
+    Block
+      Loop proof=2
+        $f31_flt = CmpLt %fi %n_raw
+        $f31_fdn = MaskNot $f31_flt
+        BrIf $f31_fdn 1
+
+        $f31_ek = Call json::node_kind(%elem)
+        $f31_eobj = CmpEq $f31_ek KIND_OBJECT
+        $f31_enobj = MaskNot $f31_eobj
+        If $f31_enobj
+          Return -7
+        End
+
+        %fact_start = %wp
+        %fact_pii = 0
+
+        # action: ADD (0) / SUPERSEDE (1) CI, default ADD (0)
+        %action = 0
+        $f31_ai = Call 18(%elem, K_ACTION.off, K_ACTION.len)
+        $f31_ano = CmpLt $f31_ai 0
+        $f31_ahas = MaskNot $f31_ano
+        If $f31_ahas
+          $f31_ak2 = Call json::node_kind($f31_ai)
+          $f31_an2 = CmpEq $f31_ak2 KIND_NULL
+          $f31_as2 = CmpEq $f31_ak2 KIND_STRING
+          $f31_aok2 = MaskOr $f31_an2 $f31_as2
+          $f31_ab2 = MaskNot $f31_aok2
+          If $f31_ab2
+            Return -7
+          End
+          If $f31_as2
+            %tmp_len = Call json::unescape_str($f31_ai, JSON_OUT_VAL_OFF)
+            $f31_aub = CmpLt %tmp_len 1
+            If $f31_aub
+              Return -7
+            End
+            $f31_madd = Call 17(JSON_OUT_VAL_OFF, %tmp_len, V_ADD.off, V_ADD.len)
+            $f31_isadd = CmpEq $f31_madd 1
+            If $f31_isadd
+              %action = 0
+            Else
+              $f31_msup = Call 17(JSON_OUT_VAL_OFF, %tmp_len, V_SUPERSEDE.off, V_SUPERSEDE.len)
+              $f31_issup = CmpEq $f31_msup 1
+              If $f31_issup
+                %action = 1
+              Else
+                Return -7
+              End
+            End
+          End
+        End
+
+        # superseded_memory_id (required >0 when action == 1)
+        %sup_id = 0
+        $f31_si = Call 18(%elem, K_SUP_ID.off, K_SUP_ID.len)
+        $f31_sno = CmpLt $f31_si 0
+        $f31_shas = MaskNot $f31_sno
+        If $f31_shas
+          $f31_sk2 = Call json::node_kind($f31_si)
+          $f31_snum = CmpEq $f31_sk2 KIND_NUMBER
+          $f31_snul = CmpEq $f31_sk2 KIND_NULL
+          $f31_skok = MaskOr $f31_snum $f31_snul
+          $f31_skb = MaskNot $f31_skok
+          If $f31_skb
+            Return -7
+          End
+          If $f31_snum
+            %sup_id = Call json::read_i64($f31_si)
+            $f31_lst = Call json::last_status()
+            $f31_lbad = CmpEq $f31_lst 0
+            $f31_lnok = MaskNot $f31_lbad
+            If $f31_lnok
+              Return -7
+            End
+          End
+        End
+        $f31_ac1 = CmpEq %action 1
+        If $f31_ac1
+          $f31_sidb = CmpLt %sup_id 1
+          If $f31_sidb
+            Return -7
+          End
+        End
+
+        # tier: core(0)/preference(1)/episodic(2)/working(3) CI, default episodic(2)
+        %tier = 2
+        $f31_ti = Call 18(%elem, K_TIER.off, K_TIER.len)
+        $f31_tno = CmpLt $f31_ti 0
+        $f31_thas = MaskNot $f31_tno
+        If $f31_thas
+          $f31_tk = Call json::node_kind($f31_ti)
+          $f31_tn = CmpEq $f31_tk KIND_NULL
+          $f31_ts = CmpEq $f31_tk KIND_STRING
+          $f31_tok = MaskOr $f31_tn $f31_ts
+          $f31_tb = MaskNot $f31_tok
+          If $f31_tb
+            Return -7
+          End
+          If $f31_ts
+            %tmp_len = Call json::unescape_str($f31_ti, JSON_OUT_VAL_OFF)
+            $f31_tub = CmpLt %tmp_len 1
+            If $f31_tub
+              Return -7
+            End
+            $f31_mc = Call 17(JSON_OUT_VAL_OFF, %tmp_len, V_CORE.off, V_CORE.len)
+            $f31_isc = CmpEq $f31_mc 1
+            If $f31_isc
+              %tier = 0
+            Else
+              $f31_mp = Call 17(JSON_OUT_VAL_OFF, %tmp_len, V_PREF.off, V_PREF.len)
+              $f31_isp = CmpEq $f31_mp 1
+              If $f31_isp
+                %tier = 1
+              Else
+                $f31_me = Call 17(JSON_OUT_VAL_OFF, %tmp_len, V_EPIS.off, V_EPIS.len)
+                $f31_ise = CmpEq $f31_me 1
+                If $f31_ise
+                  %tier = 2
+                Else
+                  $f31_mw = Call 17(JSON_OUT_VAL_OFF, %tmp_len, V_WORK.off, V_WORK.len)
+                  $f31_isw = CmpEq $f31_mw 1
+                  If $f31_isw
+                    %tier = 3
+                  Else
+                    Return -7
+                  End
+                End
+              End
+            End
+          End
+        End
+
+        # fact_text (required, 1..=8192, PII-gated)
+        $f31_fti = Call 18(%elem, K_FACT_TEXT.off, K_FACT_TEXT.len)
+        $f31_ftno = CmpLt $f31_fti 0
+        If $f31_ftno
+          Return -7
+        End
+        $f31_ftk = Call json::node_kind($f31_fti)
+        $f31_fts = CmpEq $f31_ftk KIND_STRING
+        $f31_ftns = MaskNot $f31_fts
+        If $f31_ftns
+          Return -7
+        End
+        %flen = Call json::unescape_str($f31_fti, JSON_OUT_VAL_OFF)
+        $f31_fl0 = CmpLt %flen 1
+        $f31_fl1 = CmpGt %flen MAX_FACT_LEN
+        $f31_flb = MaskOr $f31_fl0 $f31_fl1
+        If $f31_flb
+          Return -7
+        End
+
+        $f31_fpii = Call 23(JSON_OUT_VAL_OFF, %flen)
+        $f31_fcl = CmpEq $f31_fpii 0
+        $f31_fhit = MaskNot $f31_fcl
+        If $f31_fhit
+          %fact_pii = 1
+        Else
+          # Write action(u8), tier(u8), sup_id(i64), fact_len(u32)+bytes
+          $f31_fneed = Add %wp 14
+          $f31_fneed2 = Add $f31_fneed %flen
+          $f31_fov = CmpGt $f31_fneed2 %blen
+          If $f31_fov
+            Return -8
+          End
+          $f31_ab = Cast u8x1 %action
+          RegionStore u8x1 1 %wp $f31_ab
+          %wp = Add %wp 1
+          $f31_tb2 = Cast u8x1 %tier
+          RegionStore u8x1 1 %wp $f31_tb2
+          %wp = Add %wp 1
+          _ = Call 15(%wp, %sup_id)
+          %wp = Add %wp 8
+          _ = Call 14(%wp, %flen)
+          %wp = Add %wp 4
+          _ = Call 24(JSON_OUT_VAL_OFF, %wp, %flen)
+          %wp = Add %wp %flen
+
+          # valid_from (optional, <=64)
+          %vflen = 0
+          $f31_vfi = Call 18(%elem, K_VALID_FROM.off, K_VALID_FROM.len)
+          $f31_vfno = CmpLt $f31_vfi 0
+          $f31_vfhas = MaskNot $f31_vfno
+          If $f31_vfhas
+            $f31_vfk = Call json::node_kind($f31_vfi)
+            $f31_vfn = CmpEq $f31_vfk KIND_NULL
+            $f31_vfs = CmpEq $f31_vfk KIND_STRING
+            $f31_vfok = MaskOr $f31_vfn $f31_vfs
+            $f31_vfb = MaskNot $f31_vfok
+            If $f31_vfb
+              Return -7
+            End
+            If $f31_vfs
+              %vflen = Call json::unescape_str($f31_vfi, JSON_OUT_VAL_OFF)
+              $f31_vfl0 = CmpLt %vflen 0
+              $f31_vfl1 = CmpGt %vflen MAX_VF_LEN
+              $f31_vflb = MaskOr $f31_vfl0 $f31_vfl1
+              If $f31_vflb
+                Return -7
+              End
+            End
+          End
+          $f31_vfneed = Add %wp 2
+          $f31_vfneed2 = Add $f31_vfneed %vflen
+          $f31_vfov = CmpGt $f31_vfneed2 %blen
+          If $f31_vfov
+            Return -8
+          End
+          _ = Call 13(%wp, %vflen)
+          %wp = Add %wp 2
+          $f31_vfpos = CmpGt %vflen 0
+          If $f31_vfpos
+            _ = Call 24(JSON_OUT_VAL_OFF, %wp, %vflen)
+            %wp = Add %wp %vflen
+          End
+
+          # edges[] (optional, 0..=16, PII-gated on subject, predicate, object)
+          %n_edges = 0
+          %edges_idx = Call 18(%elem, K_EDGES.off, K_EDGES.len)
+          $f31_eno = CmpLt %edges_idx 0
+          $f31_ehas = MaskNot $f31_eno
+          If $f31_ehas
+            $f31_edk = Call json::node_kind(%edges_idx)
+            $f31_edn = CmpEq $f31_edk KIND_NULL
+            $f31_eda = CmpEq $f31_edk KIND_ARRAY
+            $f31_edok = MaskOr $f31_edn $f31_eda
+            $f31_edb = MaskNot $f31_edok
+            If $f31_edb
+              Return -7
+            End
+            If $f31_eda
+              %n_edges = Call json::node_size(%edges_idx)
+              $f31_emx = CmpGt %n_edges MAX_EDGES
+              If $f31_emx
+                Return -7
+              End
+            End
+          End
+
+          $f31_neneed = Add %wp 2
+          $f31_neov = CmpGt $f31_neneed %blen
+          If $f31_neov
+            Return -8
+          End
+          _ = Call 13(%wp, %n_edges)
+          %wp = Add %wp 2
+
+          $f31_has_ed = CmpGt %n_edges 0
+          If $f31_has_ed
+            %e_elem = Add %edges_idx 1
+            %ei = 0
+            Block
+              Loop proof=1
+                $f31_elt = CmpLt %ei %n_edges
+                $f31_edn2 = MaskNot $f31_elt
+                BrIf $f31_edn2 1
+
+                $f31_eek = Call json::node_kind(%e_elem)
+                $f31_eeo = CmpEq $f31_eek KIND_OBJECT
+                $f31_eeno = MaskNot $f31_eeo
+                If $f31_eeno
+                  Return -7
+                End
+
+                # subject or subject_name
+                %tmp_node = Call 18(%e_elem, K_SUBJECT.off, K_SUBJECT.len)
+                $f31_subn = CmpLt %tmp_node 0
+                If $f31_subn
+                  %tmp_node = Call 18(%e_elem, K_SUBJECT_NAME.off, K_SUBJECT_NAME.len)
+                End
+                $f31_subm = CmpLt %tmp_node 0
+                If $f31_subm
+                  Return -7
+                End
+                $f31_subk = Call json::node_kind(%tmp_node)
+                $f31_subs = CmpEq $f31_subk KIND_STRING
+                $f31_subns = MaskNot $f31_subs
+                If $f31_subns
+                  Return -7
+                End
+                %tmp_len = Call json::unescape_str(%tmp_node, JSON_OUT_VAL_OFF)
+                $f31_sl0 = CmpLt %tmp_len 1
+                $f31_sl1 = CmpGt %tmp_len MAX_EDGE_STR
+                $f31_slb = MaskOr $f31_sl0 $f31_sl1
+                If $f31_slb
+                  Return -7
+                End
+                $f31_sp1 = Call 23(JSON_OUT_VAL_OFF, %tmp_len)
+                $f31_sc1 = CmpEq $f31_sp1 0
+                $f31_sh1 = MaskNot $f31_sc1
+                If $f31_sh1
+                  %fact_pii = 1
+                  Br 2
+                End
+                $f31_w1 = Add %wp 2
+                $f31_w1e = Add $f31_w1 %tmp_len
+                $f31_ov1 = CmpGt $f31_w1e %blen
+                If $f31_ov1
+                  Return -8
+                End
+                _ = Call 13(%wp, %tmp_len)
+                %wp = Add %wp 2
+                _ = Call 24(JSON_OUT_VAL_OFF, %wp, %tmp_len)
+                %wp = Add %wp %tmp_len
+
+                # predicate
+                $f31_prd = Call 18(%e_elem, K_PREDICATE.off, K_PREDICATE.len)
+                $f31_prdm = CmpLt $f31_prd 0
+                If $f31_prdm
+                  Return -7
+                End
+                $f31_prdk = Call json::node_kind($f31_prd)
+                $f31_prds = CmpEq $f31_prdk KIND_STRING
+                $f31_prdns = MaskNot $f31_prds
+                If $f31_prdns
+                  Return -7
+                End
+                %tmp_len = Call json::unescape_str($f31_prd, JSON_OUT_VAL_OFF)
+                $f31_pl0 = CmpLt %tmp_len 1
+                $f31_pl1 = CmpGt %tmp_len MAX_EDGE_STR
+                $f31_plb = MaskOr $f31_pl0 $f31_pl1
+                If $f31_plb
+                  Return -7
+                End
+                $f31_sp2 = Call 23(JSON_OUT_VAL_OFF, %tmp_len)
+                $f31_sc2 = CmpEq $f31_sp2 0
+                $f31_sh2 = MaskNot $f31_sc2
+                If $f31_sh2
+                  %fact_pii = 1
+                  Br 2
+                End
+                $f31_w2 = Add %wp 2
+                $f31_w2e = Add $f31_w2 %tmp_len
+                $f31_ov2 = CmpGt $f31_w2e %blen
+                If $f31_ov2
+                  Return -8
+                End
+                _ = Call 13(%wp, %tmp_len)
+                %wp = Add %wp 2
+                _ = Call 24(JSON_OUT_VAL_OFF, %wp, %tmp_len)
+                %wp = Add %wp %tmp_len
+
+                # object or object_name
+                %tmp_node = Call 18(%e_elem, K_OBJECT.off, K_OBJECT.len)
+                $f31_objn = CmpLt %tmp_node 0
+                If $f31_objn
+                  %tmp_node = Call 18(%e_elem, K_OBJECT_NAME.off, K_OBJECT_NAME.len)
+                End
+                $f31_objm = CmpLt %tmp_node 0
+                If $f31_objm
+                  Return -7
+                End
+                $f31_objk = Call json::node_kind(%tmp_node)
+                $f31_objs = CmpEq $f31_objk KIND_STRING
+                $f31_objns = MaskNot $f31_objs
+                If $f31_objns
+                  Return -7
+                End
+                %tmp_len = Call json::unescape_str(%tmp_node, JSON_OUT_VAL_OFF)
+                $f31_ol0 = CmpLt %tmp_len 1
+                $f31_ol1 = CmpGt %tmp_len MAX_EDGE_STR
+                $f31_olb = MaskOr $f31_ol0 $f31_ol1
+                If $f31_olb
+                  Return -7
+                End
+                $f31_sp3 = Call 23(JSON_OUT_VAL_OFF, %tmp_len)
+                $f31_sc3 = CmpEq $f31_sp3 0
+                $f31_sh3 = MaskNot $f31_sc3
+                If $f31_sh3
+                  %fact_pii = 1
+                  Br 2
+                End
+                $f31_w3 = Add %wp 2
+                $f31_w3e = Add $f31_w3 %tmp_len
+                $f31_ov3 = CmpGt $f31_w3e %blen
+                If $f31_ov3
+                  Return -8
+                End
+                _ = Call 13(%wp, %tmp_len)
+                %wp = Add %wp 2
+                _ = Call 24(JSON_OUT_VAL_OFF, %wp, %tmp_len)
+                %wp = Add %wp %tmp_len
+
+                %e_elem = Call json::node_next(%e_elem)
+                %ei = Add %ei 1
+                Br 0
+              End
+            End
+          End
+        End
+
+        $f31_fp1 = CmpEq %fact_pii 1
+        If $f31_fp1
+          %wp = %fact_start
+          %pii_facts = Add %pii_facts 1
+        Else
+          %kept = Add %kept 1
+        End
+
+        %elem = Call json::node_next(%elem)
+        %fi = Add %fi 1
+        Br 0
+      End
+    End
+  End
+End
+
+# Write 36-byte header at nep.scratch_b[b_out_off..+36)
+_ = Call 15(%boff, %kept)
+$f31_h8 = Add %boff 8
+_ = Call 15($f31_h8, %pii_facts)
+$f31_h16 = Add %boff 16
+_ = Call 15($f31_h16, %has_sum)
+$f31_h24 = Add %boff 24
+_ = Call 15($f31_h24, %pii_sum)
+$f31_h32 = Add %boff 32
+_ = Call 14($f31_h32, %sum_len)
+
+$f31_written = Sub %wp %boff
+Return $f31_written
+End
+
+# Func 32: nep_codec::parse_embed_json(src_len) -> dim (1..=4096) | <0
+Func nep_codec::parse_embed_json
+local %src_len = 0
+local %arr_idx = 1
+local %dim = 2
+local %clen = 3
+local %i = 4
+local %elem = 5
+
+$f32_s0 = CmpLt %src_len 2
+$f32_s1 = CmpGt %src_len MAX_JSON_PARSE
+$f32_slen = RegionLen 3
+$f32_s2 = CmpGt %src_len $f32_slen
+$f32_e0 = MaskOr $f32_s0 $f32_s1
+$f32_err = MaskOr $f32_e0 $f32_s2
+If $f32_err
+  Return -1
+End
+
+$f32_pr = Call json::parse(%src_len)
+$f32_pbad = CmpLt $f32_pr 1
+If $f32_pbad
+  Return -2
+End
+$f32_rk = Call json::node_kind(0)
+$f32_ro = CmpEq $f32_rk KIND_OBJECT
+$f32_nro = MaskNot $f32_ro
+If $f32_nro
+  Return -3
+End
+
+%arr_idx = -1
+
+# 1. "embedding": [...] (Ollama /api/embeddings) OR {"values":[...]} (Gemini)
+$f32_e1 = Call 18(0, K_EMBEDDING.off, K_EMBEDDING.len)
+$f32_e1no = CmpLt $f32_e1 0
+$f32_e1has = MaskNot $f32_e1no
+If $f32_e1has
+  $f32_k1 = Call json::node_kind($f32_e1)
+  $f32_isarr = CmpEq $f32_k1 KIND_ARRAY
+  If $f32_isarr
+    %arr_idx = $f32_e1
+  Else
+    $f32_isobj = CmpEq $f32_k1 KIND_OBJECT
+    If $f32_isobj
+      $f32_v = Call 18($f32_e1, K_VALUES.off, K_VALUES.len)
+      $f32_vno = CmpLt $f32_v 0
+      $f32_vhas = MaskNot $f32_vno
+      If $f32_vhas
+        $f32_vk = Call json::node_kind($f32_v)
+        $f32_va = CmpEq $f32_vk KIND_ARRAY
+        If $f32_va
+          %arr_idx = $f32_v
+        End
+      End
+    End
+  End
+End
+
+# 2. "embeddings": [[...]] (Ollama /api/embed)
+$f32_nf1 = CmpLt %arr_idx 0
+If $f32_nf1
+  $f32_e2 = Call 18(0, K_EMBEDDINGS.off, K_EMBEDDINGS.len)
+  $f32_e2no = CmpLt $f32_e2 0
+  $f32_e2has = MaskNot $f32_e2no
+  If $f32_e2has
+    $f32_k2 = Call json::node_kind($f32_e2)
+    $f32_sz2 = Call json::node_size($f32_e2)
+    $f32_a2 = CmpEq $f32_k2 KIND_ARRAY
+    $f32_s2g = CmpGt $f32_sz2 0
+    $f32_ok2 = MaskAnd $f32_a2 $f32_s2g
+    If $f32_ok2
+      $f32_in2 = Add $f32_e2 1
+      $f32_ik2 = Call json::node_kind($f32_in2)
+      $f32_ia2 = CmpEq $f32_ik2 KIND_ARRAY
+      If $f32_ia2
+        %arr_idx = $f32_in2
+      End
+    End
+  End
+End
+
+# 3. "data": [{"embedding":[...]}] (OpenAI / TEI)
+$f32_nf2 = CmpLt %arr_idx 0
+If $f32_nf2
+  $f32_e3 = Call 18(0, K_DATA.off, K_DATA.len)
+  $f32_e3no = CmpLt $f32_e3 0
+  $f32_e3has = MaskNot $f32_e3no
+  If $f32_e3has
+    $f32_k3 = Call json::node_kind($f32_e3)
+    $f32_sz3 = Call json::node_size($f32_e3)
+    $f32_a3 = CmpEq $f32_k3 KIND_ARRAY
+    $f32_s3g = CmpGt $f32_sz3 0
+    $f32_ok3 = MaskAnd $f32_a3 $f32_s3g
+    If $f32_ok3
+      $f32_d0 = Add $f32_e3 1
+      $f32_dk = Call json::node_kind($f32_d0)
+      $f32_do = CmpEq $f32_dk KIND_OBJECT
+      If $f32_do
+        $f32_de = Call 18($f32_d0, K_EMBEDDING.off, K_EMBEDDING.len)
+        $f32_deno = CmpLt $f32_de 0
+        $f32_dehas = MaskNot $f32_deno
+        If $f32_dehas
+          $f32_dek = Call json::node_kind($f32_de)
+          $f32_dea = CmpEq $f32_dek KIND_ARRAY
+          If $f32_dea
+            %arr_idx = $f32_de
+          End
+        End
+      End
+    End
+  End
+End
+
+$f32_nf3 = CmpLt %arr_idx 0
+If $f32_nf3
+  Return -4
+End
+
+%dim = Call json::node_size(%arr_idx)
+%clen = RegionLen 2
+$f32_dim0 = CmpLt %dim 1
+$f32_dim1 = CmpGt %dim MAX_EMBED_DIM
+$f32_dim2 = CmpGt %dim %clen
+$f32_da = MaskOr $f32_dim0 $f32_dim1
+$f32_db = MaskOr $f32_da $f32_dim2
+If $f32_db
+  Return -5
+End
+
+%elem = Add %arr_idx 1
+%i = 0
+Block
+  Loop proof=5
+    $f32_lt = CmpLt %i %dim
+    $f32_dn = MaskNot $f32_lt
+    BrIf $f32_dn 1
+    $f32_ek = Call json::node_kind(%elem)
+    $f32_isnum = CmpEq $f32_ek KIND_NUMBER
+    $f32_nnum = MaskNot $f32_isnum
+    If $f32_nnum
+      Return -6
+    End
+    $f32_noff = Call json::node_off(%elem)
+    $f32_nlen = Call json::node_len(%elem)
+    $f32_rc = Call 26($f32_noff, $f32_nlen, %i)
+    $f32_bad = CmpLt $f32_rc 0
+    If $f32_bad
+      Return -6
+    End
+    %elem = Call json::node_next(%elem)
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+Return %dim
+End

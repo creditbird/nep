@@ -1479,17 +1479,17 @@ If $fn15_t_48
   Return %rc
 End
 
-# Apply all 7 mandatory PRAGMAs
-%rc = Call sqlitx::wal_enable()
-$fn15_f46_ok1 = CmpEq %rc 0
-$fn15_t_49 = MaskNot $fn15_f46_ok1
-If $fn15_t_49
-  Return %rc
-End
+# Apply busy_timeout BEFORE journal_mode=WAL & DDL to prevent concurrent first-open SQLITE_BUSY
 %rc = Call sqlitx::busy_timeout(5000)
 $fn15_f46_ok2 = CmpEq %rc 0
 $fn15_t_50 = MaskNot $fn15_f46_ok2
 If $fn15_t_50
+  Return %rc
+End
+%rc = Call sqlitx::wal_enable()
+$fn15_f46_ok1 = CmpEq %rc 0
+$fn15_t_49 = MaskNot $fn15_f46_ok1
+If $fn15_t_49
   Return %rc
 End
 %rc = Call 34(SQL_PRAGMAS.off, SQL_PRAGMAS.len)

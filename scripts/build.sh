@@ -8,7 +8,7 @@ RUL_BIN="${RUL_BIN:-rul}"
 RUL_STDLIB="${RUL_STDLIB:-}"
 RUL_EXT="${RUL_EXT:-}"
 MAX_REGIONS=64
-REGION_BUDGET="${REGION_BUDGET:-42}"
+REGION_BUDGET="${REGION_BUDGET:-55}"
 
 CORE_MODULES=(
   "src/core/vietnamese.rul"
@@ -16,6 +16,7 @@ CORE_MODULES=(
   "src/core/vector_simd.rul"
   "src/core/scorer.rul"
   "src/core/guardrails.rul"
+  "src/core/extract_codec.rul"
 )
 
 require_rul() {
@@ -108,14 +109,18 @@ cmd_test_core() {
   resolve_rul_ext
   mkdir -p build
 
-  if [[ ! -f "$RUL_STDLIB/sha256.rul" ]]; then
-    echo "error: required stdlib module not found: $RUL_STDLIB/sha256.rul" >&2
-    exit 1
-  fi
+  local req
+  for req in "$RUL_STDLIB/sha256.rul" "$RUL_STDLIB/json_tape.rul"; do
+    if [[ ! -f "$req" ]]; then
+      echo "error: required stdlib module not found: $req" >&2
+      exit 1
+    fi
+  done
 
   echo "==> Linking core differential test harness (RUL_STDLIB=${RUL_STDLIB}, RUL_EXT=${RUL_EXT})..."
   "$RUL_BIN" link --optimize \
     "$RUL_STDLIB/sha256.rul" \
+    "$RUL_STDLIB/json_tape.rul" \
     "$RUL_EXT/time_iso/time_iso.rul" \
     "${CORE_MODULES[@]}" \
     tests/core_diff_test.rul \
@@ -144,6 +149,9 @@ cmd_build() {
     "$RUL_STDLIB/sqlite_stmt.rul"
     "$RUL_STDLIB/json_tape.rul"
     "$RUL_STDLIB/sha256.rul"
+    "$RUL_STDLIB/http_client.rul"
+    "$RUL_STDLIB/tls.rul"
+    "$RUL_STDLIB/slab.rul"
   )
   local f
   for f in "${stdlib_files[@]}"; do
@@ -163,7 +171,10 @@ cmd_build() {
     src/core/sqlite_repo.rul \
     src/core/canonical.rul \
     src/server/http_wire.rul \
+    src/server/tenant_pool.rul \
     src/server/writer_worker.rul \
+    src/server/extractor.rul \
+    src/server/debounce.rul \
     src/server/http_mcp_loop.rul \
     src/bin/nepd.rul \
     -o build/nepd.rl 2>&1)"; then
@@ -214,7 +225,7 @@ Usage: ./scripts/build.sh [check|test-core|build|e2e|all]
 Commands:
   check      Run static O(N) verification on all core, server, binary, and test modules
   test-core  Link and run core differential tests (Tier 0 == Native AOT)
-  build      Link build/nepd.rl, enforce static region budget (<= 42 / 64), and AOT-compile build/nepd
+  build      Link build/nepd.rl, enforce static region budget (<= 55 / 64), and AOT-compile build/nepd
   e2e        Run ./tests/integration_e2e.sh
   all        Run check -> test-core -> build (default when no command is specified)
 
@@ -222,7 +233,7 @@ Environment variables:
   RUL_BIN        Path to rul compiler binary (default: rul)
   RUL_STDLIB     Path to rul stdlib directory (auto-detects ../rul/stdlib or ../../rul/stdlib if unset)
   RUL_EXT        Path to rul-ext repository (auto-detects ../rul-ext or ../../rul-ext if unset)
-  REGION_BUDGET  Wave static region budget ceiling (default: 42; hard limit: 64)
+  REGION_BUDGET  Wave static region budget ceiling (default: 55; hard limit: 64)
 EOF
 }
 
