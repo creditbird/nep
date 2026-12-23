@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - `nep_guard::scan_pii` now flags `Authorization: Bearer <token>` headers and PEM private key block headers (#17).
+- The bearer check also covers header setters (`set("Authorization", "Bearer ...")`), backtick-wrapped tokens and folded header lines, flags Stripe `sk_live_` / `rk_live_` keys, and no longer rejects placeholders such as `YOUR_TOKEN` (#19).
 
 ### Documentation
 - Redesigned `README.md` for quick onboarding and added `README.vi.md`.

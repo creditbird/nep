@@ -9,12 +9,12 @@ import region nep.scratch_a 0
 import region nep.scratch_b 1
 export region nep.xml_out 2
 
-export func nep_guard::init 6
-export func nep_guard::check_luhn 7
-export func nep_guard::scan_pii 8
-export func nep_guard::xml_escape_append 9
-export func nep_guard::xml_begin 10
-export func nep_guard::xml_append_raw_tag 11
+export func nep_guard::init 8
+export func nep_guard::check_luhn 9
+export func nep_guard::scan_pii 10
+export func nep_guard::xml_escape_append 11
+export func nep_guard::xml_begin 12
+export func nep_guard::xml_append_raw_tag 13
 
 const XML_CAP = 2097152
 
@@ -31,8 +31,10 @@ proof 9 rule=func_sig target=1 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof 10 rule=func_sig target=2 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof 11 rule=func_sig target=3 lo=3 hi=i64,i64,i64 witness=i64
 
-proof 18 rule=func_sig target=4 lo=2 hi=i64,i64 witness=i64
+proof 18 rule=func_sig target=4 lo=3 hi=i64,i64,i64 witness=i64
 proof 19 rule=func_sig target=5 lo=2 hi=i64,i64 witness=i64
+proof 20 rule=func_sig target=6 lo=2 hi=i64,i64 witness=i64
+proof 21 rule=func_sig target=7 lo=2 hi=i64,i64 witness=i64
 
 proof 12 rule=func_sig target=nep_guard::init lo=0 hi=0 witness=i64
 proof 13 rule=func_sig target=nep_guard::check_luhn lo=2 hi=i64,i64 witness=i64
@@ -47,6 +49,8 @@ func_region_effect func=2 slots=0 pre=owned post=owned
 func_region_effect func=3 slots=2 pre=owned post=owned
 func_region_effect func=4 slots=0 pre=owned post=owned
 func_region_effect func=5 slots=0 pre=owned post=owned
+func_region_effect func=6 slots=0 pre=owned post=owned
+func_region_effect func=7 slots=0 pre=owned post=owned
 
 func_region_effect func=nep_guard::init slots=2 pre=owned post=owned
 func_region_effect func=nep_guard::check_luhn slots=0 pre=owned post=owned
@@ -96,6 +100,10 @@ data seg 1 {
   KW_MK_UTF8 = hex "6de1baad74206b68e1baa975"
   KW_AUTHZ = "authorization"
   KW_BEARER = "bearer"
+  KW_YOUR_U = "your_"
+  KW_YOUR_D = "your-"
+  PFX_SK_LIVE = "sk_live_"
+  PFX_RK_LIVE = "rk_live_"
   PEM_BEGIN = "-----BEGIN "
   PEM_KEY = "PRIVATE KEY"
   PEM_DASH = "-----"
@@ -247,15 +255,217 @@ End
 Return $f3_end
 End
 
-# Func 4: _match_bearer(pos, end) -> 1 | 0
-# "authorization" [space/quote/backslash]* (':'|'=') ... "bearer" space+ <8 or more token68 chars>
+# Func 4: _bearer_value(pos, end, mode) -> 1 | 0
+# "bearer" whitespace+ ['`'] <8 or more token68 chars>, placeholders excluded.
+# mode 0: after an Authorization header name. Bare forms (1: '`' precedes "bearer",
+# 2: unknown) need a backtick wrapper and a digit in the token.
 Func 4
+local %pos = 0
+local %end = 1
+local %mode = 2
+local %p = 3
+local %n = 4
+local %c = 5
+local %ws = 6
+local %tick = 7
+local %step = 8
+local %digit = 9
+local %lower = 10
+local %under = 11
+local %solid = 12
+local %start = 13
+$f6b_b = Call 2(%pos, %end, KW_BEARER.off, KW_BEARER.len)
+$f6b_bm = CmpEq $f6b_b 0
+If $f6b_bm
+  Return 0
+End
+%p = Add %pos KW_BEARER.len
+%n = 0
+%ws = 0
+%tick = 0
+$f6b_m1 = CmpEq %mode 1
+If $f6b_m1
+  %tick = 1
+End
+Block
+  Loop proof=3
+    $f6b_s0 = CmpLt %p %end
+    $f6b_s1 = MaskNot $f6b_s0
+    BrIf $f6b_s1 1
+    $f6b_s2 = CmpLt %n 16
+    $f6b_s3 = MaskNot $f6b_s2
+    BrIf $f6b_s3 1
+    $f6b_sbu = RegionLoad u8x1 0 %p
+    %c = Cast $f6b_sbu
+    %step = 0
+    $f6b_sp = CmpEq %c 32
+    $f6b_tb = CmpEq %c 9
+    $f6b_cr = CmpEq %c 13
+    $f6b_lf = CmpEq %c 10
+    $f6b_w0 = MaskOr $f6b_sp $f6b_tb
+    $f6b_w1 = MaskOr $f6b_cr $f6b_lf
+    $f6b_w = MaskOr $f6b_w0 $f6b_w1
+    If $f6b_w
+      %ws = 1
+      %step = 1
+    End
+    $f6b_bs = CmpEq %c 92
+    If $f6b_bs
+      $f6b_q = Add %p 1
+      $f6b_qh = CmpLt $f6b_q %end
+      If $f6b_qh
+        $f6b_ebu = RegionLoad u8x1 0 $f6b_q
+        $f6b_e = Cast $f6b_ebu
+        $f6b_en = CmpEq $f6b_e 110
+        $f6b_er = CmpEq $f6b_e 114
+        $f6b_et = CmpEq $f6b_e 116
+        $f6b_e0 = MaskOr $f6b_en $f6b_er
+        $f6b_esc = MaskOr $f6b_e0 $f6b_et
+        If $f6b_esc
+          %ws = 1
+          %step = 2
+        End
+      End
+    End
+    $f6b_bt = CmpEq %c 96
+    If $f6b_bt
+      $f6b_hw = CmpEq %ws 1
+      If $f6b_hw
+        %tick = 1
+        %step = 1
+      End
+    End
+    $f6b_no = CmpEq %step 0
+    BrIf $f6b_no 1
+    %p = Add %p %step
+    %n = Add %n 1
+    Br 0
+  End
+End
+$f6b_nows = CmpEq %ws 0
+If $f6b_nows
+  Return 0
+End
+%start = %p
+%n = 0
+%digit = 0
+%lower = 0
+%under = 0
+%solid = 0
+Block
+  Loop proof=3
+    $f6b_t0 = CmpLt %p %end
+    $f6b_t1 = MaskNot $f6b_t0
+    BrIf $f6b_t1 1
+    $f6b_t2 = CmpLt %n 127
+    $f6b_t3 = MaskNot $f6b_t2
+    BrIf $f6b_t3 1
+    $f6b_tbu = RegionLoad u8x1 0 %p
+    %c = Cast $f6b_tbu
+    $f6b_an = Call 0(%c)
+    $f6b_isan = CmpEq $f6b_an 1
+    $f6b_hy = CmpEq %c 45
+    $f6b_dot = CmpEq %c 46
+    $f6b_us = CmpEq %c 95
+    $f6b_til = CmpEq %c 126
+    $f6b_pl = CmpEq %c 43
+    $f6b_sl = CmpEq %c 47
+    $f6b_eq = CmpEq %c 61
+    $f6b_k0 = MaskOr $f6b_isan $f6b_hy
+    $f6b_k1 = MaskOr $f6b_dot $f6b_us
+    $f6b_k2 = MaskOr $f6b_til $f6b_pl
+    $f6b_k3 = MaskOr $f6b_sl $f6b_eq
+    $f6b_k4 = MaskOr $f6b_k0 $f6b_k1
+    $f6b_k5 = MaskOr $f6b_k2 $f6b_k3
+    $f6b_tok = MaskOr $f6b_k4 $f6b_k5
+    $f6b_ntk = MaskNot $f6b_tok
+    BrIf $f6b_ntk 1
+    $f6b_g0 = CmpGt %c 47
+    $f6b_g9 = CmpLt %c 58
+    $f6b_dg = MaskAnd $f6b_g0 $f6b_g9
+    If $f6b_dg
+      %digit = 1
+    End
+    $f6b_la = CmpGt %c 96
+    $f6b_lz = CmpLt %c 123
+    $f6b_lc = MaskAnd $f6b_la $f6b_lz
+    If $f6b_lc
+      $f6b_notx_eq = CmpEq %c 120
+      $f6b_notx = MaskNot $f6b_notx_eq
+      If $f6b_notx
+        %lower = 1
+      End
+    End
+    If $f6b_us
+      %under = 1
+    End
+    # anything but filler (x X . - _) makes the token "solid"
+    $f6b_x0 = CmpEq %c 120
+    $f6b_x1 = CmpEq %c 88
+    $f6b_x2 = MaskOr $f6b_x0 $f6b_x1
+    $f6b_x3 = MaskOr $f6b_hy $f6b_dot
+    $f6b_x4 = MaskOr $f6b_x2 $f6b_x3
+    $f6b_fill = MaskOr $f6b_x4 $f6b_us
+    $f6b_nf = MaskNot $f6b_fill
+    If $f6b_nf
+      %solid = 1
+    End
+    %p = Add %p 1
+    %n = Add %n 1
+    Br 0
+  End
+End
+$f6b_short = CmpLt %n 8
+If $f6b_short
+  Return 0
+End
+$f6b_bare_eq = CmpEq %mode 0
+$f6b_bare = MaskNot $f6b_bare_eq
+If $f6b_bare
+  $f6b_nt = CmpEq %tick 0
+  $f6b_nd = CmpEq %digit 0
+  $f6b_rej = MaskOr $f6b_nt $f6b_nd
+  If $f6b_rej
+    Return 0
+  End
+End
+$f6b_filler = CmpEq %solid 0
+If $f6b_filler
+  Return 0
+End
+$f6b_nodig = CmpEq %digit 0
+If $f6b_nodig
+  # YOUR_TOKEN / your-api-key-here
+  $f6b_y0 = Call 2(%start, %end, KW_YOUR_U.off, KW_YOUR_U.len)
+  $f6b_y1 = Call 2(%start, %end, KW_YOUR_D.off, KW_YOUR_D.len)
+  $f6b_y = BitOr $f6b_y0 $f6b_y1
+  $f6b_yh = CmpEq $f6b_y 1
+  If $f6b_yh
+    Return 0
+  End
+  # ACCESS_TOKEN and other all-caps constant names
+  $f6b_nl = CmpEq %lower 0
+  $f6b_hu = CmpEq %under 1
+  $f6b_const = MaskAnd $f6b_nl $f6b_hu
+  If $f6b_const
+    Return 0
+  End
+End
+Return 1
+End
+
+# Func 5: _match_bearer(pos, end) -> 1 | 0
+# "authorization" <separators> bearer-value. Separators cover header, assignment, setter-call
+# ('"Authorization", "Bearer ..."'), folded-line and escaped-JSON forms.
+Func 5
 local %pos = 0
 local %end = 1
 local %p = 2
 local %n = 3
 local %sep = 4
 local %c = 5
+local %comma = 6
+local %step = 7
 $f4_h = Call 2(%pos, %end, KW_AUTHZ.off, KW_AUTHZ.len)
 $f4_hm = CmpEq $f4_h 0
 If $f4_hm
@@ -264,36 +474,76 @@ End
 %p = Add %pos KW_AUTHZ.len
 %n = 0
 %sep = 0
-# Separators between the header name and the scheme (plain, JSON and escaped-JSON forms)
+%comma = 0
 Block
   Loop proof=3
     $f4_a0 = CmpLt %p %end
     $f4_a1 = MaskNot $f4_a0
     BrIf $f4_a1 1
-    $f4_a2 = CmpLt %n 16
+    $f4_a2 = CmpLt %n 32
     $f4_a3 = MaskNot $f4_a2
     BrIf $f4_a3 1
     $f4_abu = RegionLoad u8x1 0 %p
     %c = Cast $f4_abu
+    %step = 1
+    # literal "\n" / "\r" / "\t" inside JSON or source strings
+    $f4_bs = CmpEq %c 92
+    If $f4_bs
+      $f4_q = Add %p 1
+      $f4_qh = CmpLt $f4_q %end
+      If $f4_qh
+        $f4_ebu = RegionLoad u8x1 0 $f4_q
+        $f4_e = Cast $f4_ebu
+        $f4_en = CmpEq $f4_e 110
+        $f4_er = CmpEq $f4_e 114
+        $f4_et = CmpEq $f4_e 116
+        $f4_e0 = MaskOr $f4_en $f4_er
+        $f4_esc = MaskOr $f4_e0 $f4_et
+        If $f4_esc
+          %step = 2
+        End
+      End
+    End
     $f4_col = CmpEq %c 58
     $f4_equ = CmpEq %c 61
     $f4_asg = MaskOr $f4_col $f4_equ
-    $f4_sp = CmpEq %c 32
-    $f4_tab = CmpEq %c 9
+    $f4_com = CmpEq %c 44
     $f4_dq = CmpEq %c 34
     $f4_sq = CmpEq %c 39
-    $f4_bs = CmpEq %c 92
+    $f4_bt = CmpEq %c 96
+    $f4_qt0 = MaskOr $f4_dq $f4_sq
+    $f4_qt = MaskOr $f4_qt0 $f4_bt
+    $f4_sp = CmpEq %c 32
+    $f4_tab = CmpEq %c 9
+    $f4_cr = CmpEq %c 13
+    $f4_lf = CmpEq %c 10
+    $f4_rb = CmpEq %c 93
+    $f4_gt = CmpEq %c 62
     $f4_w0 = MaskOr $f4_sp $f4_tab
-    $f4_w1 = MaskOr $f4_dq $f4_sq
+    $f4_w1 = MaskOr $f4_cr $f4_lf
     $f4_w2 = MaskOr $f4_w0 $f4_w1
-    $f4_w3 = MaskOr $f4_w2 $f4_bs
-    $f4_ok = MaskOr $f4_w3 $f4_asg
+    $f4_w3 = MaskOr $f4_rb $f4_gt
+    $f4_w4 = MaskOr $f4_w2 $f4_w3
+    $f4_w5 = MaskOr $f4_w4 $f4_qt
+    $f4_w6 = MaskOr $f4_w5 $f4_bs
+    $f4_w7 = MaskOr $f4_w6 $f4_com
+    $f4_ok = MaskOr $f4_w7 $f4_asg
     $f4_stop = MaskNot $f4_ok
     BrIf $f4_stop 1
     If $f4_asg
       %sep = 1
     End
-    %p = Add %p 1
+    If $f4_com
+      %comma = 1
+    End
+    # a comma only separates name and value when a quoted value follows it
+    If $f4_qt
+      $f4_hc = CmpEq %comma 1
+      If $f4_hc
+        %sep = 1
+      End
+    End
+    %p = Add %p %step
     %n = Add %n 1
     Br 0
   End
@@ -302,81 +552,13 @@ $f4_ns = CmpEq %sep 0
 If $f4_ns
   Return 0
 End
-$f4_b = Call 2(%p, %end, KW_BEARER.off, KW_BEARER.len)
-$f4_bm = CmpEq $f4_b 0
-If $f4_bm
-  Return 0
-End
-%p = Add %p KW_BEARER.len
-%n = 0
-Block
-  Loop proof=3
-    $f4_s0 = CmpLt %p %end
-    $f4_s1 = MaskNot $f4_s0
-    BrIf $f4_s1 1
-    $f4_s2 = CmpLt %n 16
-    $f4_s3 = MaskNot $f4_s2
-    BrIf $f4_s3 1
-    $f4_sbu = RegionLoad u8x1 0 %p
-    %c = Cast $f4_sbu
-    $f4_ssp = CmpEq %c 32
-    $f4_stb = CmpEq %c 9
-    $f4_sws = MaskOr $f4_ssp $f4_stb
-    $f4_snw = MaskNot $f4_sws
-    BrIf $f4_snw 1
-    %p = Add %p 1
-    %n = Add %n 1
-    Br 0
-  End
-End
-$f4_nows = CmpEq %n 0
-If $f4_nows
-  Return 0
-End
-%n = 0
-Block
-  Loop proof=3
-    $f4_t0 = CmpLt %p %end
-    $f4_t1 = MaskNot $f4_t0
-    BrIf $f4_t1 1
-    $f4_t2 = CmpLt %n 8
-    $f4_t3 = MaskNot $f4_t2
-    BrIf $f4_t3 1
-    $f4_tbu = RegionLoad u8x1 0 %p
-    %c = Cast $f4_tbu
-    $f4_an = Call 0(%c)
-    $f4_isan = CmpEq $f4_an 1
-    $f4_hy = CmpEq %c 45
-    $f4_dot = CmpEq %c 46
-    $f4_us = CmpEq %c 95
-    $f4_til = CmpEq %c 126
-    $f4_pl = CmpEq %c 43
-    $f4_sl = CmpEq %c 47
-    $f4_eq = CmpEq %c 61
-    $f4_m0 = MaskOr $f4_isan $f4_hy
-    $f4_m1 = MaskOr $f4_dot $f4_us
-    $f4_m2 = MaskOr $f4_til $f4_pl
-    $f4_m3 = MaskOr $f4_sl $f4_eq
-    $f4_m4 = MaskOr $f4_m0 $f4_m1
-    $f4_m5 = MaskOr $f4_m2 $f4_m3
-    $f4_tok = MaskOr $f4_m4 $f4_m5
-    $f4_ntk = MaskNot $f4_tok
-    BrIf $f4_ntk 1
-    %p = Add %p 1
-    %n = Add %n 1
-    Br 0
-  End
-End
-$f4_short = CmpLt %n 8
-If $f4_short
-  Return 0
-End
-Return 1
+$f4_v = Call 4(%p, %end, 0)
+Return $f4_v
 End
 
-# Func 5: _match_pem(pos, end) -> 1 | 0
+# Func 6: _match_pem(pos, end) -> 1 | 0
 # "-----BEGIN " [A-Z0-9 ]* "PRIVATE KEY" ("-----" | " BLOCK-----")
-Func 5
+Func 6
 local %pos = 0
 local %end = 1
 local %p = 2
@@ -435,17 +617,69 @@ End
 Return 0
 End
 
+# Func 7: _match_stripe(pos, end) -> 1 | 0 ("sk_live_" | "rk_live_" + 8 or more alnum, not all x)
+Func 7
+local %pos = 0
+local %end = 1
+local %p = 2
+local %n = 3
+local %c = 4
+local %solid = 5
+$f7s_a = Call 1(%pos, %end, PFX_SK_LIVE.off, PFX_SK_LIVE.len)
+$f7s_b = Call 1(%pos, %end, PFX_RK_LIVE.off, PFX_RK_LIVE.len)
+$f7s_o = BitOr $f7s_a $f7s_b
+$f7s_no = CmpEq $f7s_o 0
+If $f7s_no
+  Return 0
+End
+%p = Add %pos PFX_SK_LIVE.len
+%n = 0
+%solid = 0
+Block
+  Loop proof=3
+    $f7s_l = CmpLt %p %end
+    $f7s_nl = MaskNot $f7s_l
+    BrIf $f7s_nl 1
+    $f7s_m = CmpLt %n 64
+    $f7s_nm = MaskNot $f7s_m
+    BrIf $f7s_nm 1
+    $f7s_bu = RegionLoad u8x1 0 %p
+    %c = Cast $f7s_bu
+    $f7s_an = Call 0(%c)
+    $f7s_stop_eq = CmpEq $f7s_an 1
+    $f7s_stop = MaskNot $f7s_stop_eq
+    BrIf $f7s_stop 1
+    $f7s_x0_eq = CmpEq %c 120
+    $f7s_x0 = MaskNot $f7s_x0_eq
+    $f7s_x1_eq = CmpEq %c 88
+    $f7s_x1 = MaskNot $f7s_x1_eq
+    $f7s_nx = MaskAnd $f7s_x0 $f7s_x1
+    If $f7s_nx
+      %solid = 1
+    End
+    %p = Add %p 1
+    %n = Add %n 1
+    Br 0
+  End
+End
+$f7s_short = CmpLt %n 8
+If $f7s_short
+  Return 0
+End
+Return %solid
+End
+
 # ============================================================================
 # Exported Functions (Frozen ABI)
 # ============================================================================
 
-# Func 6: nep_guard::init() -> 0
+# Func 8: nep_guard::init() -> 0
 Func nep_guard::init
 RegionNew u8x1 2 XML_CAP
 Return 0
 End
 
-# Func 7: nep_guard::check_luhn(off, len) -> 1 | 0 | -1
+# Func 9: nep_guard::check_luhn(off, len) -> 1 | 0 | -1
 Func nep_guard::check_luhn
 local %off = 0
 local %len = 1
@@ -553,7 +787,7 @@ End
 Return 0
 End
 
-# Func 8: nep_guard::scan_pii(off, len) -> bitmask (1=API key, 2=Luhn CC, 4=password/OTP) | -1
+# Func 10: nep_guard::scan_pii(off, len) -> bitmask (1=API key, 2=Luhn CC, 4=password/OTP) | -1
 Func nep_guard::scan_pii
 local %off = 0
 local %len = 1
@@ -576,6 +810,7 @@ local %jp1 = 17
 local %jp2 = 18
 local %jch = 19
 local %jbad = 20
+local %bmode = 21
 
 %alen = RegionLen 0
 $f6_n0 = CmpLt %off 0
@@ -632,7 +867,7 @@ Block
           $f6_h_A = CmpEq %ch 65
           $f6_h_au = MaskOr $f6_h_a $f6_h_A
           If $f6_h_au
-            $f6_hbr = Call 4(%pos, %end)
+            $f6_hbr = Call 5(%pos, %end)
             $f6_hbr1 = CmpEq $f6_hbr 1
             If $f6_hbr1
               %mask = BitOr %mask 1
@@ -640,9 +875,36 @@ Block
           End
           $f6_h_d = CmpEq %ch 45
           If $f6_h_d
-            $f6_hpm = Call 5(%pos, %end)
+            $f6_hpm = Call 6(%pos, %end)
             $f6_hpm1 = CmpEq $f6_hpm 1
             If $f6_hpm1
+              %mask = BitOr %mask 1
+            End
+          End
+        End
+
+        # Bit 1: backtick-wrapped bearer token without a header name
+        $f6_bb1 = BitAnd %mask 1
+        $f6_bneed = CmpEq $f6_bb1 0
+        If $f6_bneed
+          $f6_bb = CmpEq %ch 98
+          $f6_bB = CmpEq %ch 66
+          $f6_bany = MaskOr $f6_bb $f6_bB
+          If $f6_bany
+            %bmode = 2
+            $f6_bhp = CmpGt %pos %off
+            If $f6_bhp
+              $f6_bpp = Sub %pos 1
+              $f6_bpbu = RegionLoad u8x1 0 $f6_bpp
+              $f6_bpc = Cast $f6_bpbu
+              $f6_bpt = CmpEq $f6_bpc 96
+              If $f6_bpt
+                %bmode = 1
+              End
+            End
+            $f6_bv = Call 4(%pos, %end, %bmode)
+            $f6_bv1 = CmpEq $f6_bv 1
+            If $f6_bv1
               %mask = BitOr %mask 1
             End
           End
@@ -685,6 +947,16 @@ Block
                     %mask = BitOr %mask 1
                   End
                 End
+              End
+            End
+            # 's' / 'r' (114): Stripe live secret and restricted keys
+            $f6_is_r = CmpEq %ch 114
+            $f6_is_st = MaskOr $f6_is_s $f6_is_r
+            If $f6_is_st
+              $f6_st = Call 7(%pos, %end)
+              $f6_st1 = CmpEq $f6_st 1
+              If $f6_st1
+                %mask = BitOr %mask 1
               End
             End
             # 'A' (65): AIza, AKIA
@@ -1054,7 +1326,7 @@ End
 Return %mask
 End
 
-# Func 9: nep_guard::xml_escape_append(src_off, src_len, out_pos) -> new_out_pos | -1 | -2
+# Func 11: nep_guard::xml_escape_append(src_off, src_len, out_pos) -> new_out_pos | -1 | -2
 Func nep_guard::xml_escape_append
 local %src_off = 0
 local %src_len = 1
@@ -1208,13 +1480,13 @@ End
 Return %out_pos
 End
 
-# Func 10: nep_guard::xml_begin() -> next_out_pos (73) | -2
+# Func 12: nep_guard::xml_begin() -> next_out_pos (73) | -2
 Func nep_guard::xml_begin
 $f8_r = Call 3(XML_BEGIN.off, XML_BEGIN.len, 0)
 Return $f8_r
 End
 
-# Func 11: nep_guard::xml_append_raw_tag(tag_id, out_pos) -> new_out_pos | -1 | -2
+# Func 13: nep_guard::xml_append_raw_tag(tag_id, out_pos) -> new_out_pos | -1 | -2
 $fn_tag = Func nep_guard::xml_append_raw_tag
 local %tag_id = 0
 local %out_pos = 1
