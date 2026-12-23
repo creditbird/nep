@@ -26,6 +26,15 @@
 #   Slot 71      : sanitized FTS5 MATCH query ([0..4096), len u16 LE at 8028)
 #   Slot 72      : request entity_id ([0..256))
 #   Slot 73      : request raw query ([0..4096))
+#   Slot 74      : 1-hop edge per-hit index (60 hits x 16B: [start_off:i64, count:i64])
+#   Slots 75..127: 1-hop edge packed record arena (434,176 B)
+#                    [+0..+8)   edge_id (i64 LE)
+#                    [+8..+16)  memory_id (i64 LE)
+#                    [+16..+18) subj_len (u16 LE)
+#                    [+18..+20) pred_len (u16 LE)
+#                    [+20..+22) obj_len  (u16 LE)
+#                    [+22..+24) vu_len   (u16 LE, 0 if NULL)
+#                    [+24..)    subj, pred, obj, valid_until bytes
 
 cap FFI|DIVERGE
 default fg=1 pol=simd
@@ -59,6 +68,11 @@ const OFF_SUMMARY = 573440
 const OFF_FTS_Q = 581632
 const OFF_ENT = 589824
 const OFF_QRY = 598016
+const OFF_EDGE_IDX = 606208
+const OFF_EDGE_ARENA = 614400
+const MAX_EDGE_STR = 512
+const MAX_EDGES_PER_HIT = 16
+const TOPK_ACTUAL_K_IDX = 1023
 
 const TX_CAP = 4194304
 const TX_BODY_OFF = 256
@@ -73,6 +87,8 @@ const STMT_FTS_ALL = 4
 const STMT_VEC_ACTIVE = 5
 const STMT_VEC_ALL = 6
 const STMT_CANON_FTS = 7
+const STMT_EDGES_ACTIVE = 8
+const STMT_EDGES_ALL = 9
 
 # 1 new region owned by this module
 export region nep.hit_text 0
@@ -125,13 +141,14 @@ import func nep_guard::xml_begin 27
 import func nep_guard::xml_append_raw_tag 28
 import func http_wire::tx_append_i64 29
 import func http_wire::tx_append_f64 30
+import func sqlitx::bind_int64 31
 
 # Exported repository functions (45..49)
-export func nep_repo::init 45
-export func nep_repo::open_db 46
-export func nep_repo::close_db 47
-export func nep_repo::get_context_bundle 48
-export func nep_repo::recall 49
+export func nep_repo::init 51
+export func nep_repo::open_db 52
+export func nep_repo::close_db 53
+export func nep_repo::get_context_bundle 54
+export func nep_repo::recall 55
 
 data seg 0 {
   SQL_PRAGMAS = "PRAGMA temp_store=MEMORY;PRAGMA mmap_size=268435456;PRAGMA cache_size=-64000;"
@@ -146,6 +163,8 @@ data seg 0 {
   Q_VEC_ACTIVE = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding FROM memories WHERE entity_id = ?1 AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
   Q_VEC_ALL = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding FROM memories WHERE entity_id = ?1 AND embedding IS NOT NULL ORDER BY id ASC"
   Q_CANON_FTS = "SELECT d.doc_id, d.category, d.title, d.content, -bm25(canonical_docs_fts) FROM canonical_docs_fts JOIN canonical_docs d ON d.rowid = canonical_docs_fts.rowid WHERE canonical_docs_fts MATCH ?1 ORDER BY bm25(canonical_docs_fts) ASC, d.doc_id ASC LIMIT 5"
+  Q_EDGES_ACTIVE = "SELECT id, subject_name, predicate, object_name, memory_id, valid_until FROM memory_edges WHERE entity_id = ?1 AND memory_id = ?2 AND valid_until IS NULL ORDER BY id ASC LIMIT 16"
+  Q_EDGES_ALL = "SELECT id, subject_name, predicate, object_name, memory_id, valid_until FROM memory_edges WHERE entity_id = ?1 AND memory_id = ?2 ORDER BY id ASC LIMIT 16"
   T_CORE = "core"
   T_PREF = "preference"
   T_EPIS = "episodic"
@@ -154,6 +173,9 @@ data seg 0 {
   LBL_ASOF = " | as of "
   LBL_SUP = "superseded | "
   LBL_ARROW = " -> "
+  LBL_EDGE = "edge"
+  LBL_EDGE_SUP = "edge | superseded -> "
+  LBL_DASH = " -- "
   S_HEX = "0123456789abcdef"
   S_U00 = "\\u00"
   J_CTX_ENT = "{\"entity_id\":\""
@@ -191,6 +213,15 @@ data seg 0 {
   J_QUOTE = "\""
   J_COMMA = ","
   J_RBRACE = "}"
+  J_EDGES_FIELD = ",\"edges\":["
+  J_TOP_EDGES = "],\"edges\":["
+  J_SUBJ = ",\"subject\":\""
+  J_PRED = "\",\"predicate\":\""
+  J_OBJ = "\",\"object\":\""
+  J_MEM_ID = "\",\"memory_id\":"
+  J_VU_STR_E = ",\"valid_until\":\""
+  J_VU_NULL_E = ",\"valid_until\":null}"
+  J_RBRACK_BRACE = "]}"
   S_OR = " OR "
 }
 
@@ -243,22 +274,28 @@ proof auto rule=func_sig target=27 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=28 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=29 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=30 lo=2 hi=f64,i64 witness=i64
+proof auto rule=func_sig target=31 lo=3 hi=i64,i64,i64 witness=i64
 
-# Local helper signatures (31..44) and exports (45..49)
-proof auto rule=func_sig target=31 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=32 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=33 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=34 lo=3 hi=i64,i64,i64 witness=i64
+# Local helper signatures (32..50) and exports (51..55)
+proof auto rule=func_sig target=32 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=33 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=34 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=35 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=36 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=37 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=38 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=39 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=40 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=38 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=39 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=40 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=41 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=42 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=43 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=42 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=43 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=44 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=45 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=46 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=47 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=48 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=49 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=50 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_repo::init lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep_repo::open_db lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_repo::close_db lo=0 hi=0 witness=i64
@@ -297,22 +334,28 @@ func_region_effect func=27 slot=13 pre=owned post=owned
 func_region_effect func=28 slot=13 pre=owned post=owned
 func_region_effect func=29 slot=14 pre=owned post=owned
 func_region_effect func=30 slot=14 pre=owned post=owned
+func_region_effect func=31 slot=1 pre=owned post=owned
 
 # Local function region effects
-func_region_effect func=31 slot=0 pre=owned post=owned
 func_region_effect func=32 slot=0 pre=owned post=owned
-func_region_effect func=33 slots=1,2,4 pre=owned post=owned
+func_region_effect func=33 slot=0 pre=owned post=owned
 func_region_effect func=34 slots=1,2,4 pre=owned post=owned
-func_region_effect func=35 slot=14 pre=owned post=owned
-func_region_effect func=36 slots=0,14 pre=owned post=owned
-func_region_effect func=37 slots=13,14 pre=owned post=owned
-func_region_effect func=38 slots=0,3 pre=owned post=owned
+func_region_effect func=35 slots=1,2,4 pre=owned post=owned
+func_region_effect func=36 slot=14 pre=owned post=owned
+func_region_effect func=37 slots=0,14 pre=owned post=owned
+func_region_effect func=38 slots=13,14 pre=owned post=owned
 func_region_effect func=39 slots=0,3 pre=owned post=owned
-func_region_effect func=40 slots=0,5,13 pre=owned post=owned
-func_region_effect func=41 slots=0,5,6 pre=owned post=owned
-func_region_effect func=42 slots=0,1,3 pre=owned post=owned
+func_region_effect func=40 slots=0,3 pre=owned post=owned
+func_region_effect func=41 slots=0,5,13 pre=owned post=owned
+func_region_effect func=42 slots=0,5,6 pre=owned post=owned
 func_region_effect func=43 slots=0,1,3 pre=owned post=owned
-func_region_effect func=44 slots=0,5,13 pre=owned post=owned
+func_region_effect func=44 slots=0,1,3 pre=owned post=owned
+func_region_effect func=45 slots=0,5,13 pre=owned post=owned
+func_region_effect func=46 slot=0 pre=owned post=owned
+func_region_effect func=47 slot=0 pre=owned post=owned
+func_region_effect func=48 slot=0 pre=owned post=owned
+func_region_effect func=49 slots=0,5,13 pre=owned post=owned
+func_region_effect func=50 slots=0,14 pre=owned post=owned
 func_region_effect func=nep_repo::init slots=0..=13 pre=owned post=owned
 func_region_effect func=nep_repo::open_db slots=0..=4 pre=owned post=owned
 func_region_effect func=nep_repo::close_db slot=1 pre=owned post=owned
@@ -320,7 +363,7 @@ func_region_effect func=nep_repo::get_context_bundle slots=0,1,3,5,13,14 pre=own
 func_region_effect func=nep_repo::recall slots=0..=14 pre=owned post=owned
 
 # Func 31: store_u16_hit(off, val) -> 0
-Func 31
+Func 32
 local %off = 0
 local %val = 1
 $fn0_f31_lo = BitAnd %val 255
@@ -334,7 +377,7 @@ RegionStore u8x1 0 $fn0_f31_p1 $fn0_f31_b1
 End 0
 
 # Func 32: load_u16_hit(off) -> i64
-Func 32
+Func 33
 local %off = 0
 $fn1_f32_p1 = Add %off 1
 $fn1_f32_b0 = RegionLoad u8x1 0 %off
@@ -346,7 +389,7 @@ $fn1_f32_v = BitOr $fn1_f32_lo $fn1_f32_sh
 End $fn1_f32_v
 
 # Func 33: exec_seg(seg_off, seg_len) -> rc
-Func 33
+Func 34
 local %soff = 0
 local %slen = 1
 local %i = 2
@@ -374,7 +417,7 @@ $fn2_f33_rc = Call sqlitx::exec(%slen)
 End $fn2_f33_rc
 
 # Func 34: prepare_seg(seg_off, seg_len, stmt_slot) -> rc
-Func 34
+Func 35
 local %soff = 0
 local %slen = 1
 local %slot = 2
@@ -403,7 +446,7 @@ $fn3_f34_rc = Call sqlitx::prepare(%slen, %slot)
 End $fn3_f34_rc
 
 # Func 35: tx_lit(seg_off, seg_len, pos) -> new pos or -1
-Func 35
+Func 36
 local %soff = 0
 local %slen = 1
 local %pos = 2
@@ -434,7 +477,7 @@ End $fn4_f35_res
 
 # Func 36: tx_json_esc_hit(hit_off, len, pos) -> new pos or -1
 # Escapes nep.hit_text[hit_off..hit_off+len] as RFC 8259 JSON string content into srv.tx[pos..].
-Func 36
+Func 37
 local %hoff = 0
 local %hlen = 1
 local %pos = 2
@@ -509,7 +552,7 @@ Block
                 Else
                   $fn5_f36_isctl = CmpLt %ch 32
                   If $fn5_f36_isctl
-                    %pos = Call 35(S_U00.off, S_U00.len, %pos)
+                    %pos = Call 36(S_U00.off, S_U00.len, %pos)
                     $fn5_f36_sh = ShrU %ch 4
                     $fn5_f36_hi = BitAnd $fn5_f36_sh 15
                     $fn5_f36_lo = BitAnd %ch 15
@@ -540,7 +583,7 @@ End %pos
 
 # Func 37: tx_json_esc_xml(xml_off, xml_len, pos) -> new pos or -1
 # Escapes nep.xml_out[xml_off..xml_off+xml_len] as RFC 8259 JSON string content into srv.tx[pos..].
-Func 37
+Func 38
 local %xoff = 0
 local %xlen = 1
 local %pos = 2
@@ -603,7 +646,7 @@ Block
             Else
               $fn6_f37_isctl = CmpLt %ch 32
               If $fn6_f37_isctl
-                %pos = Call 35(S_U00.off, S_U00.len, %pos)
+                %pos = Call 36(S_U00.off, S_U00.len, %pos)
                 $fn6_f37_sh = ShrU %ch 4
                 $fn6_f37_hi = BitAnd $fn6_f37_sh 15
                 $fn6_f37_lo = BitAnd %ch 15
@@ -631,7 +674,7 @@ End
 End %pos
 
 # Func 38: copy_hit_to_sqlbuf(hit_off, len) -> len
-Func 38
+Func 39
 local %hoff = 0
 local %len = 1
 local %i = 2
@@ -651,7 +694,7 @@ End
 End %len
 
 # Func 39: copy_sqlbuf_to_hit(dst_off, len, max_len) -> copied len
-Func 39
+Func 40
 local %doff = 0
 local %len = 1
 local %mlen = 2
@@ -685,7 +728,7 @@ End %len
 # Let us use 2 args: (hit_off_slot_or_off, xml_pos) -> better: change func 40 to 3 args? No, we declared lo=2! Let us use 3 args? Wait: func 40 is internal, we can check func_sig!
 # Actually func 40 can take (hit_off, hit_len) -> copies to nep.scratch_a[0..hit_len] and returns hit_len, then caller calls nep_guard::xml_escape_append(0, hit_len, xml_pos)!
 # Wait: func 40 has slots 0,5,13 - let us just copy hit_text -> scratch_a and return hit_len, or keep xml_pos in slot 0? Copying hit_text[off..off+len] -> scratch_a[0..len] is super clean!
-Func 40
+Func 41
 local %hoff = 0
 local %hlen = 1
 local %i = 2
@@ -712,7 +755,7 @@ End %hlen
 
 # Func 41: build_fts_query(norm_len, is_quoted) -> fts_q_len (writes to nep.hit_text[OFF_FTS_Q..])
 # Tokenizes nep.scratch_b[0..norm_len] into quoted FTS5 terms joined by " OR " (or " " if quoted).
-Func 41
+Func 42
 local %nlen = 0
 local %quoted = 1
 local %i = 2
@@ -815,13 +858,13 @@ End
 End %out
 
 # Func 42: load_hot_summary(ent_len) -> summary_len (>=0) or -1 on error
-Func 42
+Func 43
 local %ent_len = 0
 local %rc = 1
 local %slen = 2
 Call sqlitx::reset(STMT_HOT_SUMMARY)
 Call sqlitx::clear_bindings(STMT_HOT_SUMMARY)
-Call 38(OFF_ENT, %ent_len)
+Call 39(OFF_ENT, %ent_len)
 $fn11_f42_brc = Call sqlitx::bind_text(STMT_HOT_SUMMARY, 1, %ent_len)
 $fn11_f42_b0 = CmpEq $fn11_f42_brc 0
 $fn11_f42_bb = MaskNot $fn11_f42_b0
@@ -833,7 +876,7 @@ End
 $fn11_f42_isrow = CmpEq %rc SQLITE_ROW
 If $fn11_f42_isrow
   $fn11_f42_n = Call sqlitx::column_text(STMT_HOT_SUMMARY, 0)
-  %slen = Call 39(OFF_SUMMARY, $fn11_f42_n, MAX_FACT)
+  %slen = Call 40(OFF_SUMMARY, $fn11_f42_n, MAX_FACT)
 Else
   $fn11_f42_isdone = CmpEq %rc SQLITE_DONE
   $fn11_f42_err = MaskNot $fn11_f42_isdone
@@ -844,12 +887,12 @@ Else
 End
 Call sqlitx::reset(STMT_HOT_SUMMARY)
 $fn11_f42_l0 = Add OFF_SUMMARY OFF_LEN0
-Call 31($fn11_f42_l0, %slen)
+Call 32($fn11_f42_l0, %slen)
 End %slen
 
 # Func 43: read_mem_row_into_slot(stmt_slot, text_slot) -> tier_code (0..3)
 # Reads fact_text(col 1), tier(col 2), valid_from(col 6), valid_until(col 7, if stmt >= 3) into nep.hit_text[text_slot*8192..]
-Func 43
+Func 44
 local %stmt = 0
 local %tslot = 1
 local %base = 2
@@ -860,7 +903,7 @@ local %tcode = 6
 
 %base = Mul %tslot SLOT_SZ
 $fn12_f43_fn = Call sqlitx::column_text(%stmt, 1)
-%flen = Call 39(%base, $fn12_f43_fn, MAX_FACT)
+%flen = Call 40(%base, $fn12_f43_fn, MAX_FACT)
 
 # Tier from col 2 first byte
 $fn12_f43_tn = Call sqlitx::column_text(%stmt, 2)
@@ -886,7 +929,7 @@ End
 # valid_from from col 6
 $fn12_f43_vfn = Call sqlitx::column_text(%stmt, 6)
 $fn12_f43_vfoff = Add %base OFF_VF
-%vflen = Call 39($fn12_f43_vfoff, $fn12_f43_vfn, MAX_VF)
+%vflen = Call 40($fn12_f43_vfoff, $fn12_f43_vfn, MAX_VF)
 
 # valid_until from col 7 (only for recall queries stmt >= 3)
 %vulen = 0
@@ -898,21 +941,21 @@ If $fn12_f43_has_vu
   If $fn12_f43_notnull
     $fn12_f43_vun = Call sqlitx::column_text(%stmt, 7)
     $fn12_f43_vuoff = Add %base OFF_VU
-    %vulen = Call 39($fn12_f43_vuoff, $fn12_f43_vun, MAX_VU)
+    %vulen = Call 40($fn12_f43_vuoff, $fn12_f43_vun, MAX_VU)
   End
 End
 
 $fn12_f43_l0 = Add %base OFF_LEN0
 $fn12_f43_l1 = Add %base OFF_LEN1
 $fn12_f43_l2 = Add %base OFF_LEN2
-Call 31($fn12_f43_l0, %flen)
-Call 31($fn12_f43_l1, %vflen)
-Call 31($fn12_f43_l2, %vulen)
+Call 32($fn12_f43_l0, %flen)
+Call 32($fn12_f43_l1, %vflen)
+Call 32($fn12_f43_l2, %vulen)
 End %tcode
 
 # Func 44: xml_append_fact_line(tslot_packed, xml_pos) -> new xml_pos
 # tslot_packed = (tslot & 0xFFFF) | ((tier_code & 0xF) << 16) | ((is_sup & 1) << 20)
-Func 44
+Func 45
 local %packed = 0
 local %xpos = 1
 local %tslot = 2
@@ -937,9 +980,9 @@ $fn13_f44_sh2 = ShrU %packed 20
 $fn13_f44_l0 = Add %base OFF_LEN0
 $fn13_f44_l1 = Add %base OFF_LEN1
 $fn13_f44_l2 = Add %base OFF_LEN2
-%flen = Call 32($fn13_f44_l0)
-%vflen = Call 32($fn13_f44_l1)
-%vulen = Call 32($fn13_f44_l2)
+%flen = Call 33($fn13_f44_l0)
+%vflen = Call 33($fn13_f44_l1)
+%vulen = Call 33($fn13_f44_l2)
 
 $fn13_f44_xbad0 = CmpLt %xpos 0
 If $fn13_f44_xbad0
@@ -1102,7 +1145,7 @@ $fn13_f44_xbad3 = CmpLt %xpos 0
 If $fn13_f44_xbad3
   Return -1
 End
-Call 40(%base, %flen)
+Call 41(%base, %flen)
 %xpos = Call nep_guard::xml_escape_append(0, %flen, %xpos)
 $fn13_f44_xbad4 = CmpLt %xpos 0
 If $fn13_f44_xbad4
@@ -1115,7 +1158,285 @@ If $fn13_f44_xbad5
 End
 End %xpos
 
-# Func 45: nep_repo::init() -> 0
+# Func 46: store_i64_hit(off, val) -> 0 (little-endian i64 into nep.hit_text)
+Func 46
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f46_lt = CmpLt %i 8
+    $f46_dn = MaskNot $f46_lt
+    BrIf $f46_dn 1
+    $f46_sh = Mul %i 8
+    $f46_s = ShrU %val $f46_sh
+    $f46_m = BitAnd $f46_s 255
+    $f46_b = Cast u8x1 $f46_m
+    $f46_p = Add %off %i
+    RegionStore u8x1 0 $f46_p $f46_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 47: load_i64_hit(off) -> i64 (little-endian i64 from nep.hit_text)
+Func 47
+local %off = 0
+local %i = 1
+local %acc = 2
+%acc = 0
+%i = 0
+Block
+  Loop
+    $f47_lt = CmpLt %i 8
+    $f47_dn = MaskNot $f47_lt
+    BrIf $f47_dn 1
+    $f47_p = Add %off %i
+    $f47_b = RegionLoad u8x1 0 $f47_p
+    $f47_v = Cast $f47_b
+    $f47_sh = Mul %i 8
+    $f47_sv = Shl $f47_v $f47_sh
+    %acc = BitOr %acc $f47_sv
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %acc
+
+# Func 48: next_edge_off(rec_off) -> next edge record byte offset in nep.hit_text
+Func 48
+local %rec = 0
+$f48_p16 = Add %rec 16
+$f48_p18 = Add %rec 18
+$f48_p20 = Add %rec 20
+$f48_p22 = Add %rec 22
+$f48_sl = Call 33($f48_p16)
+$f48_pl = Call 33($f48_p18)
+$f48_ol = Call 33($f48_p20)
+$f48_vl = Call 33($f48_p22)
+$f48_s0 = Add %rec 24
+$f48_s1 = Add $f48_s0 $f48_sl
+$f48_s2 = Add $f48_s1 $f48_pl
+$f48_s3 = Add $f48_s2 $f48_ol
+$f48_res = Add $f48_s3 $f48_vl
+End $f48_res
+
+# Func 49: xml_append_edge_line(rec_off, xml_pos) -> new xml_pos or -1 (fail-closed)
+Func 49
+local %rec = 0
+local %xpos = 1
+local %sl = 2
+local %pl = 3
+local %ol = 4
+local %vl = 5
+local %cur = 6
+local %sp = 7
+local %i = 8
+
+$f49_bad0 = CmpLt %xpos 0
+If $f49_bad0
+  Return -1
+End
+$f49_p16 = Add %rec 16
+$f49_p18 = Add %rec 18
+$f49_p20 = Add %rec 20
+$f49_p22 = Add %rec 22
+%sl = Call 33($f49_p16)
+%pl = Call 33($f49_p18)
+%ol = Call 33($f49_p20)
+%vl = Call 33($f49_p22)
+
+%xpos = Call nep_guard::xml_append_raw_tag(7, %xpos)
+$f49_b1 = CmpLt %xpos 0
+If $f49_b1
+  Return -1
+End
+
+# Build tag label in nep.scratch_a: "edge" or "edge | superseded -> <vu>"
+%sp = 0
+$f49_has_vu = CmpGt %vl 0
+If $f49_has_vu
+  %i = 0
+  Block
+    Loop
+      $f49_lt0 = CmpLt %i LBL_EDGE_SUP.len
+      $f49_dn0 = MaskNot $f49_lt0
+      BrIf $f49_dn0 1
+      $f49_cp0 = Add LBL_EDGE_SUP.off %i
+      $f49_b0 = ConstDataLoad u8x1 0 $f49_cp0
+      RegionStore u8x1 5 %sp $f49_b0
+      %sp = Add %sp 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f49_vu0 = Add %rec 24
+  $f49_vu1 = Add $f49_vu0 %sl
+  $f49_vu2 = Add $f49_vu1 %pl
+  $f49_vu3 = Add $f49_vu2 %ol
+  %i = 0
+  Block
+    Loop
+      $f49_lt1 = CmpLt %i %vl
+      $f49_dn1 = MaskNot $f49_lt1
+      BrIf $f49_dn1 1
+      $f49_vp = Add $f49_vu3 %i
+      $f49_vb = RegionLoad u8x1 0 $f49_vp
+      RegionStore u8x1 5 %sp $f49_vb
+      %sp = Add %sp 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+Else
+  %i = 0
+  Block
+    Loop
+      $f49_lt2 = CmpLt %i LBL_EDGE.len
+      $f49_dn2 = MaskNot $f49_lt2
+      BrIf $f49_dn2 1
+      $f49_cp1 = Add LBL_EDGE.off %i
+      $f49_b1c = ConstDataLoad u8x1 0 $f49_cp1
+      RegionStore u8x1 5 %sp $f49_b1c
+      %sp = Add %sp 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+End
+
+%xpos = Call nep_guard::xml_escape_append(0, %sp, %xpos)
+$f49_b2 = CmpLt %xpos 0
+If $f49_b2
+  Return -1
+End
+%xpos = Call nep_guard::xml_append_raw_tag(8, %xpos)
+$f49_b3 = CmpLt %xpos 0
+If $f49_b3
+  Return -1
+End
+
+# subject -- predicate -> object (all XML-escaped)
+%cur = Add %rec 24
+Call 41(%cur, %sl)
+%xpos = Call nep_guard::xml_escape_append(0, %sl, %xpos)
+$f49_b4 = CmpLt %xpos 0
+If $f49_b4
+  Return -1
+End
+
+%i = 0
+Block
+  Loop
+    $f49_lt3 = CmpLt %i LBL_DASH.len
+    $f49_dn3 = MaskNot $f49_lt3
+    BrIf $f49_dn3 1
+    $f49_cp2 = Add LBL_DASH.off %i
+    $f49_b2c = ConstDataLoad u8x1 0 $f49_cp2
+    RegionStore u8x1 5 %i $f49_b2c
+    %i = Add %i 1
+    Br 0
+  End
+End
+%xpos = Call nep_guard::xml_escape_append(0, LBL_DASH.len, %xpos)
+$f49_b5 = CmpLt %xpos 0
+If $f49_b5
+  Return -1
+End
+
+%cur = Add %cur %sl
+Call 41(%cur, %pl)
+%xpos = Call nep_guard::xml_escape_append(0, %pl, %xpos)
+$f49_b6 = CmpLt %xpos 0
+If $f49_b6
+  Return -1
+End
+
+%i = 0
+Block
+  Loop
+    $f49_lt4 = CmpLt %i LBL_ARROW.len
+    $f49_dn4 = MaskNot $f49_lt4
+    BrIf $f49_dn4 1
+    $f49_cp3 = Add LBL_ARROW.off %i
+    $f49_b3c = ConstDataLoad u8x1 0 $f49_cp3
+    RegionStore u8x1 5 %i $f49_b3c
+    %i = Add %i 1
+    Br 0
+  End
+End
+%xpos = Call nep_guard::xml_escape_append(0, LBL_ARROW.len, %xpos)
+$f49_b7 = CmpLt %xpos 0
+If $f49_b7
+  Return -1
+End
+
+%cur = Add %cur %pl
+Call 41(%cur, %ol)
+%xpos = Call nep_guard::xml_escape_append(0, %ol, %xpos)
+$f49_b8 = CmpLt %xpos 0
+If $f49_b8
+  Return -1
+End
+
+%xpos = Call nep_guard::xml_append_raw_tag(9, %xpos)
+$f49_b9 = CmpLt %xpos 0
+If $f49_b9
+  Return -1
+End
+End %xpos
+
+# Func 50: emit_edge_json(rec_off, pos) -> new pos or -1
+Func 50
+local %rec = 0
+local %pos = 1
+local %eid = 2
+local %mid = 3
+local %sl = 4
+local %pl = 5
+local %ol = 6
+local %vl = 7
+local %cur = 8
+
+%eid = Call 47(%rec)
+$f50_p8 = Add %rec 8
+%mid = Call 47($f50_p8)
+$f50_p16 = Add %rec 16
+$f50_p18 = Add %rec 18
+$f50_p20 = Add %rec 20
+$f50_p22 = Add %rec 22
+%sl = Call 33($f50_p16)
+%pl = Call 33($f50_p18)
+%ol = Call 33($f50_p20)
+%vl = Call 33($f50_p22)
+
+%pos = Call 36(J_ID.off, J_ID.len, %pos)
+%pos = Call http_wire::tx_append_i64(%eid, %pos)
+%pos = Call 36(J_SUBJ.off, J_SUBJ.len, %pos)
+%cur = Add %rec 24
+%pos = Call 37(%cur, %sl, %pos)
+%pos = Call 36(J_PRED.off, J_PRED.len, %pos)
+%cur = Add %cur %sl
+%pos = Call 37(%cur, %pl, %pos)
+%pos = Call 36(J_OBJ.off, J_OBJ.len, %pos)
+%cur = Add %cur %pl
+%pos = Call 37(%cur, %ol, %pos)
+%pos = Call 36(J_MEM_ID.off, J_MEM_ID.len, %pos)
+%pos = Call http_wire::tx_append_i64(%mid, %pos)
+$f50_has_vu = CmpGt %vl 0
+If $f50_has_vu
+  %pos = Call 36(J_VU_STR_E.off, J_VU_STR_E.len, %pos)
+  %cur = Add %cur %ol
+  %pos = Call 37(%cur, %vl, %pos)
+  %pos = Call 36(J_CLOSE_Q.off, J_CLOSE_Q.len, %pos)
+Else
+  %pos = Call 36(J_VU_NULL_E.off, J_VU_NULL_E.len, %pos)
+End
+End %pos
+
+# Func 51: nep_repo::init() -> 0
 Func nep_repo::init
 RegionNew u8x1 0 HIT_CAP
 Call sqlitx::init()
@@ -1171,7 +1492,7 @@ $fn15_t_50 = MaskNot $fn15_f46_ok2
 If $fn15_t_50
   Return %rc
 End
-%rc = Call 33(SQL_PRAGMAS.off, SQL_PRAGMAS.len)
+%rc = Call 34(SQL_PRAGMAS.off, SQL_PRAGMAS.len)
 $fn15_f46_ok3 = CmpEq %rc 0
 $fn15_t_51 = MaskNot $fn15_f46_ok3
 If $fn15_t_51
@@ -1179,25 +1500,25 @@ If $fn15_t_51
 End
 
 # Execute embedded idempotent DDL
-%rc = Call 33(SQL_DDL_1.off, SQL_DDL_1.len)
+%rc = Call 34(SQL_DDL_1.off, SQL_DDL_1.len)
 $fn15_f46_d1 = CmpEq %rc 0
 $fn15_t_52 = MaskNot $fn15_f46_d1
 If $fn15_t_52
   Return %rc
 End
-%rc = Call 33(SQL_DDL_2.off, SQL_DDL_2.len)
+%rc = Call 34(SQL_DDL_2.off, SQL_DDL_2.len)
 $fn15_f46_d2 = CmpEq %rc 0
 $fn15_t_53 = MaskNot $fn15_f46_d2
 If $fn15_t_53
   Return %rc
 End
-%rc = Call 33(SQL_DDL_3.off, SQL_DDL_3.len)
+%rc = Call 34(SQL_DDL_3.off, SQL_DDL_3.len)
 $fn15_f46_d3 = CmpEq %rc 0
 $fn15_t_54 = MaskNot $fn15_f46_d3
 If $fn15_t_54
   Return %rc
 End
-%rc = Call 33(SQL_DDL_4.off, SQL_DDL_4.len)
+%rc = Call 34(SQL_DDL_4.off, SQL_DDL_4.len)
 $fn15_f46_d4 = CmpEq %rc 0
 $fn15_t_55 = MaskNot $fn15_f46_d4
 If $fn15_t_55
@@ -1205,43 +1526,55 @@ If $fn15_t_55
 End
 
 # Prepare all 7 parameterized queries
-%rc = Call 34(Q_HOT_SUM.off, Q_HOT_SUM.len, STMT_HOT_SUMMARY)
+%rc = Call 35(Q_HOT_SUM.off, Q_HOT_SUM.len, STMT_HOT_SUMMARY)
 $fn15_f46_p1 = CmpEq %rc 0
 $fn15_t_56 = MaskNot $fn15_f46_p1
 If $fn15_t_56
   Return %rc
 End
-%rc = Call 34(Q_CORE_MEMS.off, Q_CORE_MEMS.len, STMT_CORE_MEMS)
+%rc = Call 35(Q_CORE_MEMS.off, Q_CORE_MEMS.len, STMT_CORE_MEMS)
 $fn15_f46_p2 = CmpEq %rc 0
 $fn15_t_57 = MaskNot $fn15_f46_p2
 If $fn15_t_57
   Return %rc
 End
-%rc = Call 34(Q_FTS_ACTIVE.off, Q_FTS_ACTIVE.len, STMT_FTS_ACTIVE)
+%rc = Call 35(Q_FTS_ACTIVE.off, Q_FTS_ACTIVE.len, STMT_FTS_ACTIVE)
 $fn15_f46_p3 = CmpEq %rc 0
 $fn15_t_58 = MaskNot $fn15_f46_p3
 If $fn15_t_58
   Return %rc
 End
-%rc = Call 34(Q_FTS_ALL.off, Q_FTS_ALL.len, STMT_FTS_ALL)
+%rc = Call 35(Q_FTS_ALL.off, Q_FTS_ALL.len, STMT_FTS_ALL)
 $fn15_f46_p4 = CmpEq %rc 0
 $fn15_t_59 = MaskNot $fn15_f46_p4
 If $fn15_t_59
   Return %rc
 End
-%rc = Call 34(Q_VEC_ACTIVE.off, Q_VEC_ACTIVE.len, STMT_VEC_ACTIVE)
+%rc = Call 35(Q_VEC_ACTIVE.off, Q_VEC_ACTIVE.len, STMT_VEC_ACTIVE)
 $fn15_f46_p5 = CmpEq %rc 0
 $fn15_t_60 = MaskNot $fn15_f46_p5
 If $fn15_t_60
   Return %rc
 End
-%rc = Call 34(Q_VEC_ALL.off, Q_VEC_ALL.len, STMT_VEC_ALL)
+%rc = Call 35(Q_VEC_ALL.off, Q_VEC_ALL.len, STMT_VEC_ALL)
 $fn15_f46_p6 = CmpEq %rc 0
 $fn15_t_61 = MaskNot $fn15_f46_p6
 If $fn15_t_61
   Return %rc
 End
-%rc = Call 34(Q_CANON_FTS.off, Q_CANON_FTS.len, STMT_CANON_FTS)
+%rc = Call 35(Q_CANON_FTS.off, Q_CANON_FTS.len, STMT_CANON_FTS)
+$fn15_f46_p7 = CmpEq %rc 0
+$fn15_t_61b = MaskNot $fn15_f46_p7
+If $fn15_t_61b
+  Return %rc
+End
+%rc = Call 35(Q_EDGES_ACTIVE.off, Q_EDGES_ACTIVE.len, STMT_EDGES_ACTIVE)
+$fn15_f46_p8 = CmpEq %rc 0
+$fn15_t_61c = MaskNot $fn15_f46_p8
+If $fn15_t_61c
+  Return %rc
+End
+%rc = Call 35(Q_EDGES_ALL.off, Q_EDGES_ALL.len, STMT_EDGES_ALL)
 End %rc
 
 # Func 47: nep_repo::close_db() -> rc
@@ -1264,7 +1597,7 @@ local %last_at = 8
 local %flen = 9
 local %vflen = 10
 
-%sum_len = Call 42(%ent_len)
+%sum_len = Call 43(%ent_len)
 $fn17_f48_esum = CmpLt %sum_len 0
 If $fn17_f48_esum
   Return -1
@@ -1275,7 +1608,7 @@ End
 %xpos = Call nep_guard::xml_append_raw_tag(0, %xpos)
 $fn17_f48_hsum = CmpGt %sum_len 0
 If $fn17_f48_hsum
-  Call 40(OFF_SUMMARY, %sum_len)
+  Call 41(OFF_SUMMARY, %sum_len)
   %xpos = Call nep_guard::xml_escape_append(0, %sum_len, %xpos)
   $fn17_f48_xbad_s = CmpLt %xpos 0
   If $fn17_f48_xbad_s
@@ -1290,16 +1623,16 @@ If $fn17_f48_xbad0
 End
 
 # Begin JSON body at srv.tx[TX_BODY_OFF..]
-%pos = Call 35(J_CTX_ENT.off, J_CTX_ENT.len, TX_BODY_OFF)
-%pos = Call 36(OFF_ENT, %ent_len, %pos)
-%pos = Call 35(J_HOT_SUM.off, J_HOT_SUM.len, %pos)
-%pos = Call 36(OFF_SUMMARY, %sum_len, %pos)
-%pos = Call 35(J_CORE_ARR.off, J_CORE_ARR.len, %pos)
+%pos = Call 36(J_CTX_ENT.off, J_CTX_ENT.len, TX_BODY_OFF)
+%pos = Call 37(OFF_ENT, %ent_len, %pos)
+%pos = Call 36(J_HOT_SUM.off, J_HOT_SUM.len, %pos)
+%pos = Call 37(OFF_SUMMARY, %sum_len, %pos)
+%pos = Call 36(J_CORE_ARR.off, J_CORE_ARR.len, %pos)
 
 # Query active core memories
 Call sqlitx::reset(STMT_CORE_MEMS)
 Call sqlitx::clear_bindings(STMT_CORE_MEMS)
-Call 38(OFF_ENT, %ent_len)
+Call 39(OFF_ENT, %ent_len)
 $fn17_f48_brc = Call sqlitx::bind_text(STMT_CORE_MEMS, 1, %ent_len)
 $fn17_f48_bok = CmpEq $fn17_f48_brc 0
 $fn17_t_62 = MaskNot $fn17_f48_bok
@@ -1319,32 +1652,32 @@ Block
     %acc = Call sqlitx::column_int64(STMT_CORE_MEMS, 3)
     %last_at = Call sqlitx::column_int64(STMT_CORE_MEMS, 4)
     $fn17_f48_fb = Call f64x1 sqlitx::column_double(STMT_CORE_MEMS, 5)
-    Call 43(STMT_CORE_MEMS, 0)
+    Call 44(STMT_CORE_MEMS, 0)
 
-    %flen = Call 32(OFF_LEN0)
-    %vflen = Call 32(OFF_LEN1)
+    %flen = Call 33(OFF_LEN0)
+    %vflen = Call 33(OFF_LEN1)
 
     $fn17_f48_gt0 = CmpGt %cnt 0
     If $fn17_f48_gt0
-      %pos = Call 35(J_COMMA.off, J_COMMA.len, %pos)
+      %pos = Call 36(J_COMMA.off, J_COMMA.len, %pos)
     End
-    %pos = Call 35(J_ID.off, J_ID.len, %pos)
+    %pos = Call 36(J_ID.off, J_ID.len, %pos)
     %pos = Call http_wire::tx_append_i64(%mid, %pos)
-    %pos = Call 35(J_FACT.off, J_FACT.len, %pos)
-    %pos = Call 36(0, %flen, %pos)
-    %pos = Call 35(J_TIER.off, J_TIER.len, %pos)
-    %pos = Call 35(T_CORE.off, T_CORE.len, %pos)
-    %pos = Call 35(J_ACC.off, J_ACC.len, %pos)
+    %pos = Call 36(J_FACT.off, J_FACT.len, %pos)
+    %pos = Call 37(0, %flen, %pos)
+    %pos = Call 36(J_TIER.off, J_TIER.len, %pos)
+    %pos = Call 36(T_CORE.off, T_CORE.len, %pos)
+    %pos = Call 36(J_ACC.off, J_ACC.len, %pos)
     %pos = Call http_wire::tx_append_i64(%acc, %pos)
-    %pos = Call 35(J_LAST.off, J_LAST.len, %pos)
+    %pos = Call 36(J_LAST.off, J_LAST.len, %pos)
     %pos = Call http_wire::tx_append_i64(%last_at, %pos)
-    %pos = Call 35(J_FB.off, J_FB.len, %pos)
+    %pos = Call 36(J_FB.off, J_FB.len, %pos)
     %pos = Call http_wire::tx_append_f64($fn17_f48_fb, %pos)
-    %pos = Call 35(J_VF.off, J_VF.len, %pos)
-    %pos = Call 36(OFF_VF, %vflen, %pos)
-    %pos = Call 35(J_CLOSE_Q.off, J_CLOSE_Q.len, %pos)
+    %pos = Call 36(J_VF.off, J_VF.len, %pos)
+    %pos = Call 37(OFF_VF, %vflen, %pos)
+    %pos = Call 36(J_CLOSE_Q.off, J_CLOSE_Q.len, %pos)
 
-    %xpos = Call 44(0, %xpos)
+    %xpos = Call 45(0, %xpos)
     $fn17_f48_xbad1 = CmpLt %xpos 0
     If $fn17_f48_xbad1
       Call sqlitx::reset(STMT_CORE_MEMS)
@@ -1373,9 +1706,9 @@ If $fn17_f48_xbad2
   Return -1
 End
 
-%pos = Call 35(J_XML_CTX.off, J_XML_CTX.len, %pos)
-%pos = Call 37(0, %xpos, %pos)
-%pos = Call 35(J_END_OBJ.off, J_END_OBJ.len, %pos)
+%pos = Call 36(J_XML_CTX.off, J_XML_CTX.len, %pos)
+%pos = Call 38(0, %xpos, %pos)
+%pos = Call 36(J_END_OBJ.off, J_END_OBJ.len, %pos)
 $fn17_f48_badp = CmpLt %pos TX_BODY_OFF
 If $fn17_f48_badp
   Return -1
@@ -1425,6 +1758,12 @@ local %vulen = 33
 local %id_off = 34
 local %sc_off = 35
 local %vec_ok = 36
+local %edge_cur = 38
+local %hit_ecnt = 39
+local %e_idx = 40
+local %e_rec = 41
+local %e_emitted = 42
+local %e_start = 43
 
 %q_dim = BitAnd %packed 65535
 $fn18_f49_sh = ShrU %packed 16
@@ -1439,7 +1778,7 @@ If $fn18_f49_tkhi
 End
 
 # 1. Normalize Vietnamese query via nep_vn::normalize and classify via nep_router::classify
-Call 40(OFF_QRY, %qry_len)
+Call 41(OFF_QRY, %qry_len)
 %norm_len = Call nep_vn::normalize(0, %qry_len, 0)
 $fn18_f49_nbad = CmpLt %norm_len 0
 If $fn18_f49_nbad
@@ -1471,10 +1810,10 @@ If $fn18_f49_ge2
 End
 
 # 2. Sanitize normalized tokens into safe FTS5 MATCH string
-%fts_q_len = Call 41(%norm_len, %is_quoted)
+%fts_q_len = Call 42(%norm_len, %is_quoted)
 
 # 3. Load Hot Entity Summary (O(1))
-%sum_len = Call 42(%ent_len)
+%sum_len = Call 43(%ent_len)
 $fn18_f49_es = CmpLt %sum_len 0
 If $fn18_f49_es
   Return -1
@@ -1495,9 +1834,9 @@ If $fn18_f49_has_fq
     Loop
       Call sqlitx::reset(%stmt)
       Call sqlitx::clear_bindings(%stmt)
-      Call 38(OFF_FTS_Q, %fts_q_len)
+      Call 39(OFF_FTS_Q, %fts_q_len)
       $fn18_f49_b1 = Call sqlitx::bind_text(%stmt, 1, %fts_q_len)
-      Call 38(OFF_ENT, %ent_len)
+      Call 39(OFF_ENT, %ent_len)
       $fn18_f49_b2 = Call sqlitx::bind_text(%stmt, 2, %ent_len)
       $fn18_t_68 = CmpEq $fn18_f49_b1 0
       $fn18_t_69 = CmpEq $fn18_f49_b2 0
@@ -1529,7 +1868,7 @@ If $fn18_f49_has_fq
             %is_sup = 0
           End
 
-          %tcode = Call 43(%stmt, %n_fts)
+          %tcode = Call 44(%stmt, %n_fts)
 
           %id_off = Mul %n_fts 8
           %sc_off = Mul %n_fts 4
@@ -1569,7 +1908,7 @@ If $fn18_f49_has_fq
       $fn18_f49_do_fb = MaskAnd $fn18_f49_need_fb0 $fn18_f49_need_fb1
       If $fn18_f49_do_fb
         %is_quoted = 0
-        %fts_q_len = Call 41(%norm_len, 0)
+        %fts_q_len = Call 42(%norm_len, 0)
         $fn18_f49_fb_ok = CmpGt %fts_q_len 0
         BrIf $fn18_f49_fb_ok 1
       End
@@ -1598,7 +1937,7 @@ If $fn18_f49_do_vec
     End
     Call sqlitx::reset(%stmt)
     Call sqlitx::clear_bindings(%stmt)
-    Call 38(OFF_ENT, %ent_len)
+    Call 39(OFF_ENT, %ent_len)
     $fn18_f49_bv = Call sqlitx::bind_text(%stmt, 1, %ent_len)
     $fn18_t_84 = CmpEq $fn18_f49_bv 0
     $fn18_t_85 = MaskNot $fn18_t_84
@@ -1682,7 +2021,7 @@ If $fn18_f49_do_vec
                 If $fn18_t_90
                   %is_sup = 0
                 End
-                %tcode = Call 43(%stmt, %n_total)
+                %tcode = Call 44(%stmt, %n_total)
                 %id_off = Mul %n_total 8
                 %sc_off = Mul %n_total 4
                 RegionStore i64x1 10 %id_off %mid
@@ -1757,7 +2096,7 @@ If $fn18_f49_do_vec
                   If $fn18_t_104
                     %is_sup = 0
                   End
-                  %tcode = Call 43(%stmt, %min_idx)
+                  %tcode = Call 44(%stmt, %min_idx)
                   %id_off = Mul %min_idx 8
                   %sc_off = Mul %min_idx 4
                   RegionStore i64x1 10 %id_off %mid
@@ -1804,6 +2143,112 @@ If $fn18_f49_has_cands
   End
   %actual_k = Call nep_scorer::compute_and_rank(%n_total, %now_sec, %top_k)
 End
+# Store actual_k at nep.top_k[1023] for async OP_BUMP_ACCESS dispatch
+RegionStore i64x1 12 TOPK_ACTUAL_K_IDX %actual_k
+
+# 6b. Query 1-hop memory_edges for each Top-K hit into nep.hit_text slots 74..127
+%edge_cur = OFF_EDGE_ARENA
+%stmt = STMT_EDGES_ACTIVE
+$fn18_e_tmp = CmpEq %route 2
+If $fn18_e_tmp
+  %stmt = STMT_EDGES_ALL
+End
+%i = 0
+Block
+  Loop
+    $fn18_e_lt = CmpLt %i %actual_k
+    $fn18_e_dn = MaskNot $fn18_e_lt
+    BrIf $fn18_e_dn 1
+    %cidx = RegionLoad i64x1 12 %i
+    %id_off = Mul %cidx 8
+    %mid = RegionLoad i64x1 10 %id_off
+
+    %e_start = %edge_cur
+    %hit_ecnt = 0
+
+    Call sqlitx::reset(%stmt)
+    Call sqlitx::clear_bindings(%stmt)
+    Call 39(OFF_ENT, %ent_len)
+    $fn18_eb1 = Call sqlitx::bind_text(%stmt, 1, %ent_len)
+    $fn18_eb2 = Call sqlitx::bind_int64(%stmt, 2, %mid)
+    $fn18_eb1ok = CmpEq $fn18_eb1 0
+    $fn18_eb2ok = CmpEq $fn18_eb2 0
+    $fn18_ebok = MaskAnd $fn18_eb1ok $fn18_eb2ok
+    If $fn18_ebok
+      Block
+        Loop
+          $fn18_ec_lt = CmpLt %hit_ecnt MAX_EDGES_PER_HIT
+          $fn18_ec_dn = MaskNot $fn18_ec_lt
+          BrIf $fn18_ec_dn 1
+          %rc = Call sqlitx::step(%stmt)
+          $fn18_erow = CmpEq %rc SQLITE_ROW
+          $fn18_estop = MaskNot $fn18_erow
+          BrIf $fn18_estop 1
+
+          # Ensure space for worst-case edge record (24 + 512*3 + 64 = 1624 B)
+          $fn18_e_need = Add %edge_cur 1624
+          $fn18_e_ovf = CmpGt $fn18_e_need HIT_CAP
+          If $fn18_e_ovf
+            Br 2
+          End
+
+          $fn18_eid = Call sqlitx::column_int64(%stmt, 0)
+          $fn18_emid = Call sqlitx::column_int64(%stmt, 4)
+          %e_rec = %edge_cur
+          $fn18_ew = Add %e_rec 24
+
+          $fn18_sn = Call sqlitx::column_text(%stmt, 1)
+          $fn18_sl = Call 40($fn18_ew, $fn18_sn, MAX_EDGE_STR)
+          $fn18_ew1 = Add $fn18_ew $fn18_sl
+
+          $fn18_pn = Call sqlitx::column_text(%stmt, 2)
+          $fn18_pl = Call 40($fn18_ew1, $fn18_pn, MAX_EDGE_STR)
+          $fn18_ew2 = Add $fn18_ew1 $fn18_pl
+
+          $fn18_on = Call sqlitx::column_text(%stmt, 3)
+          $fn18_ol = Call 40($fn18_ew2, $fn18_on, MAX_EDGE_STR)
+          $fn18_ew3 = Add $fn18_ew2 $fn18_ol
+
+          $fn18_evut = Call sqlitx::column_type(%stmt, 5)
+          $fn18_evun = CmpEq $fn18_evut SQLITE_NULL
+          $fn18_evunn = MaskNot $fn18_evun
+          %vulen = 0
+          If $fn18_evunn
+            $fn18_vn = Call sqlitx::column_text(%stmt, 5)
+            %vulen = Call 40($fn18_ew3, $fn18_vn, MAX_VU)
+          End
+          $fn18_ew4 = Add $fn18_ew3 %vulen
+
+          Call 46(%e_rec, $fn18_eid)
+          $fn18_em_off = Add %e_rec 8
+          Call 46($fn18_em_off, $fn18_emid)
+          $fn18_s16 = Add %e_rec 16
+          $fn18_s18 = Add %e_rec 18
+          $fn18_s20 = Add %e_rec 20
+          $fn18_s22 = Add %e_rec 22
+          Call 32($fn18_s16, $fn18_sl)
+          Call 32($fn18_s18, $fn18_pl)
+          Call 32($fn18_s20, $fn18_ol)
+          Call 32($fn18_s22, %vulen)
+
+          %edge_cur = $fn18_ew4
+          %hit_ecnt = Add %hit_ecnt 1
+          Br 0
+        End
+      End
+    End
+    Call sqlitx::reset(%stmt)
+
+    $fn18_idx_b = Mul %i 16
+    $fn18_idx_0 = Add OFF_EDGE_IDX $fn18_idx_b
+    $fn18_idx_1 = Add $fn18_idx_0 8
+    Call 46($fn18_idx_0, %e_start)
+    Call 46($fn18_idx_1, %hit_ecnt)
+
+    %i = Add %i 1
+    Br 0
+  End
+End
 
 # 7. Query canonical_docs_fts (up to 5 policies)
 %n_canon = 0
@@ -1811,7 +2256,7 @@ $fn18_f49_has_fq2 = CmpGt %fts_q_len 0
 If $fn18_f49_has_fq2
   Call sqlitx::reset(STMT_CANON_FTS)
   Call sqlitx::clear_bindings(STMT_CANON_FTS)
-  Call 38(OFF_FTS_Q, %fts_q_len)
+  Call 39(OFF_FTS_Q, %fts_q_len)
   $fn18_f49_bc = Call sqlitx::bind_text(STMT_CANON_FTS, 1, %fts_q_len)
   $fn18_t_115 = CmpEq $fn18_f49_bc 0
   If $fn18_t_115
@@ -1829,26 +2274,26 @@ If $fn18_f49_has_fq2
         %base = Mul $fn18_f49_cslot SLOT_SZ
 
         $fn18_f49_n0 = Call sqlitx::column_text(STMT_CANON_FTS, 0)
-        $fn18_f49_l0 = Call 39(%base, $fn18_f49_n0, 512)
+        $fn18_f49_l0 = Call 40(%base, $fn18_f49_n0, 512)
         $fn18_f49_n1 = Call sqlitx::column_text(STMT_CANON_FTS, 1)
         $fn18_t_119 = Add %base CANON_OFF_CAT
-        $fn18_f49_l1 = Call 39($fn18_t_119, $fn18_f49_n1, 512)
+        $fn18_f49_l1 = Call 40($fn18_t_119, $fn18_f49_n1, 512)
         $fn18_f49_n2 = Call sqlitx::column_text(STMT_CANON_FTS, 2)
         $fn18_t_120 = Add %base CANON_OFF_TITLE
-        $fn18_f49_l2_2 = Call 39($fn18_t_120, $fn18_f49_n2, 512)
+        $fn18_f49_l2_2 = Call 40($fn18_t_120, $fn18_f49_n2, 512)
         $fn18_f49_n3 = Call sqlitx::column_text(STMT_CANON_FTS, 3)
         $fn18_t_121 = Add %base CANON_OFF_BODY
-        $fn18_f49_l3 = Call 39($fn18_t_121, $fn18_f49_n3, CANON_MAX_BODY)
+        $fn18_f49_l3 = Call 40($fn18_t_121, $fn18_f49_n3, CANON_MAX_BODY)
         $fn18_f49_cbm = Call f64x1 sqlitx::column_double(STMT_CANON_FTS, 4)
 
         $fn18_t_122 = Add %base OFF_LEN0
-        Call 31($fn18_t_122, $fn18_f49_l0)
+        Call 32($fn18_t_122, $fn18_f49_l0)
         $fn18_t_123 = Add %base OFF_LEN1
-        Call 31($fn18_t_123, $fn18_f49_l1)
+        Call 32($fn18_t_123, $fn18_f49_l1)
         $fn18_t_124 = Add %base OFF_LEN2
-        Call 31($fn18_t_124, $fn18_f49_l2_2)
+        Call 32($fn18_t_124, $fn18_f49_l2_2)
         $fn18_t_125 = Add %base OFF_LEN3
-        Call 31($fn18_t_125, $fn18_f49_l3)
+        Call 32($fn18_t_125, $fn18_f49_l3)
         # Store canonical bm25 in nep.vec_scores[n_canon] (unused during output)
         RegionStore f64x1 9 %n_canon $fn18_f49_cbm
 
@@ -1865,7 +2310,7 @@ End
 %xpos = Call nep_guard::xml_append_raw_tag(0, %xpos)
 $fn18_f49_hsum = CmpGt %sum_len 0
 If $fn18_f49_hsum
-  Call 40(OFF_SUMMARY, %sum_len)
+  Call 41(OFF_SUMMARY, %sum_len)
   %xpos = Call nep_guard::xml_escape_append(0, %sum_len, %xpos)
   $fn18_f49_xbad_s = CmpLt %xpos 0
   If $fn18_f49_xbad_s
@@ -1896,10 +2341,32 @@ Block
     $fn18_f49_pk1 = BitOr %tslot $fn18_t_130
     $fn18_t_131 = Shl %is_sup 20
     $fn18_f49_pk2 = BitOr $fn18_f49_pk1 $fn18_t_131
-    %xpos = Call 44($fn18_f49_pk2, %xpos)
+    %xpos = Call 45($fn18_f49_pk2, %xpos)
     $fn18_f49_xbad1 = CmpLt %xpos 0
     If $fn18_f49_xbad1
       Return -1
+    End
+    # Emit escaped 1-hop edge lines for hit %i inside <relevant_facts>
+    $fn18_xidx_b = Mul %i 16
+    $fn18_xidx_0 = Add OFF_EDGE_IDX $fn18_xidx_b
+    $fn18_xidx_1 = Add $fn18_xidx_0 8
+    %e_rec = Call 47($fn18_xidx_0)
+    %hit_ecnt = Call 47($fn18_xidx_1)
+    %e_idx = 0
+    Block
+      Loop
+        $fn18_xe_lt = CmpLt %e_idx %hit_ecnt
+        $fn18_xe_dn = MaskNot $fn18_xe_lt
+        BrIf $fn18_xe_dn 1
+        %xpos = Call 49(%e_rec, %xpos)
+        $fn18_xe_bad = CmpLt %xpos 0
+        If $fn18_xe_bad
+          Return -1
+        End
+        %e_rec = Call 48(%e_rec)
+        %e_idx = Add %e_idx 1
+        Br 0
+      End
     End
     %i = Add %i 1
     Br 0
@@ -1924,16 +2391,16 @@ Block
     $fn18_f49_cslot_2 = Add CANON_BASE_SLOT %i
     %base = Mul $fn18_f49_cslot_2 SLOT_SZ
     $fn18_t_133 = Add %base OFF_LEN2
-    $fn18_f49_tlen = Call 32($fn18_t_133)
+    $fn18_f49_tlen = Call 33($fn18_t_133)
     $fn18_t_134 = Add %base OFF_LEN3
-    $fn18_f49_blen_2 = Call 32($fn18_t_134)
+    $fn18_f49_blen_2 = Call 33($fn18_t_134)
     %xpos = Call nep_guard::xml_append_raw_tag(7, %xpos)
     $fn18_f49_xbad3a = CmpLt %xpos 0
     If $fn18_f49_xbad3a
       Return -1
     End
     $fn18_t_135 = Add %base CANON_OFF_TITLE
-    Call 40($fn18_t_135, $fn18_f49_tlen)
+    Call 41($fn18_t_135, $fn18_f49_tlen)
     %xpos = Call nep_guard::xml_escape_append(0, $fn18_f49_tlen, %xpos)
     $fn18_f49_xbad3b = CmpLt %xpos 0
     If $fn18_f49_xbad3b
@@ -1945,7 +2412,7 @@ Block
       Return -1
     End
     $fn18_t_136 = Add %base CANON_OFF_BODY
-    Call 40($fn18_t_136, $fn18_f49_blen_2)
+    Call 41($fn18_t_136, $fn18_f49_blen_2)
     %xpos = Call nep_guard::xml_escape_append(0, $fn18_f49_blen_2, %xpos)
     $fn18_f49_xbad3d = CmpLt %xpos 0
     If $fn18_f49_xbad3d
@@ -1972,13 +2439,13 @@ If $fn18_f49_xbad4
 End
 
 # 9. Emit JSON response into srv.tx[TX_BODY_OFF..]
-%pos = Call 35(J_CTX_ENT.off, J_CTX_ENT.len, TX_BODY_OFF)
-%pos = Call 36(OFF_ENT, %ent_len, %pos)
-%pos = Call 35(J_ROUTE.off, J_ROUTE.len, %pos)
+%pos = Call 36(J_CTX_ENT.off, J_CTX_ENT.len, TX_BODY_OFF)
+%pos = Call 37(OFF_ENT, %ent_len, %pos)
+%pos = Call 36(J_ROUTE.off, J_ROUTE.len, %pos)
 %pos = Call http_wire::tx_append_i64(%route, %pos)
-%pos = Call 35(J_HOT_SUM2.off, J_HOT_SUM2.len, %pos)
-%pos = Call 36(OFF_SUMMARY, %sum_len, %pos)
-%pos = Call 35(J_HITS.off, J_HITS.len, %pos)
+%pos = Call 36(J_HOT_SUM2.off, J_HOT_SUM2.len, %pos)
+%pos = Call 37(OFF_SUMMARY, %sum_len, %pos)
+%pos = Call 36(J_HITS.off, J_HITS.len, %pos)
 
 %i = 0
 Block
@@ -1988,7 +2455,7 @@ Block
     BrIf $fn18_t_137 1
     $fn18_t_138 = CmpGt %i 0
     If $fn18_t_138
-      %pos = Call 35(J_COMMA.off, J_COMMA.len, %pos)
+      %pos = Call 36(J_COMMA.off, J_COMMA.len, %pos)
     End
     %cidx = RegionLoad i64x1 12 %i
     %id_off = Mul %cidx 8
@@ -2018,69 +2485,91 @@ Block
 
     %base = Mul %tslot SLOT_SZ
     $fn18_t_148 = Add %base OFF_LEN0
-    %flen = Call 32($fn18_t_148)
+    %flen = Call 33($fn18_t_148)
     $fn18_t_149 = Add %base OFF_LEN1
-    %vflen = Call 32($fn18_t_149)
+    %vflen = Call 33($fn18_t_149)
     $fn18_t_150 = Add %base OFF_LEN2
-    %vulen = Call 32($fn18_t_150)
+    %vulen = Call 33($fn18_t_150)
 
-    %pos = Call 35(J_ID.off, J_ID.len, %pos)
+    %pos = Call 36(J_ID.off, J_ID.len, %pos)
     %pos = Call http_wire::tx_append_i64(%mid, %pos)
-    %pos = Call 35(J_FACT.off, J_FACT.len, %pos)
-    %pos = Call 36(%base, %flen, %pos)
-    %pos = Call 35(J_TIER.off, J_TIER.len, %pos)
+    %pos = Call 36(J_FACT.off, J_FACT.len, %pos)
+    %pos = Call 37(%base, %flen, %pos)
+    %pos = Call 36(J_TIER.off, J_TIER.len, %pos)
     $fn18_t_151 = CmpEq %tcode 0
     If $fn18_t_151
-      %pos = Call 35(T_CORE.off, T_CORE.len, %pos)
+      %pos = Call 36(T_CORE.off, T_CORE.len, %pos)
     Else
       $fn18_t_152 = CmpEq %tcode 1
       If $fn18_t_152
-        %pos = Call 35(T_PREF.off, T_PREF.len, %pos)
+        %pos = Call 36(T_PREF.off, T_PREF.len, %pos)
       Else
         $fn18_t_153 = CmpEq %tcode 3
         If $fn18_t_153
-          %pos = Call 35(T_WORK.off, T_WORK.len, %pos)
+          %pos = Call 36(T_WORK.off, T_WORK.len, %pos)
         Else
-          %pos = Call 35(T_EPIS.off, T_EPIS.len, %pos)
+          %pos = Call 36(T_EPIS.off, T_EPIS.len, %pos)
         End
       End
     End
-    %pos = Call 35(J_VF_S.off, J_VF_S.len, %pos)
+    %pos = Call 36(J_VF_S.off, J_VF_S.len, %pos)
     $fn18_t_154 = Add %base OFF_VF
-    %pos = Call 36($fn18_t_154, %vflen, %pos)
+    %pos = Call 37($fn18_t_154, %vflen, %pos)
     $fn18_t_155 = CmpEq %is_sup 1
     If $fn18_t_155
-      %pos = Call 35(J_VU_STR.off, J_VU_STR.len, %pos)
+      %pos = Call 36(J_VU_STR.off, J_VU_STR.len, %pos)
       $fn18_t_156 = Add %base OFF_VU
-      %pos = Call 36($fn18_t_156, %vulen, %pos)
-      %pos = Call 35(J_QUOTE.off, J_QUOTE.len, %pos)
-      %pos = Call 35(J_SUP_T.off, J_SUP_T.len, %pos)
+      %pos = Call 37($fn18_t_156, %vulen, %pos)
+      %pos = Call 36(J_QUOTE.off, J_QUOTE.len, %pos)
+      %pos = Call 36(J_SUP_T.off, J_SUP_T.len, %pos)
     Else
-      %pos = Call 35(J_VU_NULL.off, J_VU_NULL.len, %pos)
-      %pos = Call 35(J_SUP_F.off, J_SUP_F.len, %pos)
+      %pos = Call 36(J_VU_NULL.off, J_VU_NULL.len, %pos)
+      %pos = Call 36(J_SUP_F.off, J_SUP_F.len, %pos)
     End
-    %pos = Call 35(J_FTS_R.off, J_FTS_R.len, %pos)
+    %pos = Call 36(J_FTS_R.off, J_FTS_R.len, %pos)
     %pos = Call http_wire::tx_append_i64($fn18_f49_fr, %pos)
-    %pos = Call 35(J_VEC_R.off, J_VEC_R.len, %pos)
+    %pos = Call 36(J_VEC_R.off, J_VEC_R.len, %pos)
     %pos = Call http_wire::tx_append_i64($fn18_f49_vr, %pos)
-    %pos = Call 35(J_COS.off, J_COS.len, %pos)
+    %pos = Call 36(J_COS.off, J_COS.len, %pos)
     %pos = Call http_wire::tx_append_f64($fn18_f49_cos_2, %pos)
-    %pos = Call 35(J_BM25.off, J_BM25.len, %pos)
+    %pos = Call 36(J_BM25.off, J_BM25.len, %pos)
     %pos = Call http_wire::tx_append_f64($fn18_f49_bm, %pos)
-    %pos = Call 35(J_FB.off, J_FB.len, %pos)
+    %pos = Call 36(J_FB.off, J_FB.len, %pos)
     %pos = Call http_wire::tx_append_f64($fn18_f49_fb_4, %pos)
-    %pos = Call 35(J_ACC_N.off, J_ACC_N.len, %pos)
+    %pos = Call 36(J_ACC_N.off, J_ACC_N.len, %pos)
     %pos = Call http_wire::tx_append_i64(%acc, %pos)
-    %pos = Call 35(J_FSCORE.off, J_FSCORE.len, %pos)
+    %pos = Call 36(J_FSCORE.off, J_FSCORE.len, %pos)
     %pos = Call http_wire::tx_append_f64($fn18_f49_fs, %pos)
-    %pos = Call 35(J_RBRACE.off, J_RBRACE.len, %pos)
+    %pos = Call 36(J_EDGES_FIELD.off, J_EDGES_FIELD.len, %pos)
+    $fn18_jidx_b = Mul %i 16
+    $fn18_jidx_0 = Add OFF_EDGE_IDX $fn18_jidx_b
+    $fn18_jidx_1 = Add $fn18_jidx_0 8
+    %e_rec = Call 47($fn18_jidx_0)
+    %hit_ecnt = Call 47($fn18_jidx_1)
+    %e_idx = 0
+    Block
+      Loop
+        $fn18_je_lt = CmpLt %e_idx %hit_ecnt
+        $fn18_je_dn = MaskNot $fn18_je_lt
+        BrIf $fn18_je_dn 1
+        $fn18_je_gt0 = CmpGt %e_idx 0
+        If $fn18_je_gt0
+          %pos = Call 36(J_COMMA.off, J_COMMA.len, %pos)
+        End
+        %pos = Call 50(%e_rec, %pos)
+        %e_rec = Call 48(%e_rec)
+        %e_idx = Add %e_idx 1
+        Br 0
+      End
+    End
+    %pos = Call 36(J_RBRACK_BRACE.off, J_RBRACK_BRACE.len, %pos)
 
     %i = Add %i 1
     Br 0
   End
 End
 
-%pos = Call 35(J_CANON.off, J_CANON.len, %pos)
+%pos = Call 36(J_CANON.off, J_CANON.len, %pos)
 %i = 0
 Block
   Loop
@@ -2089,44 +2578,80 @@ Block
     BrIf $fn18_t_157 1
     $fn18_t_158 = CmpGt %i 0
     If $fn18_t_158
-      %pos = Call 35(J_COMMA.off, J_COMMA.len, %pos)
+      %pos = Call 36(J_COMMA.off, J_COMMA.len, %pos)
     End
     $fn18_f49_cslot_3 = Add CANON_BASE_SLOT %i
     %base = Mul $fn18_f49_cslot_3 SLOT_SZ
     $fn18_t_159 = Add %base OFF_LEN0
-    $fn18_f49_l0_2 = Call 32($fn18_t_159)
+    $fn18_f49_l0_2 = Call 33($fn18_t_159)
     $fn18_t_160 = Add %base OFF_LEN1
-    $fn18_f49_l1_2 = Call 32($fn18_t_160)
+    $fn18_f49_l1_2 = Call 33($fn18_t_160)
     $fn18_t_161 = Add %base OFF_LEN2
-    $fn18_f49_l2_3 = Call 32($fn18_t_161)
+    $fn18_f49_l2_3 = Call 33($fn18_t_161)
     $fn18_t_162 = Add %base OFF_LEN3
-    $fn18_f49_l3_2 = Call 32($fn18_t_162)
+    $fn18_f49_l3_2 = Call 33($fn18_t_162)
     $fn18_f49_cbm_2 = RegionLoad f64x1 9 %i
 
-    %pos = Call 35(J_DOC_ID.off, J_DOC_ID.len, %pos)
-    %pos = Call 36(%base, $fn18_f49_l0_2, %pos)
-    %pos = Call 35(J_CAT.off, J_CAT.len, %pos)
+    %pos = Call 36(J_DOC_ID.off, J_DOC_ID.len, %pos)
+    %pos = Call 37(%base, $fn18_f49_l0_2, %pos)
+    %pos = Call 36(J_CAT.off, J_CAT.len, %pos)
     $fn18_t_163 = Add %base CANON_OFF_CAT
-    %pos = Call 36($fn18_t_163, $fn18_f49_l1_2, %pos)
-    %pos = Call 35(J_TITLE.off, J_TITLE.len, %pos)
+    %pos = Call 37($fn18_t_163, $fn18_f49_l1_2, %pos)
+    %pos = Call 36(J_TITLE.off, J_TITLE.len, %pos)
     $fn18_t_164 = Add %base CANON_OFF_TITLE
-    %pos = Call 36($fn18_t_164, $fn18_f49_l2_3, %pos)
-    %pos = Call 35(J_CONTENT.off, J_CONTENT.len, %pos)
+    %pos = Call 37($fn18_t_164, $fn18_f49_l2_3, %pos)
+    %pos = Call 36(J_CONTENT.off, J_CONTENT.len, %pos)
     $fn18_t_165 = Add %base CANON_OFF_BODY
-    %pos = Call 36($fn18_t_165, $fn18_f49_l3_2, %pos)
-    %pos = Call 35(J_QUOTE.off, J_QUOTE.len, %pos)
-    %pos = Call 35(J_BM25.off, J_BM25.len, %pos)
+    %pos = Call 37($fn18_t_165, $fn18_f49_l3_2, %pos)
+    %pos = Call 36(J_QUOTE.off, J_QUOTE.len, %pos)
+    %pos = Call 36(J_BM25.off, J_BM25.len, %pos)
     %pos = Call http_wire::tx_append_f64($fn18_f49_cbm_2, %pos)
-    %pos = Call 35(J_RBRACE.off, J_RBRACE.len, %pos)
+    %pos = Call 36(J_RBRACE.off, J_RBRACE.len, %pos)
 
     %i = Add %i 1
     Br 0
   End
 End
 
-%pos = Call 35(J_XML_CTX.off, J_XML_CTX.len, %pos)
-%pos = Call 37(0, %xpos, %pos)
-%pos = Call 35(J_END_OBJ.off, J_END_OBJ.len, %pos)
+# Top-level 1-hop edges array across all Top-K hits
+%pos = Call 36(J_TOP_EDGES.off, J_TOP_EDGES.len, %pos)
+%e_emitted = 0
+%i = 0
+Block
+  Loop
+    $fn18_te_lt = CmpLt %i %actual_k
+    $fn18_te_dn = MaskNot $fn18_te_lt
+    BrIf $fn18_te_dn 1
+    $fn18_tidx_b = Mul %i 16
+    $fn18_tidx_0 = Add OFF_EDGE_IDX $fn18_tidx_b
+    $fn18_tidx_1 = Add $fn18_tidx_0 8
+    %e_rec = Call 47($fn18_tidx_0)
+    %hit_ecnt = Call 47($fn18_tidx_1)
+    %e_idx = 0
+    Block
+      Loop
+        $fn18_te2_lt = CmpLt %e_idx %hit_ecnt
+        $fn18_te2_dn = MaskNot $fn18_te2_lt
+        BrIf $fn18_te2_dn 1
+        $fn18_te_gt0 = CmpGt %e_emitted 0
+        If $fn18_te_gt0
+          %pos = Call 36(J_COMMA.off, J_COMMA.len, %pos)
+        End
+        %pos = Call 50(%e_rec, %pos)
+        %e_rec = Call 48(%e_rec)
+        %e_emitted = Add %e_emitted 1
+        %e_idx = Add %e_idx 1
+        Br 0
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%pos = Call 36(J_XML_CTX.off, J_XML_CTX.len, %pos)
+%pos = Call 38(0, %xpos, %pos)
+%pos = Call 36(J_END_OBJ.off, J_END_OBJ.len, %pos)
 $fn18_f49_badp = CmpLt %pos TX_BODY_OFF
 If $fn18_f49_badp
   Return -1

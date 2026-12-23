@@ -1,0 +1,2167 @@
+# NEP Wave 2: Bi-Temporal Atomic Memory Writer (SQLite WAL + FTS5)
+# Capability: cap FFI|DIVERGE (1 new region: nep.bt_buf, Plain lo=0, TaskSpawn worker_safe=true compatible)
+#
+# Declares ZERO own FFI imports; delegates exclusively to worker-safe sqlitx::*
+# and CAP_NONE modules (vietnamese, guardrails, scorer, time_iso).
+# NEVER writes to canonical_docs (Tier 1 is strictly READ-ONLY).
+#
+# nep.bt_buf layout (slot 0, u8:plain, 1 MiB):
+#   [0..524288)       : Input command payload (< 524288 B)
+#   [524288..524312)  : Output header (3 x i64 LE: http_status, err_code, out_len)
+#   [524312..1040000) : Output op payload
+#   [1048000..1048576): Internal scratch for normalized 20-byte UTC timestamps
+
+cap FFI|DIVERGE
+default fg=1 pol=simd
+
+const BT_CAP = 1048576
+const BT_IN_MAX = 524288
+const BT_OUT_OFF = 524288
+const BT_PAY_OFF = 524312
+const BT_TMP_REF = 1048000
+const BT_TMP_VF = 1048064
+const BT_TMP_VU = 1048128
+
+const SQLITE_ROW = 100
+const SQLITE_DONE = 101
+
+const ERR_OK = 0
+const ERR_DB = 5
+const ERR_PII = 7
+const ERR_TS = 9
+const ERR_TIER = 10
+const ERR_ACTION = 11
+const ERR_FEEDBACK = 12
+const ERR_MEM_ID = 13
+const ERR_FACTS = 14
+const ERR_EDGES = 15
+const ERR_NOT_FOUND = 16
+
+const STMT_INS_EPISODE = 1
+const STMT_LAST_ROWID = 2
+const STMT_INS_MEMORY = 3
+const STMT_SUPERSEDE_MEM = 4
+const STMT_INV_EDGES = 5
+const STMT_INS_EDGE = 6
+const STMT_UPSERT_SUMMARY = 7
+const STMT_SEL_FB = 8
+const STMT_UPD_FB = 9
+const STMT_INV_MEM = 10
+const STMT_BUMP_ACCESS = 11
+
+# 1 exported region (exact frozen ABI)
+export region nep.bt_buf 0
+
+# 9 imported regions (exact frozen ABI)
+import region sqlitx.handles 1
+import region sqlitx.sql 2
+import region sqlitx.buf 3
+import region sqlitx.null 4
+import region nep.scratch_a 5
+import region nep.scratch_b 6
+import region time_iso.src 7
+import region time_iso.out 8
+import region time_iso.meta 9
+
+# Imported functions (0..25)
+import func sqlitx::init 0
+import func sqlitx::open 1
+import func sqlitx::close 2
+import func sqlitx::exec 3
+import func sqlitx::wal_enable 4
+import func sqlitx::busy_timeout 5
+import func sqlitx::prepare 6
+import func sqlitx::bind_text 7
+import func sqlitx::bind_blob 8
+import func sqlitx::bind_int64 9
+import func sqlitx::bind_double 10
+import func sqlitx::bind_null 11
+import func sqlitx::step 12
+import func sqlitx::reset 13
+import func sqlitx::clear_bindings 14
+import func sqlitx::column_int64 15
+import func sqlitx::column_double 16
+import func sqlitx::changes 17
+import func nep_vn::init 18
+import func nep_vn::normalize 19
+import func nep_guard::scan_pii 20
+import func nep_scorer::ema_update 21
+import func time_iso::init 22
+import func time_iso::format_sec 23
+import func time_iso::parse 24
+import func time_iso::parsed_sec 25
+
+# Exported functions (40..47)
+export func nep_bitemp::init 40
+export func nep_bitemp::open_db 41
+export func nep_bitemp::close_db 42
+export func nep_bitemp::normalize_iso 43
+export func nep_bitemp::exec_ingest 44
+export func nep_bitemp::exec_feedback 45
+export func nep_bitemp::exec_invalidate 46
+export func nep_bitemp::exec_bump_access 47
+
+data seg 0 {
+  SQL_PRAGMAS = "PRAGMA temp_store=MEMORY;PRAGMA mmap_size=268435456;PRAGMA cache_size=-64000;"
+  SQL_DDL_1 = "CREATE TABLE IF NOT EXISTS entity_summaries(entity_id TEXT PRIMARY KEY,entity_type TEXT NOT NULL DEFAULT 'customer',summary_text TEXT NOT NULL DEFAULT '',last_summarized_memory_id INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS episodes(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_id TEXT NOT NULL,session_id TEXT NOT NULL,source_type TEXT NOT NULL DEFAULT 'chat',raw_content TEXT NOT NULL,reference_time TEXT NOT NULL,created_at INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS idx_episodes_entity_session ON episodes(entity_id,session_id,created_at DESC);"
+  SQL_DDL_2 = "CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_id TEXT NOT NULL,fact_text TEXT NOT NULL,fact_normalized TEXT NOT NULL,tier TEXT NOT NULL DEFAULT 'episodic' CHECK(tier IN('core','preference','episodic','working')),access_count INTEGER NOT NULL DEFAULT 1,last_accessed_at INTEGER NOT NULL,feedback_weight REAL NOT NULL DEFAULT 0.5 CHECK(feedback_weight>=0.0 AND feedback_weight<=1.0),created_at INTEGER NOT NULL,valid_from TEXT NOT NULL,valid_until TEXT DEFAULT NULL,superseded_by INTEGER DEFAULT NULL REFERENCES memories(id),source_episode_id INTEGER DEFAULT NULL REFERENCES episodes(id),embedding BLOB DEFAULT NULL,embedding_model TEXT DEFAULT NULL);CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(entity_id,valid_until,tier);CREATE INDEX IF NOT EXISTS idx_memories_superseded ON memories(superseded_by) WHERE superseded_by IS NOT NULL;"
+  SQL_DDL_3 = "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(fact_text,fact_normalized,entity_id UNINDEXED,content='memories',content_rowid='id',tokenize='unicode61 remove_diacritics 2',prefix='2 3');CREATE TRIGGER IF NOT EXISTS trg_memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid,fact_text,fact_normalized,entity_id) VALUES(new.id,new.fact_text,new.fact_normalized,new.entity_id);END;CREATE TRIGGER IF NOT EXISTS trg_memories_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts,rowid,fact_text,fact_normalized,entity_id) VALUES('delete',old.id,old.fact_text,old.fact_normalized,old.entity_id);END;CREATE TRIGGER IF NOT EXISTS trg_memories_au AFTER UPDATE OF fact_text,fact_normalized ON memories BEGIN INSERT INTO memories_fts(memories_fts,rowid,fact_text,fact_normalized,entity_id) VALUES('delete',old.id,old.fact_text,old.fact_normalized,old.entity_id);INSERT INTO memories_fts(rowid,fact_text,fact_normalized,entity_id) VALUES(new.id,new.fact_text,new.fact_normalized,new.entity_id);END;"
+  SQL_DDL_4 = "CREATE TABLE IF NOT EXISTS memory_edges(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_id TEXT NOT NULL,subject_name TEXT NOT NULL,predicate TEXT NOT NULL,object_name TEXT NOT NULL,memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,valid_until TEXT DEFAULT NULL);CREATE INDEX IF NOT EXISTS idx_edges_lookup ON memory_edges(entity_id,subject_name,valid_until);CREATE INDEX IF NOT EXISTS idx_edges_reverse ON memory_edges(entity_id,object_name,valid_until);CREATE TABLE IF NOT EXISTS canonical_docs(doc_id TEXT PRIMARY KEY,category TEXT NOT NULL,title TEXT NOT NULL,content TEXT NOT NULL,content_normalized TEXT NOT NULL,file_hash TEXT NOT NULL,embedding BLOB DEFAULT NULL,updated_at INTEGER NOT NULL);CREATE VIRTUAL TABLE IF NOT EXISTS canonical_docs_fts USING fts5(title,content,content_normalized,category UNINDEXED,content='canonical_docs',content_rowid='rowid',tokenize='unicode61 remove_diacritics 2');CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_ai AFTER INSERT ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(rowid,title,content,content_normalized,category) VALUES(new.rowid,new.title,new.content,new.content_normalized,new.category);END;CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_ad AFTER DELETE ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(canonical_docs_fts,rowid,title,content,content_normalized,category) VALUES('delete',old.rowid,old.title,old.content,old.content_normalized,old.category);END;CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_au AFTER UPDATE OF title,content,content_normalized ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(canonical_docs_fts,rowid,title,content,content_normalized,category) VALUES('delete',old.rowid,old.title,old.content,old.content_normalized,old.category);INSERT INTO canonical_docs_fts(rowid,title,content,content_normalized,category) VALUES(new.rowid,new.title,new.content,new.content_normalized,new.category);END;"
+  SQL_BEGIN = "BEGIN IMMEDIATE"
+  SQL_COMMIT = "COMMIT"
+  SQL_ROLLBACK = "ROLLBACK"
+  Q_INS_EPISODE = "INSERT INTO episodes(entity_id,session_id,source_type,raw_content,reference_time,created_at) VALUES(?1,?2,?3,?4,?5,?6)"
+  Q_LAST_ROWID = "SELECT last_insert_rowid()"
+  Q_INS_MEMORY = "INSERT INTO memories(entity_id,fact_text,fact_normalized,tier,access_count,last_accessed_at,feedback_weight,created_at,valid_from,valid_until,superseded_by,source_episode_id,embedding,embedding_model) VALUES(?1,?2,?3,?4,1,?5,0.5,?6,?7,NULL,NULL,?8,?9,?10)"
+  Q_SUPERSEDE_MEM = "UPDATE memories SET valid_until=?1,superseded_by=?2 WHERE id=?3 AND entity_id=?4 AND valid_until IS NULL"
+  Q_INV_EDGES = "UPDATE memory_edges SET valid_until=?1 WHERE memory_id=?2 AND entity_id=?3 AND valid_until IS NULL"
+  Q_INS_EDGE = "INSERT INTO memory_edges(entity_id,subject_name,predicate,object_name,memory_id,valid_until) VALUES(?1,?2,?3,?4,?5,NULL)"
+  Q_UPSERT_SUMMARY = "INSERT INTO entity_summaries(entity_id,entity_type,summary_text,last_summarized_memory_id,updated_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(entity_id) DO UPDATE SET entity_type=excluded.entity_type,summary_text=excluded.summary_text,last_summarized_memory_id=CASE WHEN excluded.last_summarized_memory_id>0 THEN excluded.last_summarized_memory_id ELSE entity_summaries.last_summarized_memory_id END,updated_at=excluded.updated_at"
+  Q_SEL_FB = "SELECT feedback_weight FROM memories WHERE id=?1 AND entity_id=?2"
+  Q_UPD_FB = "UPDATE memories SET feedback_weight=?1 WHERE id=?2 AND entity_id=?3"
+  Q_INV_MEM = "UPDATE memories SET valid_until=?1 WHERE id=?2 AND entity_id=?3 AND valid_until IS NULL"
+  Q_BUMP_ACCESS = "UPDATE memories SET access_count=access_count+1,last_accessed_at=?1 WHERE id=?2 AND entity_id=?3"
+  ISO_MIDNIGHT_SUFFIX = "T00:00:00Z"
+  DEF_SESSION = "default"
+  DEF_SOURCE = "chat"
+  DEF_ENT_TYPE = "customer"
+  TIER_CORE = "core"
+  TIER_PREF = "preference"
+  TIER_EPIS = "episodic"
+  TIER_WORK = "working"
+}
+
+# Region declarations (all Plain lo=0)
+proof auto rule=region_decl target=0 lo=0 hi=BT_CAP witness=u8:plain
+proof auto rule=region_decl target=1 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=2 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=3 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=16 witness=u8:plain
+proof auto rule=region_decl target=5 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=6 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=7 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=8 lo=0 hi=64 witness=u8:plain
+proof auto rule=region_decl target=9 lo=0 hi=16 witness=i64:plain
+
+# Imported function signatures (0..25)
+proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=2 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=3 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=4 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=5 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=6 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=7 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=8 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=9 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=10 lo=3 hi=i64,i64,f64 witness=i64
+proof auto rule=func_sig target=11 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=12 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=13 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=14 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=15 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=16 lo=2 hi=i64,i64 witness=f64
+proof auto rule=func_sig target=17 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=18 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=19 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=20 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=21 lo=3 hi=f64,f64,i64 witness=f64
+proof auto rule=func_sig target=22 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=23 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=24 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=25 lo=0 hi=0 witness=i64
+
+# Local helper signatures (26..39)
+proof auto rule=func_sig target=26 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=27 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=28 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=29 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=30 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=31 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=32 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=33 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=34 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=35 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=36 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=37 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=38 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=39 lo=2 hi=i64,i64 witness=i64
+
+# Exported function signatures (40..47)
+proof auto rule=func_sig target=nep_bitemp::init lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_bitemp::open_db lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_bitemp::close_db lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_bitemp::normalize_iso lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_bitemp::exec_ingest lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_bitemp::exec_feedback lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_bitemp::exec_invalidate lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_bitemp::exec_bump_access lo=1 hi=i64 witness=i64
+
+# Imported function region effects (exact match with exporters)
+func_region_effect func=0 slots=1..=4 pre=owned post=owned
+func_region_effect func=1 slots=1,2,4 pre=owned post=owned
+func_region_effect func=2 slot=1 pre=owned post=owned
+func_region_effect func=3 slots=1,2,4 pre=owned post=owned
+func_region_effect func=4 slots=1,2,4 pre=owned post=owned
+func_region_effect func=5 slot=1 pre=owned post=owned
+func_region_effect func=6 slots=1,2,4 pre=owned post=owned
+func_region_effect func=7 slots=1,3 pre=owned post=owned
+func_region_effect func=8 slots=1,3 pre=owned post=owned
+func_region_effect func=9 slot=1 pre=owned post=owned
+func_region_effect func=10 slot=1 pre=owned post=owned
+func_region_effect func=11 slot=1 pre=owned post=owned
+func_region_effect func=12 slot=1 pre=owned post=owned
+func_region_effect func=13 slot=1 pre=owned post=owned
+func_region_effect func=14 slot=1 pre=owned post=owned
+func_region_effect func=15 slot=1 pre=owned post=owned
+func_region_effect func=16 slot=1 pre=owned post=owned
+func_region_effect func=17 slot=1 pre=owned post=owned
+func_region_effect func=18 slots=5,6 pre=owned post=owned
+func_region_effect func=19 slots=5,6 pre=owned post=owned
+func_region_effect func=20 slot=5 pre=owned post=owned
+func_region_effect func=21 slot=none pre=owned post=owned
+func_region_effect func=22 slots=7..=9 pre=owned post=owned
+func_region_effect func=23 slots=7..=9 pre=owned post=owned
+func_region_effect func=24 slots=7..=9 pre=owned post=owned
+func_region_effect func=25 slot=9 pre=owned post=owned
+
+# Local helper region effects (26..39)
+func_region_effect func=26 slot=0 pre=owned post=owned
+func_region_effect func=27 slot=0 pre=owned post=owned
+func_region_effect func=28 slot=0 pre=owned post=owned
+func_region_effect func=29 slot=0 pre=owned post=owned
+func_region_effect func=30 slot=0 pre=owned post=owned
+func_region_effect func=31 slot=0 pre=owned post=owned
+func_region_effect func=32 slots=1,2,4 pre=owned post=owned
+func_region_effect func=33 slots=1,2,4 pre=owned post=owned
+func_region_effect func=34 slots=0,1,3 pre=owned post=owned
+func_region_effect func=35 slots=0,1,3 pre=owned post=owned
+func_region_effect func=36 slots=1,3 pre=owned post=owned
+func_region_effect func=37 slots=1,3,6 pre=owned post=owned
+func_region_effect func=38 slot=1 pre=owned post=owned
+func_region_effect func=39 slots=0,5 pre=owned post=owned
+
+# Exported function region effects (exact frozen ABI)
+func_region_effect func=nep_bitemp::init slots=0..=9 pre=owned post=owned
+func_region_effect func=nep_bitemp::open_db slots=0..=4 pre=owned post=owned
+func_region_effect func=nep_bitemp::close_db slot=1 pre=owned post=owned
+func_region_effect func=nep_bitemp::normalize_iso slots=0,7,8,9 pre=owned post=owned
+func_region_effect func=nep_bitemp::exec_ingest slots=0..=9 pre=owned post=owned
+func_region_effect func=nep_bitemp::exec_feedback slots=0..=4 pre=owned post=owned
+func_region_effect func=nep_bitemp::exec_invalidate slots=0..=4,7..=9 pre=owned post=owned
+func_region_effect func=nep_bitemp::exec_bump_access slots=0..=4 pre=owned post=owned
+
+# ============================================================================
+# Local Helpers (26..39)
+# ============================================================================
+
+# Func 26: load_u16_bt(off) -> i64 (u16 LE)
+Func 26
+local %off = 0
+$h26_p1 = Add %off 1
+$h26_b0 = RegionLoad u8x1 0 %off
+$h26_b1 = RegionLoad u8x1 0 $h26_p1
+$h26_v0 = Cast $h26_b0
+$h26_v1 = Cast $h26_b1
+$h26_s1 = Shl $h26_v1 8
+$h26_r = BitOr $h26_v0 $h26_s1
+End $h26_r
+
+# Func 27: load_u32_bt(off) -> i64 (u32 LE)
+Func 27
+local %off = 0
+$h27_p1 = Add %off 1
+$h27_p2 = Add %off 2
+$h27_p3 = Add %off 3
+$h27_b0 = RegionLoad u8x1 0 %off
+$h27_b1 = RegionLoad u8x1 0 $h27_p1
+$h27_b2 = RegionLoad u8x1 0 $h27_p2
+$h27_b3 = RegionLoad u8x1 0 $h27_p3
+$h27_v0 = Cast $h27_b0
+$h27_v1 = Cast $h27_b1
+$h27_v2 = Cast $h27_b2
+$h27_v3 = Cast $h27_b3
+$h27_s1 = Shl $h27_v1 8
+$h27_s2 = Shl $h27_v2 16
+$h27_s3 = Shl $h27_v3 24
+$h27_a = BitOr $h27_v0 $h27_s1
+$h27_b = BitOr $h27_s2 $h27_s3
+$h27_r = BitOr $h27_a $h27_b
+End $h27_r
+
+# Func 28: load_i64_bt(off) -> i64 (i64 LE)
+Func 28
+local %off = 0
+local %i = 1
+local %acc = 2
+%acc = 0
+%i = 0
+Block
+  Loop
+    $h28_lt = CmpLt %i 8
+    $h28_dn = MaskNot $h28_lt
+    BrIf $h28_dn 1
+    $h28_p = Add %off %i
+    $h28_b = RegionLoad u8x1 0 $h28_p
+    $h28_v = Cast $h28_b
+    $h28_sh = Mul %i 8
+    $h28_s = Shl $h28_v $h28_sh
+    %acc = BitOr %acc $h28_s
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %acc
+
+# Func 29: store_u32_bt(off, val) -> 0 (u32 LE)
+Func 29
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $h29_lt = CmpLt %i 4
+    $h29_dn = MaskNot $h29_lt
+    BrIf $h29_dn 1
+    $h29_sh = Mul %i 8
+    $h29_v = ShrU %val $h29_sh
+    $h29_m = BitAnd $h29_v 255
+    $h29_b = Cast u8x1 $h29_m
+    $h29_p = Add %off %i
+    RegionStore u8x1 0 $h29_p $h29_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 30: store_i64_bt(off, val) -> 0 (i64 LE)
+Func 30
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $h30_lt = CmpLt %i 8
+    $h30_dn = MaskNot $h30_lt
+    BrIf $h30_dn 1
+    $h30_sh = Mul %i 8
+    $h30_v = ShrU %val $h30_sh
+    $h30_m = BitAnd $h30_v 255
+    $h30_b = Cast u8x1 $h30_m
+    $h30_p = Add %off %i
+    RegionStore u8x1 0 $h30_p $h30_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 31: write_hdr(status, err_code, out_len) -> 0
+Func 31
+local %status = 0
+local %err_code = 1
+local %out_len = 2
+Call 30(BT_OUT_OFF, %status)
+$h31_o1 = Add BT_OUT_OFF 8
+Call 30($h31_o1, %err_code)
+$h31_o2 = Add BT_OUT_OFF 16
+Call 30($h31_o2, %out_len)
+End 0
+
+# Func 32: exec_seg(seg_off, seg_len) -> rc
+Func 32
+local %soff = 0
+local %slen = 1
+local %i = 2
+$h32_cur = RegionLen 2
+$h32_need = Add %slen 16
+$h32_sm = CmpLt $h32_cur $h32_need
+If $h32_sm
+  $h32_d = Sub $h32_need $h32_cur
+  RegionGrow 2 $h32_d
+End
+%i = 0
+Block
+  Loop
+    $h32_lt = CmpLt %i %slen
+    $h32_dn = MaskNot $h32_lt
+    BrIf $h32_dn 1
+    $h32_sp = Add %soff %i
+    $h32_b = ConstDataLoad u8x1 0 $h32_sp
+    RegionStore u8x1 2 %i $h32_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h32_rc = Call sqlitx::exec(%slen)
+End $h32_rc
+
+# Func 33: prepare_seg(seg_off, seg_len, stmt_slot) -> rc
+Func 33
+local %soff = 0
+local %slen = 1
+local %slot = 2
+local %i = 3
+$h33_cur = RegionLen 2
+$h33_need = Add %slen 16
+$h33_sm = CmpLt $h33_cur $h33_need
+If $h33_sm
+  $h33_d = Sub $h33_need $h33_cur
+  RegionGrow 2 $h33_d
+End
+%i = 0
+Block
+  Loop
+    $h33_lt = CmpLt %i %slen
+    $h33_dn = MaskNot $h33_lt
+    BrIf $h33_dn 1
+    $h33_sp = Add %soff %i
+    $h33_b = ConstDataLoad u8x1 0 $h33_sp
+    RegionStore u8x1 2 %i $h33_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h33_rc = Call sqlitx::prepare(%slen, %slot)
+End $h33_rc
+
+# Func 34: bind_text_bt(stmt, idx, bt_off, len) -> rc
+Func 34
+local %stmt = 0
+local %idx = 1
+local %boff = 2
+local %blen = 3
+local %i = 4
+$h34_cur = RegionLen 3
+$h34_sm = CmpLt $h34_cur %blen
+If $h34_sm
+  $h34_d = Sub %blen $h34_cur
+  RegionGrow 3 $h34_d
+End
+%i = 0
+Block
+  Loop
+    $h34_lt = CmpLt %i %blen
+    $h34_dn = MaskNot $h34_lt
+    BrIf $h34_dn 1
+    $h34_sp = Add %boff %i
+    $h34_b = RegionLoad u8x1 0 $h34_sp
+    RegionStore u8x1 3 %i $h34_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h34_rc = Call sqlitx::bind_text(%stmt, %idx, %blen)
+End $h34_rc
+
+# Func 35: bind_blob_bt(stmt, idx, bt_off, len) -> rc
+Func 35
+local %stmt = 0
+local %idx = 1
+local %boff = 2
+local %blen = 3
+local %i = 4
+$h35_cur = RegionLen 3
+$h35_sm = CmpLt $h35_cur %blen
+If $h35_sm
+  $h35_d = Sub %blen $h35_cur
+  RegionGrow 3 $h35_d
+End
+%i = 0
+Block
+  Loop
+    $h35_lt = CmpLt %i %blen
+    $h35_dn = MaskNot $h35_lt
+    BrIf $h35_dn 1
+    $h35_sp = Add %boff %i
+    $h35_b = RegionLoad u8x1 0 $h35_sp
+    RegionStore u8x1 3 %i $h35_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h35_rc = Call sqlitx::bind_blob(%stmt, %idx, %blen)
+End $h35_rc
+
+# Func 36: bind_text_seg(stmt, idx, seg_off, seg_len) -> rc
+Func 36
+local %stmt = 0
+local %idx = 1
+local %soff = 2
+local %slen = 3
+local %i = 4
+$h36_cur = RegionLen 3
+$h36_sm = CmpLt $h36_cur %slen
+If $h36_sm
+  $h36_d = Sub %slen $h36_cur
+  RegionGrow 3 $h36_d
+End
+%i = 0
+Block
+  Loop
+    $h36_lt = CmpLt %i %slen
+    $h36_dn = MaskNot $h36_lt
+    BrIf $h36_dn 1
+    $h36_sp = Add %soff %i
+    $h36_b = ConstDataLoad u8x1 0 $h36_sp
+    RegionStore u8x1 3 %i $h36_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h36_rc = Call sqlitx::bind_text(%stmt, %idx, %slen)
+End $h36_rc
+
+# Func 37: bind_text_sb(stmt, idx, sb_off, len) -> rc
+# Copies nep.scratch_b[sb_off..sb_off+len] into sqlitx.buf and binds as TEXT.
+Func 37
+local %stmt = 0
+local %idx = 1
+local %sboff = 2
+local %sblen = 3
+local %i = 4
+$h37_cur = RegionLen 3
+$h37_sm = CmpLt $h37_cur %sblen
+If $h37_sm
+  $h37_d = Sub %sblen $h37_cur
+  RegionGrow 3 $h37_d
+End
+%i = 0
+Block
+  Loop
+    $h37_lt = CmpLt %i %sblen
+    $h37_dn = MaskNot $h37_lt
+    BrIf $h37_dn 1
+    $h37_sp = Add %sboff %i
+    $h37_b = RegionLoad u8x1 6 $h37_sp
+    RegionStore u8x1 3 %i $h37_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h37_rc = Call sqlitx::bind_text(%stmt, %idx, %sblen)
+End $h37_rc
+
+# Func 38: get_last_rowid() -> rowid or -1
+Func 38
+local %rc = 0
+local %rid = 1
+Call sqlitx::reset(STMT_LAST_ROWID)
+%rc = Call sqlitx::step(STMT_LAST_ROWID)
+$h38_ok = CmpEq %rc SQLITE_ROW
+$h38_bad = MaskNot $h38_ok
+If $h38_bad
+  Call sqlitx::reset(STMT_LAST_ROWID)
+  Return -1
+End
+%rid = Call sqlitx::column_int64(STMT_LAST_ROWID, 0)
+Call sqlitx::reset(STMT_LAST_ROWID)
+End %rid
+
+# Func 39: check_pii_bt(bt_off, len) -> scan_pii bitmask (0 = clean, !=0 = pii/error)
+Func 39
+local %boff = 0
+local %blen = 1
+local %i = 2
+$h39_z = CmpEq %blen 0
+If $h39_z
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $h39_lt = CmpLt %i %blen
+    $h39_dn = MaskNot $h39_lt
+    BrIf $h39_dn 1
+    $h39_sp = Add %boff %i
+    $h39_b = RegionLoad u8x1 0 $h39_sp
+    RegionStore u8x1 5 %i $h39_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h39_mask = Call nep_guard::scan_pii(0, %blen)
+End $h39_mask
+
+# ============================================================================
+# Exported Functions (40..47)
+# ============================================================================
+
+# Func 40: nep_bitemp::init() -> 0
+Func nep_bitemp::init
+RegionNew u8x1 0 BT_CAP
+Call sqlitx::init()
+Call nep_vn::init()
+Call time_iso::init()
+End 0
+
+# Func 41: nep_bitemp::open_db(path_len) -> 0 on success, non-zero on error
+# Caller places DB path bytes in nep.bt_buf[0..path_len].
+Func nep_bitemp::open_db
+local %plen = 0
+local %i = 1
+local %rc = 2
+
+$f41_b0 = CmpLt %plen 1
+$f41_b1 = CmpGt %plen 4000
+$f41_bad = MaskOr $f41_b0 $f41_b1
+If $f41_bad
+  Return -1
+End
+
+%i = 0
+Block
+  Loop
+    $f41_lt = CmpLt %i %plen
+    $f41_dn = MaskNot $f41_lt
+    BrIf $f41_dn 1
+    $f41_b = RegionLoad u8x1 0 %i
+    RegionStore u8x1 2 %i $f41_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%rc = Call sqlitx::open(%plen)
+$f41_o0 = CmpEq %rc 0
+$f41_n0 = MaskNot $f41_o0
+If $f41_n0
+  Return %rc
+End
+
+# Apply all 7 mandatory PRAGMAs (same as sqlite_repo.rul)
+%rc = Call sqlitx::wal_enable()
+$f41_o1 = CmpEq %rc 0
+$f41_n1 = MaskNot $f41_o1
+If $f41_n1
+  Return %rc
+End
+%rc = Call sqlitx::busy_timeout(5000)
+$f41_o2 = CmpEq %rc 0
+$f41_n2 = MaskNot $f41_o2
+If $f41_n2
+  Return %rc
+End
+%rc = Call 32(SQL_PRAGMAS.off, SQL_PRAGMAS.len)
+$f41_o3 = CmpEq %rc 0
+$f41_n3 = MaskNot $f41_o3
+If $f41_n3
+  Return %rc
+End
+
+# Run idempotent embedded DDL
+%rc = Call 32(SQL_DDL_1.off, SQL_DDL_1.len)
+$f41_d1 = CmpEq %rc 0
+$f41_nd1 = MaskNot $f41_d1
+If $f41_nd1
+  Return %rc
+End
+%rc = Call 32(SQL_DDL_2.off, SQL_DDL_2.len)
+$f41_d2 = CmpEq %rc 0
+$f41_nd2 = MaskNot $f41_d2
+If $f41_nd2
+  Return %rc
+End
+%rc = Call 32(SQL_DDL_3.off, SQL_DDL_3.len)
+$f41_d3 = CmpEq %rc 0
+$f41_nd3 = MaskNot $f41_d3
+If $f41_nd3
+  Return %rc
+End
+%rc = Call 32(SQL_DDL_4.off, SQL_DDL_4.len)
+$f41_d4 = CmpEq %rc 0
+$f41_nd4 = MaskNot $f41_d4
+If $f41_nd4
+  Return %rc
+End
+
+# Prepare all 11 parameterized statements (zero writes to canonical_docs)
+%rc = Call 33(Q_INS_EPISODE.off, Q_INS_EPISODE.len, STMT_INS_EPISODE)
+$f41_p1 = CmpEq %rc 0
+$f41_np1 = MaskNot $f41_p1
+If $f41_np1
+  Return %rc
+End
+%rc = Call 33(Q_LAST_ROWID.off, Q_LAST_ROWID.len, STMT_LAST_ROWID)
+$f41_p2 = CmpEq %rc 0
+$f41_np2 = MaskNot $f41_p2
+If $f41_np2
+  Return %rc
+End
+%rc = Call 33(Q_INS_MEMORY.off, Q_INS_MEMORY.len, STMT_INS_MEMORY)
+$f41_p3 = CmpEq %rc 0
+$f41_np3 = MaskNot $f41_p3
+If $f41_np3
+  Return %rc
+End
+%rc = Call 33(Q_SUPERSEDE_MEM.off, Q_SUPERSEDE_MEM.len, STMT_SUPERSEDE_MEM)
+$f41_p4 = CmpEq %rc 0
+$f41_np4 = MaskNot $f41_p4
+If $f41_np4
+  Return %rc
+End
+%rc = Call 33(Q_INV_EDGES.off, Q_INV_EDGES.len, STMT_INV_EDGES)
+$f41_p5 = CmpEq %rc 0
+$f41_np5 = MaskNot $f41_p5
+If $f41_np5
+  Return %rc
+End
+%rc = Call 33(Q_INS_EDGE.off, Q_INS_EDGE.len, STMT_INS_EDGE)
+$f41_p6 = CmpEq %rc 0
+$f41_np6 = MaskNot $f41_p6
+If $f41_np6
+  Return %rc
+End
+%rc = Call 33(Q_UPSERT_SUMMARY.off, Q_UPSERT_SUMMARY.len, STMT_UPSERT_SUMMARY)
+$f41_p7 = CmpEq %rc 0
+$f41_np7 = MaskNot $f41_p7
+If $f41_np7
+  Return %rc
+End
+%rc = Call 33(Q_SEL_FB.off, Q_SEL_FB.len, STMT_SEL_FB)
+$f41_p8 = CmpEq %rc 0
+$f41_np8 = MaskNot $f41_p8
+If $f41_np8
+  Return %rc
+End
+%rc = Call 33(Q_UPD_FB.off, Q_UPD_FB.len, STMT_UPD_FB)
+$f41_p9 = CmpEq %rc 0
+$f41_np9 = MaskNot $f41_p9
+If $f41_np9
+  Return %rc
+End
+%rc = Call 33(Q_INV_MEM.off, Q_INV_MEM.len, STMT_INV_MEM)
+$f41_p10 = CmpEq %rc 0
+$f41_np10 = MaskNot $f41_p10
+If $f41_np10
+  Return %rc
+End
+%rc = Call 33(Q_BUMP_ACCESS.off, Q_BUMP_ACCESS.len, STMT_BUMP_ACCESS)
+End %rc
+
+# Func 42: nep_bitemp::close_db() -> rc
+Func nep_bitemp::close_db
+$f42_rc = Call sqlitx::close()
+End $f42_rc
+
+# Func 43: nep_bitemp::normalize_iso(bt_off, len, now_sec, dst_off) -> 20 | -1
+Func nep_bitemp::normalize_iso
+local %boff = 0
+local %len = 1
+local %now_sec = 2
+local %doff = 3
+local %i = 4
+local %sec = 5
+local %rc = 6
+
+# Validate bounds against nep.bt_buf (1 MiB) and time_iso.src
+$f43_b0 = CmpLt %boff 0
+$f43_b1 = CmpLt %len 0
+$f43_end = Add %boff %len
+$f43_b2 = CmpGt $f43_end BT_CAP
+$f43_b3 = CmpLt %doff 0
+$f43_dend = Add %doff 20
+$f43_b4 = CmpGt $f43_dend BT_CAP
+$f43_b5 = CmpGt %len 128
+$f43_m0 = MaskOr $f43_b0 $f43_b1
+$f43_m1 = MaskOr $f43_b2 $f43_b3
+$f43_m2 = MaskOr $f43_b4 $f43_b5
+$f43_m3 = MaskOr $f43_m0 $f43_m1
+$f43_bad = MaskOr $f43_m3 $f43_m2
+If $f43_bad
+  Return -1
+End
+
+$f43_slen = RegionLen 7
+$f43_sbig = CmpGt %len $f43_slen
+If $f43_sbig
+  Return -1
+End
+
+$f43_is0 = CmpEq %len 0
+If $f43_is0
+  %sec = %now_sec
+Else
+  $f43_is10 = CmpEq %len 10
+  If $f43_is10
+    $f43_s20 = CmpLt $f43_slen 20
+    If $f43_s20
+      Return -1
+    End
+    %i = 0
+    Block
+      Loop
+        $f43_lt10 = CmpLt %i 10
+        $f43_dn10 = MaskNot $f43_lt10
+        BrIf $f43_dn10 1
+        $f43_p = Add %boff %i
+        $f43_b = RegionLoad u8x1 0 $f43_p
+        RegionStore u8x1 7 %i $f43_b
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %i = 0
+    Block
+      Loop
+        $f43_lts = CmpLt %i 10
+        $f43_dns = MaskNot $f43_lts
+        BrIf $f43_dns 1
+        $f43_sp = Add ISO_MIDNIGHT_SUFFIX.off %i
+        $f43_sb = ConstDataLoad u8x1 0 $f43_sp
+        $f43_dp = Add 10 %i
+        RegionStore u8x1 7 $f43_dp $f43_sb
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %rc = Call time_iso::parse(0, 20)
+    $f43_pbad1 = CmpLt %rc 0
+    If $f43_pbad1
+      Return -1
+    End
+    %sec = Call time_iso::parsed_sec()
+  Else
+    %i = 0
+    Block
+      Loop
+        $f43_ltl = CmpLt %i %len
+        $f43_dnl = MaskNot $f43_ltl
+        BrIf $f43_dnl 1
+        $f43_p2 = Add %boff %i
+        $f43_ld2 = RegionLoad u8x1 0 $f43_p2
+        RegionStore u8x1 7 %i $f43_ld2
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %rc = Call time_iso::parse(0, %len)
+    $f43_pbad2 = CmpLt %rc 0
+    If $f43_pbad2
+      Return -1
+    End
+    %sec = Call time_iso::parsed_sec()
+  End
+End
+
+%rc = Call time_iso::format_sec(%sec)
+$f43_fok = CmpEq %rc 20
+$f43_fbad = MaskNot $f43_fok
+If $f43_fbad
+  Return -1
+End
+
+%i = 0
+Block
+  Loop
+    $f43_lto = CmpLt %i 20
+    $f43_dno = MaskNot $f43_lto
+    BrIf $f43_dno 1
+    $f43_ob = RegionLoad u8x1 8 %i
+    $f43_od = Add %doff %i
+    RegionStore u8x1 0 $f43_od $f43_ob
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 20
+
+# Func 44: nep_bitemp::exec_ingest(pkt_len) -> 0 on success | -http_status on error
+Func nep_bitemp::exec_ingest
+local %pkt_len = 0
+local %pos = 1
+local %now_sec = 2
+local %ent_off = 3
+local %ent_len = 4
+local %sess_off = 5
+local %sess_len = 6
+local %src_off = 7
+local %src_len = 8
+local %raw_off = 9
+local %raw_len = 10
+local %has_sum = 11
+local %etype_off = 12
+local %etype_len = 13
+local %sum_off = 14
+local %sum_len = 15
+local %n_facts = 16
+local %facts_off = 17
+local %fi = 18
+local %ei = 19
+local %action = 20
+local %tier = 21
+local %sup_id = 22
+local %fact_off = 23
+local %fact_len = 24
+local %vf_off = 25
+local %vf_len = 26
+local %emb_off = 27
+local %emb_len = 28
+local %em_off = 29
+local %em_len = 30
+local %n_edges = 31
+local %ep_id = 32
+local %added = 33
+local %sup_cnt = 34
+local %tot_cnt = 35
+local %new_id = 36
+local %last_mid = 37
+local %rc = 38
+local %vf_src = 39
+local %norm_len = 40
+local %sub_off = 41
+local %sub_len = 42
+local %pred_off = 43
+local %pred_len = 44
+local %obj_off = 45
+local %obj_len = 46
+
+# Validate packet size
+$f44_p0 = CmpLt %pkt_len 16
+$f44_p1 = CmpGt %pkt_len BT_IN_MAX
+$f44_pbad = MaskOr $f44_p0 $f44_p1
+If $f44_pbad
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+
+# Pass 1: Parse header, validate all bounds/enums/timestamps, and scan PII
+%pos = 0
+%now_sec = Call 28(%pos)
+%pos = Add %pos 8
+
+# entity_id (u16 + bytes, non-empty)
+$f44_need = Add %pos 2
+$f44_ov = CmpGt $f44_need %pkt_len
+If $f44_ov
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%ent_len = Call 26(%pos)
+%pos = Add %pos 2
+%ent_off = %pos
+$f44_e0 = CmpEq %ent_len 0
+$f44_eend = Add %pos %ent_len
+$f44_e1 = CmpGt $f44_eend %pkt_len
+$f44_eb = MaskOr $f44_e0 $f44_e1
+If $f44_eb
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%pos = $f44_eend
+
+# session_id (u16 + bytes, default "default")
+$f44_sn = Add %pos 2
+$f44_so = CmpGt $f44_sn %pkt_len
+If $f44_so
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%sess_len = Call 26(%pos)
+%pos = Add %pos 2
+%sess_off = %pos
+$f44_se = Add %pos %sess_len
+$f44_sb = CmpGt $f44_se %pkt_len
+If $f44_sb
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%pos = $f44_se
+
+# source_type (u16 + bytes, default "chat")
+$f44_stn = Add %pos 2
+$f44_sto = CmpGt $f44_stn %pkt_len
+If $f44_sto
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%src_len = Call 26(%pos)
+%pos = Add %pos 2
+%src_off = %pos
+$f44_ste = Add %pos %src_len
+$f44_stb = CmpGt $f44_ste %pkt_len
+If $f44_stb
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%pos = $f44_ste
+
+# reference_time (u16 + bytes, normalize_iso -> BT_TMP_REF)
+$f44_rn = Add %pos 2
+$f44_ro = CmpGt $f44_rn %pkt_len
+If $f44_ro
+  Call 31(400, ERR_TS, 0)
+  Return -400
+End
+$f44_rlen = Call 26(%pos)
+%pos = Add %pos 2
+$f44_roff = Add %pos 0
+$f44_re = Add %pos $f44_rlen
+$f44_rb = CmpGt $f44_re %pkt_len
+If $f44_rb
+  Call 31(400, ERR_TS, 0)
+  Return -400
+End
+%pos = $f44_re
+%rc = Call nep_bitemp::normalize_iso($f44_roff, $f44_rlen, %now_sec, BT_TMP_REF)
+$f44_rtsb = CmpLt %rc 0
+If $f44_rtsb
+  Call 31(400, ERR_TS, 0)
+  Return -400
+End
+
+# raw_content (u32 + bytes, PII scan)
+$f44_rwn = Add %pos 4
+$f44_rwo = CmpGt $f44_rwn %pkt_len
+If $f44_rwo
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%raw_len = Call 27(%pos)
+%pos = Add %pos 4
+%raw_off = %pos
+$f44_rwe = Add %pos %raw_len
+$f44_rwb = CmpGt $f44_rwe %pkt_len
+If $f44_rwb
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%pos = $f44_rwe
+$f44_rpii = Call 39(%raw_off, %raw_len)
+$f44_rpii_nz = CmpEq $f44_rpii 0
+$f44_rpii_hit = MaskNot $f44_rpii_nz
+If $f44_rpii_hit
+  Call 31(422, ERR_PII, 0)
+  Return -422
+End
+
+# has_summary (u8)
+$f44_hsn = Add %pos 1
+$f44_hso = CmpGt $f44_hsn %pkt_len
+If $f44_hso
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+$f44_hsb = RegionLoad u8x1 0 %pos
+%has_sum = Cast $f44_hsb
+%pos = Add %pos 1
+$f44_hsbad = CmpGt %has_sum 1
+If $f44_hsbad
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+
+%etype_off = 0
+%etype_len = 0
+%sum_off = 0
+%sum_len = 0
+$f44_hs1 = CmpEq %has_sum 1
+If $f44_hs1
+  # entity_type (u16 + bytes, default "customer")
+  $f44_etn = Add %pos 2
+  $f44_eto = CmpGt $f44_etn %pkt_len
+  If $f44_eto
+    Call 31(400, ERR_FACTS, 0)
+    Return -400
+  End
+  %etype_len = Call 26(%pos)
+  %pos = Add %pos 2
+  %etype_off = %pos
+  $f44_ete = Add %pos %etype_len
+  $f44_etb = CmpGt $f44_ete %pkt_len
+  If $f44_etb
+    Call 31(400, ERR_FACTS, 0)
+    Return -400
+  End
+  %pos = $f44_ete
+
+  # summary_text (u32 + bytes, PII scan)
+  $f44_smn = Add %pos 4
+  $f44_smo = CmpGt $f44_smn %pkt_len
+  If $f44_smo
+    Call 31(400, ERR_FACTS, 0)
+    Return -400
+  End
+  %sum_len = Call 27(%pos)
+  %pos = Add %pos 4
+  %sum_off = %pos
+  $f44_sme = Add %pos %sum_len
+  $f44_smb = CmpGt $f44_sme %pkt_len
+  If $f44_smb
+    Call 31(400, ERR_FACTS, 0)
+    Return -400
+  End
+  %pos = $f44_sme
+  $f44_spii = Call 39(%sum_off, %sum_len)
+  $f44_spii_z = CmpEq $f44_spii 0
+  $f44_spii_hit = MaskNot $f44_spii_z
+  If $f44_spii_hit
+    Call 31(422, ERR_PII, 0)
+    Return -422
+  End
+End
+
+# n_facts (u16, 0..=64)
+$f44_nfn = Add %pos 2
+$f44_nfo = CmpGt $f44_nfn %pkt_len
+If $f44_nfo
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%n_facts = Call 26(%pos)
+%pos = Add %pos 2
+$f44_nfbad = CmpGt %n_facts 64
+If $f44_nfbad
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%facts_off = %pos
+
+# Validate all facts + edges + PII before starting write transaction
+%fi = 0
+Block
+  Loop
+    $f44_vlt = CmpLt %fi %n_facts
+    $f44_vdn = MaskNot $f44_vlt
+    BrIf $f44_vdn 1
+
+    # action(u8) + tier_code(u8) + superseded_memory_id(i64) + fact_len(u32) = 14 B
+    $f44_fmin = Add %pos 14
+    $f44_fov = CmpGt $f44_fmin %pkt_len
+    If $f44_fov
+      Call 31(400, ERR_FACTS, 0)
+      Return -400
+    End
+    $f44_ab = RegionLoad u8x1 0 %pos
+    %action = Cast $f44_ab
+    %pos = Add %pos 1
+    $f44_abad = CmpGt %action 1
+    If $f44_abad
+      Call 31(400, ERR_ACTION, 0)
+      Return -400
+    End
+
+    $f44_tb = RegionLoad u8x1 0 %pos
+    %tier = Cast $f44_tb
+    %pos = Add %pos 1
+    $f44_tbad = CmpGt %tier 3
+    If $f44_tbad
+      Call 31(400, ERR_TIER, 0)
+      Return -400
+    End
+
+    %sup_id = Call 28(%pos)
+    %pos = Add %pos 8
+    $f44_issup = CmpEq %action 1
+    If $f44_issup
+      $f44_supbad = CmpLt %sup_id 1
+      If $f44_supbad
+        Call 31(400, ERR_MEM_ID, 0)
+        Return -400
+      End
+    End
+
+    # fact_text (u32 + bytes, non-empty, PII scan)
+    %fact_len = Call 27(%pos)
+    %pos = Add %pos 4
+    %fact_off = %pos
+    $f44_fl0 = CmpEq %fact_len 0
+    $f44_fle = Add %pos %fact_len
+    $f44_fl1 = CmpGt $f44_fle %pkt_len
+    $f44_flb = MaskOr $f44_fl0 $f44_fl1
+    If $f44_flb
+      Call 31(400, ERR_FACTS, 0)
+      Return -400
+    End
+    %pos = $f44_fle
+    $f44_fpii = Call 39(%fact_off, %fact_len)
+    $f44_fpii_z = CmpEq $f44_fpii 0
+    $f44_fpii_hit = MaskNot $f44_fpii_z
+    If $f44_fpii_hit
+      Call 31(422, ERR_PII, 0)
+      Return -422
+    End
+
+    # valid_from (u16 + bytes, optional -> validate via normalize_iso if len > 0)
+    $f44_vfn = Add %pos 2
+    $f44_vfo = CmpGt $f44_vfn %pkt_len
+    If $f44_vfo
+      Call 31(400, ERR_TS, 0)
+      Return -400
+    End
+    %vf_len = Call 26(%pos)
+    %pos = Add %pos 2
+    %vf_off = %pos
+    $f44_vfe = Add %pos %vf_len
+    $f44_vfb = CmpGt $f44_vfe %pkt_len
+    If $f44_vfb
+      Call 31(400, ERR_TS, 0)
+      Return -400
+    End
+    %pos = $f44_vfe
+    $f44_vfpos = CmpGt %vf_len 0
+    If $f44_vfpos
+      %rc = Call nep_bitemp::normalize_iso(%vf_off, %vf_len, %now_sec, BT_TMP_VF)
+      $f44_vftsb = CmpLt %rc 0
+      If $f44_vftsb
+        Call 31(400, ERR_TS, 0)
+        Return -400
+      End
+    End
+
+    # emb_blob (u32 + bytes, first byte 0..=3 if len > 0)
+    $f44_ebn = Add %pos 4
+    $f44_ebo = CmpGt $f44_ebn %pkt_len
+    If $f44_ebo
+      Call 31(400, ERR_FACTS, 0)
+      Return -400
+    End
+    %emb_len = Call 27(%pos)
+    %pos = Add %pos 4
+    %emb_off = %pos
+    $f44_ebe = Add %pos %emb_len
+    $f44_ebb = CmpGt $f44_ebe %pkt_len
+    If $f44_ebb
+      Call 31(400, ERR_FACTS, 0)
+      Return -400
+    End
+    %pos = $f44_ebe
+    $f44_hasemb = CmpGt %emb_len 0
+    If $f44_hasemb
+      $f44_etag_b = RegionLoad u8x1 0 %emb_off
+      $f44_etag = Cast $f44_etag_b
+      $f44_etag_bad = CmpGt $f44_etag 3
+      If $f44_etag_bad
+        Call 31(400, ERR_FACTS, 0)
+        Return -400
+      End
+    End
+
+    # embedding_model (u16 + bytes)
+    $f44_emn = Add %pos 2
+    $f44_emo = CmpGt $f44_emn %pkt_len
+    If $f44_emo
+      Call 31(400, ERR_FACTS, 0)
+      Return -400
+    End
+    %em_len = Call 26(%pos)
+    %pos = Add %pos 2
+    %em_off = %pos
+    $f44_eme = Add %pos %em_len
+    $f44_emb = CmpGt $f44_eme %pkt_len
+    If $f44_emb
+      Call 31(400, ERR_FACTS, 0)
+      Return -400
+    End
+    %pos = $f44_eme
+
+    # n_edges (u16, 0..=16)
+    $f44_nen = Add %pos 2
+    $f44_neo = CmpGt $f44_nen %pkt_len
+    If $f44_neo
+      Call 31(400, ERR_EDGES, 0)
+      Return -400
+    End
+    %n_edges = Call 26(%pos)
+    %pos = Add %pos 2
+    $f44_nebad = CmpGt %n_edges 16
+    If $f44_nebad
+      Call 31(400, ERR_EDGES, 0)
+      Return -400
+    End
+
+    # Validate each edge (subject, predicate, object non-empty + PII scan)
+    %ei = 0
+    Block
+      Loop
+        $f44_elt = CmpLt %ei %n_edges
+        $f44_edn = MaskNot $f44_elt
+        BrIf $f44_edn 1
+
+        # subject
+        $f44_e1n = Add %pos 2
+        $f44_e1o = CmpGt $f44_e1n %pkt_len
+        If $f44_e1o
+          Call 31(400, ERR_EDGES, 0)
+          Return -400
+        End
+        %sub_len = Call 26(%pos)
+        %pos = Add %pos 2
+        %sub_off = %pos
+        $f44_e1z = CmpEq %sub_len 0
+        $f44_e1e = Add %pos %sub_len
+        $f44_e1ov = CmpGt $f44_e1e %pkt_len
+        $f44_e1b = MaskOr $f44_e1z $f44_e1ov
+        If $f44_e1b
+          Call 31(400, ERR_EDGES, 0)
+          Return -400
+        End
+        %pos = $f44_e1e
+        $f44_ep1 = Call 39(%sub_off, %sub_len)
+        $f44_ep1z = CmpEq $f44_ep1 0
+        $f44_ep1h = MaskNot $f44_ep1z
+        If $f44_ep1h
+          Call 31(422, ERR_PII, 0)
+          Return -422
+        End
+
+        # predicate
+        $f44_e2n = Add %pos 2
+        $f44_e2o = CmpGt $f44_e2n %pkt_len
+        If $f44_e2o
+          Call 31(400, ERR_EDGES, 0)
+          Return -400
+        End
+        %pred_len = Call 26(%pos)
+        %pos = Add %pos 2
+        %pred_off = %pos
+        $f44_e2z = CmpEq %pred_len 0
+        $f44_e2e = Add %pos %pred_len
+        $f44_e2ov = CmpGt $f44_e2e %pkt_len
+        $f44_e2b = MaskOr $f44_e2z $f44_e2ov
+        If $f44_e2b
+          Call 31(400, ERR_EDGES, 0)
+          Return -400
+        End
+        %pos = $f44_e2e
+        $f44_ep2 = Call 39(%pred_off, %pred_len)
+        $f44_ep2z = CmpEq $f44_ep2 0
+        $f44_ep2h = MaskNot $f44_ep2z
+        If $f44_ep2h
+          Call 31(422, ERR_PII, 0)
+          Return -422
+        End
+
+        # object
+        $f44_e3n = Add %pos 2
+        $f44_e3o = CmpGt $f44_e3n %pkt_len
+        If $f44_e3o
+          Call 31(400, ERR_EDGES, 0)
+          Return -400
+        End
+        %obj_len = Call 26(%pos)
+        %pos = Add %pos 2
+        %obj_off = %pos
+        $f44_e3z = CmpEq %obj_len 0
+        $f44_e3e = Add %pos %obj_len
+        $f44_e3ov = CmpGt $f44_e3e %pkt_len
+        $f44_e3b = MaskOr $f44_e3z $f44_e3ov
+        If $f44_e3b
+          Call 31(400, ERR_EDGES, 0)
+          Return -400
+        End
+        %pos = $f44_e3e
+        $f44_ep3 = Call 39(%obj_off, %obj_len)
+        $f44_ep3z = CmpEq $f44_ep3 0
+        $f44_ep3h = MaskNot $f44_ep3z
+        If $f44_ep3h
+          Call 31(422, ERR_PII, 0)
+          Return -422
+        End
+
+        %ei = Add %ei 1
+        Br 0
+      End
+    End
+
+    %fi = Add %fi 1
+    Br 0
+  End
+End
+
+# Pass 2: Atomic SQLite transaction (BEGIN IMMEDIATE ... COMMIT, ROLLBACK on any error)
+%rc = Call 32(SQL_BEGIN.off, SQL_BEGIN.len)
+$f44_bg_ok = CmpEq %rc 0
+$f44_bg_bad = MaskNot $f44_bg_ok
+If $f44_bg_bad
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+# Insert episode if raw_content len > 0
+%ep_id = 0
+$f44_has_raw = CmpGt %raw_len 0
+If $f44_has_raw
+  Call sqlitx::reset(STMT_INS_EPISODE)
+  Call sqlitx::clear_bindings(STMT_INS_EPISODE)
+  Call 34(STMT_INS_EPISODE, 1, %ent_off, %ent_len)
+  $f44_sz = CmpEq %sess_len 0
+  If $f44_sz
+    Call 36(STMT_INS_EPISODE, 2, DEF_SESSION.off, DEF_SESSION.len)
+  Else
+    Call 34(STMT_INS_EPISODE, 2, %sess_off, %sess_len)
+  End
+  $f44_stz = CmpEq %src_len 0
+  If $f44_stz
+    Call 36(STMT_INS_EPISODE, 3, DEF_SOURCE.off, DEF_SOURCE.len)
+  Else
+    Call 34(STMT_INS_EPISODE, 3, %src_off, %src_len)
+  End
+  Call 34(STMT_INS_EPISODE, 4, %raw_off, %raw_len)
+  Call 34(STMT_INS_EPISODE, 5, BT_TMP_REF, 20)
+  Call sqlitx::bind_int64(STMT_INS_EPISODE, 6, %now_sec)
+  %rc = Call sqlitx::step(STMT_INS_EPISODE)
+  Call sqlitx::reset(STMT_INS_EPISODE)
+  $f44_epok = CmpEq %rc SQLITE_DONE
+  $f44_epbad = MaskNot $f44_epok
+  If $f44_epbad
+    Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+    Call 31(500, ERR_DB, 0)
+    Return -500
+  End
+  %ep_id = Call 38()
+  $f44_epneg = CmpLt %ep_id 1
+  If $f44_epneg
+    Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+    Call 31(500, ERR_DB, 0)
+    Return -500
+  End
+End
+
+# Process all facts
+%pos = %facts_off
+%added = 0
+%sup_cnt = 0
+%tot_cnt = 0
+%last_mid = 0
+%fi = 0
+
+Block
+  Loop
+    $f44_wlt = CmpLt %fi %n_facts
+    $f44_wdn = MaskNot $f44_wlt
+    BrIf $f44_wdn 1
+
+    $f44_wab = RegionLoad u8x1 0 %pos
+    %action = Cast $f44_wab
+    %pos = Add %pos 1
+    $f44_wtb = RegionLoad u8x1 0 %pos
+    %tier = Cast $f44_wtb
+    %pos = Add %pos 1
+    %sup_id = Call 28(%pos)
+    %pos = Add %pos 8
+
+    %fact_len = Call 27(%pos)
+    %pos = Add %pos 4
+    %fact_off = %pos
+    %pos = Add %pos %fact_len
+
+    %vf_len = Call 26(%pos)
+    %pos = Add %pos 2
+    %vf_off = %pos
+    %pos = Add %pos %vf_len
+    $f44_vfz = CmpEq %vf_len 0
+    If $f44_vfz
+      %vf_src = BT_TMP_REF
+    Else
+      Call nep_bitemp::normalize_iso(%vf_off, %vf_len, %now_sec, BT_TMP_VF)
+      %vf_src = BT_TMP_VF
+    End
+
+    %emb_len = Call 27(%pos)
+    %pos = Add %pos 4
+    %emb_off = %pos
+    %pos = Add %pos %emb_len
+
+    %em_len = Call 26(%pos)
+    %pos = Add %pos 2
+    %em_off = %pos
+    %pos = Add %pos %em_len
+
+    %n_edges = Call 26(%pos)
+    %pos = Add %pos 2
+
+    # Normalize fact_text into nep.scratch_b[0..norm_len]
+    %ei = 0
+    Block
+      Loop
+        $f44_clt = CmpLt %ei %fact_len
+        $f44_cdn = MaskNot $f44_clt
+        BrIf $f44_cdn 1
+        $f44_csp = Add %fact_off %ei
+        $f44_cb = RegionLoad u8x1 0 $f44_csp
+        RegionStore u8x1 5 %ei $f44_cb
+        %ei = Add %ei 1
+        Br 0
+      End
+    End
+    %norm_len = Call nep_vn::normalize(0, %fact_len, 0)
+    $f44_nbad = CmpLt %norm_len 0
+    If $f44_nbad
+      Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+      Call 31(500, ERR_DB, 0)
+      Return -500
+    End
+
+    # Insert new memory row
+    Call sqlitx::reset(STMT_INS_MEMORY)
+    Call sqlitx::clear_bindings(STMT_INS_MEMORY)
+    Call 34(STMT_INS_MEMORY, 1, %ent_off, %ent_len)
+    Call 34(STMT_INS_MEMORY, 2, %fact_off, %fact_len)
+    Call 37(STMT_INS_MEMORY, 3, 0, %norm_len)
+    $f44_t0 = CmpEq %tier 0
+    If $f44_t0
+      Call 36(STMT_INS_MEMORY, 4, TIER_CORE.off, TIER_CORE.len)
+    Else
+      $f44_t1 = CmpEq %tier 1
+      If $f44_t1
+        Call 36(STMT_INS_MEMORY, 4, TIER_PREF.off, TIER_PREF.len)
+      Else
+        $f44_t2 = CmpEq %tier 2
+        If $f44_t2
+          Call 36(STMT_INS_MEMORY, 4, TIER_EPIS.off, TIER_EPIS.len)
+        Else
+          Call 36(STMT_INS_MEMORY, 4, TIER_WORK.off, TIER_WORK.len)
+        End
+      End
+    End
+    Call sqlitx::bind_int64(STMT_INS_MEMORY, 5, %now_sec)
+    Call sqlitx::bind_int64(STMT_INS_MEMORY, 6, %now_sec)
+    Call 34(STMT_INS_MEMORY, 7, %vf_src, 20)
+    $f44_hasep = CmpGt %ep_id 0
+    If $f44_hasep
+      Call sqlitx::bind_int64(STMT_INS_MEMORY, 8, %ep_id)
+    Else
+      Call sqlitx::bind_null(STMT_INS_MEMORY, 8)
+    End
+    $f44_wemb = CmpGt %emb_len 0
+    If $f44_wemb
+      Call 35(STMT_INS_MEMORY, 9, %emb_off, %emb_len)
+    Else
+      Call sqlitx::bind_null(STMT_INS_MEMORY, 9)
+    End
+    $f44_wem = CmpGt %em_len 0
+    If $f44_wem
+      Call 34(STMT_INS_MEMORY, 10, %em_off, %em_len)
+    Else
+      Call sqlitx::bind_null(STMT_INS_MEMORY, 10)
+    End
+
+    %rc = Call sqlitx::step(STMT_INS_MEMORY)
+    Call sqlitx::reset(STMT_INS_MEMORY)
+    $f44_mok = CmpEq %rc SQLITE_DONE
+    $f44_mbad = MaskNot $f44_mok
+    If $f44_mbad
+      Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+      Call 31(500, ERR_DB, 0)
+      Return -500
+    End
+
+    %new_id = Call 38()
+    $f44_nidb = CmpLt %new_id 1
+    If $f44_nidb
+      Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+      Call 31(500, ERR_DB, 0)
+      Return -500
+    End
+
+    # Record new_id in output memory_ids[] array at BT_PAY_OFF + 24 + 8*tot_cnt
+    $f44_id_b = Add BT_PAY_OFF 24
+    $f44_id_s = Mul %tot_cnt 8
+    $f44_id_o = Add $f44_id_b $f44_id_s
+    Call 30($f44_id_o, %new_id)
+    %tot_cnt = Add %tot_cnt 1
+    %last_mid = %new_id
+
+    # If SUPERSEDE: atomically close old memory & old edges (require changes == 1)
+    $f44_wsup = CmpEq %action 1
+    If $f44_wsup
+      $f44_self = CmpEq %sup_id %new_id
+      If $f44_self
+        Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+        Call 31(404, ERR_NOT_FOUND, 0)
+        Return -404
+      End
+      Call sqlitx::reset(STMT_SUPERSEDE_MEM)
+      Call sqlitx::clear_bindings(STMT_SUPERSEDE_MEM)
+      Call 34(STMT_SUPERSEDE_MEM, 1, %vf_src, 20)
+      Call sqlitx::bind_int64(STMT_SUPERSEDE_MEM, 2, %new_id)
+      Call sqlitx::bind_int64(STMT_SUPERSEDE_MEM, 3, %sup_id)
+      Call 34(STMT_SUPERSEDE_MEM, 4, %ent_off, %ent_len)
+      %rc = Call sqlitx::step(STMT_SUPERSEDE_MEM)
+      Call sqlitx::reset(STMT_SUPERSEDE_MEM)
+      $f44_suok = CmpEq %rc SQLITE_DONE
+      $f44_subad = MaskNot $f44_suok
+      If $f44_subad
+        Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+        Call 31(500, ERR_DB, 0)
+        Return -500
+      End
+      $f44_ch = Call sqlitx::changes()
+      $f44_ch1 = CmpEq $f44_ch 1
+      $f44_chn1 = MaskNot $f44_ch1
+      If $f44_chn1
+        Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+        Call 31(404, ERR_NOT_FOUND, 0)
+        Return -404
+      End
+
+      Call sqlitx::reset(STMT_INV_EDGES)
+      Call sqlitx::clear_bindings(STMT_INV_EDGES)
+      Call 34(STMT_INV_EDGES, 1, %vf_src, 20)
+      Call sqlitx::bind_int64(STMT_INV_EDGES, 2, %sup_id)
+      Call 34(STMT_INV_EDGES, 3, %ent_off, %ent_len)
+      %rc = Call sqlitx::step(STMT_INV_EDGES)
+      Call sqlitx::reset(STMT_INV_EDGES)
+      $f44_ieok = CmpEq %rc SQLITE_DONE
+      $f44_iebad = MaskNot $f44_ieok
+      If $f44_iebad
+        Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+        Call 31(500, ERR_DB, 0)
+        Return -500
+      End
+      %sup_cnt = Add %sup_cnt 1
+    Else
+      %added = Add %added 1
+    End
+
+    # Insert new memory_edges for new_id
+    %ei = 0
+    Block
+      Loop
+        $f44_welt = CmpLt %ei %n_edges
+        $f44_wedn = MaskNot $f44_welt
+        BrIf $f44_wedn 1
+
+        %sub_len = Call 26(%pos)
+        %pos = Add %pos 2
+        %sub_off = %pos
+        %pos = Add %pos %sub_len
+
+        %pred_len = Call 26(%pos)
+        %pos = Add %pos 2
+        %pred_off = %pos
+        %pos = Add %pos %pred_len
+
+        %obj_len = Call 26(%pos)
+        %pos = Add %pos 2
+        %obj_off = %pos
+        %pos = Add %pos %obj_len
+
+        Call sqlitx::reset(STMT_INS_EDGE)
+        Call sqlitx::clear_bindings(STMT_INS_EDGE)
+        Call 34(STMT_INS_EDGE, 1, %ent_off, %ent_len)
+        Call 34(STMT_INS_EDGE, 2, %sub_off, %sub_len)
+        Call 34(STMT_INS_EDGE, 3, %pred_off, %pred_len)
+        Call 34(STMT_INS_EDGE, 4, %obj_off, %obj_len)
+        Call sqlitx::bind_int64(STMT_INS_EDGE, 5, %new_id)
+        %rc = Call sqlitx::step(STMT_INS_EDGE)
+        Call sqlitx::reset(STMT_INS_EDGE)
+        $f44_edok = CmpEq %rc SQLITE_DONE
+        $f44_edbad = MaskNot $f44_edok
+        If $f44_edbad
+          Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+          Call 31(500, ERR_DB, 0)
+          Return -500
+        End
+
+        %ei = Add %ei 1
+        Br 0
+      End
+    End
+
+    %fi = Add %fi 1
+    Br 0
+  End
+End
+
+# Upsert entity_summaries if has_summary == 1
+$f44_whs = CmpEq %has_sum 1
+If $f44_whs
+  Call sqlitx::reset(STMT_UPSERT_SUMMARY)
+  Call sqlitx::clear_bindings(STMT_UPSERT_SUMMARY)
+  Call 34(STMT_UPSERT_SUMMARY, 1, %ent_off, %ent_len)
+  $f44_etz = CmpEq %etype_len 0
+  If $f44_etz
+    Call 36(STMT_UPSERT_SUMMARY, 2, DEF_ENT_TYPE.off, DEF_ENT_TYPE.len)
+  Else
+    Call 34(STMT_UPSERT_SUMMARY, 2, %etype_off, %etype_len)
+  End
+  Call 34(STMT_UPSERT_SUMMARY, 3, %sum_off, %sum_len)
+  Call sqlitx::bind_int64(STMT_UPSERT_SUMMARY, 4, %last_mid)
+  Call sqlitx::bind_int64(STMT_UPSERT_SUMMARY, 5, %now_sec)
+  %rc = Call sqlitx::step(STMT_UPSERT_SUMMARY)
+  Call sqlitx::reset(STMT_UPSERT_SUMMARY)
+  $f44_usok = CmpEq %rc SQLITE_DONE
+  $f44_usbad = MaskNot $f44_usok
+  If $f44_usbad
+    Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+    Call 31(500, ERR_DB, 0)
+    Return -500
+  End
+End
+
+# Commit atomic transaction
+%rc = Call 32(SQL_COMMIT.off, SQL_COMMIT.len)
+$f44_cmok = CmpEq %rc 0
+$f44_cmbad = MaskNot $f44_cmok
+If $f44_cmbad
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+# Emit output payload at BT_PAY_OFF (524312)
+Call 30(BT_PAY_OFF, %ep_id)
+$f44_oa = Add BT_PAY_OFF 8
+Call 30($f44_oa, %added)
+$f44_os = Add BT_PAY_OFF 16
+Call 30($f44_os, %sup_cnt)
+$f44_id_bytes = Mul %tot_cnt 8
+$f44_olen = Add 24 $f44_id_bytes
+Call 31(202, ERR_OK, $f44_olen)
+End 0
+
+# Func 45: nep_bitemp::exec_feedback(pkt_len) -> 0 on success | -http_status on error
+Func nep_bitemp::exec_feedback
+local %pkt_len = 0
+local %pos = 1
+local %r_nano = 2
+local %is_exp = 3
+local %ent_off = 4
+local %ent_len = 5
+local %n_ids = 6
+local %ids_off = 7
+local %i = 8
+local %mid = 9
+local %rc = 10
+local %r_norm = 11
+local %w_old = 12
+local %w_new = 13
+
+$f45_p0 = CmpLt %pkt_len 13
+$f45_p1 = CmpGt %pkt_len BT_IN_MAX
+$f45_pbad = MaskOr $f45_p0 $f45_p1
+If $f45_pbad
+  Call 31(400, ERR_FEEDBACK, 0)
+  Return -400
+End
+
+# r_norm_nano (i64, 0..=1_000_000_000)
+%r_nano = Call 28(0)
+$f45_r0 = CmpLt %r_nano 0
+$f45_r1 = CmpGt %r_nano 1000000000
+$f45_rb = MaskOr $f45_r0 $f45_r1
+If $f45_rb
+  Call 31(400, ERR_FEEDBACK, 0)
+  Return -400
+End
+
+# is_explicit (u8, 0 or 1)
+$f45_eb = RegionLoad u8x1 0 8
+%is_exp = Cast $f45_eb
+$f45_exb = CmpGt %is_exp 1
+If $f45_exb
+  Call 31(400, ERR_FEEDBACK, 0)
+  Return -400
+End
+
+# entity_id (u16 + bytes, non-empty)
+%ent_len = Call 26(9)
+%ent_off = 11
+%pos = Add 11 %ent_len
+$f45_ez = CmpEq %ent_len 0
+$f45_pn = Add %pos 2
+$f45_po = CmpGt $f45_pn %pkt_len
+$f45_ebad = MaskOr $f45_ez $f45_po
+If $f45_ebad
+  Call 31(400, ERR_FEEDBACK, 0)
+  Return -400
+End
+
+# n_ids (u16, 1..=100)
+%n_ids = Call 26(%pos)
+%pos = Add %pos 2
+%ids_off = %pos
+$f45_n0 = CmpLt %n_ids 1
+$f45_n1 = CmpGt %n_ids 100
+$f45_nb = MaskOr $f45_n0 $f45_n1
+If $f45_nb
+  Call 31(400, ERR_FEEDBACK, 0)
+  Return -400
+End
+
+$f45_need_b = Mul %n_ids 8
+$f45_end = Add %ids_off $f45_need_b
+$f45_ov = CmpGt $f45_end %pkt_len
+If $f45_ov
+  Call 31(400, ERR_FEEDBACK, 0)
+  Return -400
+End
+
+# Pre-validate all memory_ids > 0
+%i = 0
+Block
+  Loop
+    $f45_vlt = CmpLt %i %n_ids
+    $f45_vdn = MaskNot $f45_vlt
+    BrIf $f45_vdn 1
+    $f45_mo = Mul %i 8
+    $f45_mp = Add %ids_off $f45_mo
+    %mid = Call 28($f45_mp)
+    $f45_mb = CmpLt %mid 1
+    If $f45_mb
+      Call 31(400, ERR_MEM_ID, 0)
+      Return -400
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f45_c1e9 = ConstF64 const=1000000000.0
+$f45_c05 = ConstF64 const=0.5
+$f45_rf = Cast f64x1 %r_nano
+$f45_rn = Div f64x1 $f45_rf $f45_c1e9
+%r_norm = $f45_rn
+
+# BEGIN IMMEDIATE
+%rc = Call 32(SQL_BEGIN.off, SQL_BEGIN.len)
+$f45_bok = CmpEq %rc 0
+$f45_bbad = MaskNot $f45_bok
+If $f45_bbad
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+%i = 0
+Block
+  Loop
+    $f45_lt = CmpLt %i %n_ids
+    $f45_dn = MaskNot $f45_lt
+    BrIf $f45_dn 1
+
+    $f45_io = Mul %i 8
+    $f45_ip = Add %ids_off $f45_io
+    %mid = Call 28($f45_ip)
+
+    Call sqlitx::reset(STMT_SEL_FB)
+    Call sqlitx::clear_bindings(STMT_SEL_FB)
+    Call sqlitx::bind_int64(STMT_SEL_FB, 1, %mid)
+    Call 34(STMT_SEL_FB, 2, %ent_off, %ent_len)
+    %rc = Call sqlitx::step(STMT_SEL_FB)
+    $f45_isdone = CmpEq %rc SQLITE_DONE
+    If $f45_isdone
+      Call sqlitx::reset(STMT_SEL_FB)
+      Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+      Call 31(404, ERR_NOT_FOUND, 0)
+      Return -404
+    End
+    $f45_isrow = CmpEq %rc SQLITE_ROW
+    $f45_serr = MaskNot $f45_isrow
+    If $f45_serr
+      Call sqlitx::reset(STMT_SEL_FB)
+      Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+      Call 31(500, ERR_DB, 0)
+      Return -500
+    End
+    $f45_wo = Call f64x1 sqlitx::column_double(STMT_SEL_FB, 0)
+    %w_old = $f45_wo
+    Call sqlitx::reset(STMT_SEL_FB)
+
+    $f45_wn = Call f64x1 nep_scorer::ema_update(%w_old, %r_norm, %is_exp)
+    %w_new = $f45_wn
+
+    Call sqlitx::reset(STMT_UPD_FB)
+    Call sqlitx::clear_bindings(STMT_UPD_FB)
+    Call sqlitx::bind_double(STMT_UPD_FB, 1, %w_new)
+    Call sqlitx::bind_int64(STMT_UPD_FB, 2, %mid)
+    Call 34(STMT_UPD_FB, 3, %ent_off, %ent_len)
+    %rc = Call sqlitx::step(STMT_UPD_FB)
+    Call sqlitx::reset(STMT_UPD_FB)
+    $f45_uok = CmpEq %rc SQLITE_DONE
+    $f45_ubad = MaskNot $f45_uok
+    If $f45_ubad
+      Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+      Call 31(500, ERR_DB, 0)
+      Return -500
+    End
+
+    $f45_ws = Mul f64x1 %w_new $f45_c1e9
+    $f45_wr = Add f64x1 $f45_ws $f45_c05
+    $f45_wnano = Cast $f45_wr
+    $f45_po_b = Add BT_PAY_OFF 16
+    $f45_po_s = Mul %i 16
+    $f45_po_m = Add $f45_po_b $f45_po_s
+    $f45_po_w = Add $f45_po_m 8
+    Call 30($f45_po_m, %mid)
+    Call 30($f45_po_w, $f45_wnano)
+
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%rc = Call 32(SQL_COMMIT.off, SQL_COMMIT.len)
+$f45_cmok = CmpEq %rc 0
+$f45_cmbad = MaskNot $f45_cmok
+If $f45_cmbad
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+Call 30(BT_PAY_OFF, %is_exp)
+$f45_ou = Add BT_PAY_OFF 8
+Call 30($f45_ou, %n_ids)
+$f45_pb = Mul %n_ids 16
+$f45_olen = Add 16 $f45_pb
+Call 31(200, ERR_OK, $f45_olen)
+End 0
+
+# Func 46: nep_bitemp::exec_invalidate(pkt_len) -> 0 on success | -http_status on error
+Func nep_bitemp::exec_invalidate
+local %pkt_len = 0
+local %pos = 1
+local %now_sec = 2
+local %mid = 3
+local %ent_off = 4
+local %ent_len = 5
+local %vu_off = 6
+local %vu_len = 7
+local %rc = 8
+local %i = 9
+
+$f46_p0 = CmpLt %pkt_len 20
+$f46_p1 = CmpGt %pkt_len BT_IN_MAX
+$f46_pbad = MaskOr $f46_p0 $f46_p1
+If $f46_pbad
+  Call 31(400, ERR_MEM_ID, 0)
+  Return -400
+End
+
+%now_sec = Call 28(0)
+%mid = Call 28(8)
+$f46_mbad = CmpLt %mid 1
+If $f46_mbad
+  Call 31(400, ERR_MEM_ID, 0)
+  Return -400
+End
+
+%ent_len = Call 26(16)
+%ent_off = 18
+%pos = Add 18 %ent_len
+$f46_ez = CmpEq %ent_len 0
+$f46_vn = Add %pos 2
+$f46_vo = CmpGt $f46_vn %pkt_len
+$f46_ebad = MaskOr $f46_ez $f46_vo
+If $f46_ebad
+  Call 31(400, ERR_MEM_ID, 0)
+  Return -400
+End
+
+%vu_len = Call 26(%pos)
+%pos = Add %pos 2
+%vu_off = %pos
+$f46_ve = Add %pos %vu_len
+$f46_vb = CmpGt $f46_ve %pkt_len
+If $f46_vb
+  Call 31(400, ERR_TS, 0)
+  Return -400
+End
+
+%rc = Call nep_bitemp::normalize_iso(%vu_off, %vu_len, %now_sec, BT_TMP_VU)
+$f46_tsb = CmpLt %rc 0
+If $f46_tsb
+  Call 31(400, ERR_TS, 0)
+  Return -400
+End
+
+%rc = Call 32(SQL_BEGIN.off, SQL_BEGIN.len)
+$f46_bok = CmpEq %rc 0
+$f46_bbad = MaskNot $f46_bok
+If $f46_bbad
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+Call sqlitx::reset(STMT_INV_MEM)
+Call sqlitx::clear_bindings(STMT_INV_MEM)
+Call 34(STMT_INV_MEM, 1, BT_TMP_VU, 20)
+Call sqlitx::bind_int64(STMT_INV_MEM, 2, %mid)
+Call 34(STMT_INV_MEM, 3, %ent_off, %ent_len)
+%rc = Call sqlitx::step(STMT_INV_MEM)
+Call sqlitx::reset(STMT_INV_MEM)
+$f46_mok = CmpEq %rc SQLITE_DONE
+$f46_mb2 = MaskNot $f46_mok
+If $f46_mb2
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+$f46_ch = Call sqlitx::changes()
+$f46_ch1 = CmpEq $f46_ch 1
+$f46_chn1 = MaskNot $f46_ch1
+If $f46_chn1
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(404, ERR_NOT_FOUND, 0)
+  Return -404
+End
+
+Call sqlitx::reset(STMT_INV_EDGES)
+Call sqlitx::clear_bindings(STMT_INV_EDGES)
+Call 34(STMT_INV_EDGES, 1, BT_TMP_VU, 20)
+Call sqlitx::bind_int64(STMT_INV_EDGES, 2, %mid)
+Call 34(STMT_INV_EDGES, 3, %ent_off, %ent_len)
+%rc = Call sqlitx::step(STMT_INV_EDGES)
+Call sqlitx::reset(STMT_INV_EDGES)
+$f46_eok = CmpEq %rc SQLITE_DONE
+$f46_eb2 = MaskNot $f46_eok
+If $f46_eb2
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+%rc = Call 32(SQL_COMMIT.off, SQL_COMMIT.len)
+$f46_cmok = CmpEq %rc 0
+$f46_cmbad = MaskNot $f46_cmok
+If $f46_cmbad
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+# Output at BT_PAY_OFF (524312): memory_id(i64) + valid_until_len(u32=20) + valid_until[20]
+Call 30(BT_PAY_OFF, %mid)
+$f46_ol = Add BT_PAY_OFF 8
+Call 29($f46_ol, 20)
+$f46_os = Add BT_PAY_OFF 12
+%i = 0
+Block
+  Loop
+    $f46_lt = CmpLt %i 20
+    $f46_dn = MaskNot $f46_lt
+    BrIf $f46_dn 1
+    $f46_sp = Add BT_TMP_VU %i
+    $f46_dp = Add $f46_os %i
+    $f46_b = RegionLoad u8x1 0 $f46_sp
+    RegionStore u8x1 0 $f46_dp $f46_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call 31(200, ERR_OK, 32)
+End 0
+
+# Func 47: nep_bitemp::exec_bump_access(pkt_len) -> 0 on success | -http_status on error
+$fn_bump = Func nep_bitemp::exec_bump_access
+local %pkt_len = 0
+local %pos = 1
+local %now_sec = 2
+local %ent_off = 3
+local %ent_len = 4
+local %n_ids = 5
+local %ids_off = 6
+local %i = 7
+local %mid = 8
+local %bumped = 9
+local %rc = 10
+
+$f47_p0 = CmpLt %pkt_len 12
+$f47_p1 = CmpGt %pkt_len BT_IN_MAX
+$f47_pbad = MaskOr $f47_p0 $f47_p1
+If $f47_pbad
+  Call 31(400, ERR_MEM_ID, 0)
+  Return -400
+End
+
+%now_sec = Call 28(0)
+%ent_len = Call 26(8)
+%ent_off = 10
+%pos = Add 10 %ent_len
+$f47_ez = CmpEq %ent_len 0
+$f47_nn = Add %pos 2
+$f47_no = CmpGt $f47_nn %pkt_len
+$f47_ebad = MaskOr $f47_ez $f47_no
+If $f47_ebad
+  Call 31(400, ERR_MEM_ID, 0)
+  Return -400
+End
+
+%n_ids = Call 26(%pos)
+%pos = Add %pos 2
+%ids_off = %pos
+$f47_nbad = CmpGt %n_ids 100
+If $f47_nbad
+  Call 31(400, ERR_MEM_ID, 0)
+  Return -400
+End
+
+$f47_need_b = Mul %n_ids 8
+$f47_end = Add %ids_off $f47_need_b
+$f47_ov = CmpGt $f47_end %pkt_len
+If $f47_ov
+  Call 31(400, ERR_MEM_ID, 0)
+  Return -400
+End
+
+$f47_z = CmpEq %n_ids 0
+If $f47_z
+  Call 30(BT_PAY_OFF, 0)
+  Call 31(200, ERR_OK, 8)
+  Return 0
+End
+
+%rc = Call 32(SQL_BEGIN.off, SQL_BEGIN.len)
+$f47_bok = CmpEq %rc 0
+$f47_bbad = MaskNot $f47_bok
+If $f47_bbad
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+%bumped = 0
+%i = 0
+Block
+  Loop
+    $f47_lt = CmpLt %i %n_ids
+    $f47_dn = MaskNot $f47_lt
+    BrIf $f47_dn 1
+
+    $f47_io = Mul %i 8
+    $f47_ip = Add %ids_off $f47_io
+    %mid = Call 28($f47_ip)
+    $f47_posm = CmpGt %mid 0
+    If $f47_posm
+      Call sqlitx::reset(STMT_BUMP_ACCESS)
+      Call sqlitx::clear_bindings(STMT_BUMP_ACCESS)
+      Call sqlitx::bind_int64(STMT_BUMP_ACCESS, 1, %now_sec)
+      Call sqlitx::bind_int64(STMT_BUMP_ACCESS, 2, %mid)
+      Call 34(STMT_BUMP_ACCESS, 3, %ent_off, %ent_len)
+      %rc = Call sqlitx::step(STMT_BUMP_ACCESS)
+      Call sqlitx::reset(STMT_BUMP_ACCESS)
+      $f47_uok = CmpEq %rc SQLITE_DONE
+      $f47_ubad = MaskNot $f47_uok
+      If $f47_ubad
+        Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+        Call 31(500, ERR_DB, 0)
+        Return -500
+      End
+      $f47_ch = Call sqlitx::changes()
+      %bumped = Add %bumped $f47_ch
+    End
+
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%rc = Call 32(SQL_COMMIT.off, SQL_COMMIT.len)
+$f47_cmok = CmpEq %rc 0
+$f47_cmbad = MaskNot $f47_cmok
+If $f47_cmbad
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+Call 30(BT_PAY_OFF, %bumped)
+Call 31(200, ERR_OK, 8)
+End 0
+
+output $fn_bump

@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUL_VERSION: v1.3.1
+      RUL_EXT_SHA: 0d9854a9905a2adef6cd276ca364d8ed4687018a
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -57,6 +58,15 @@ jobs:
             exit 1
           fi
 
+          # 3. Disallow hardcoded user home paths in tracked source, scripts, tests, and workflows
+          home_prefix='/''home/'
+          home_matches="$(git grep -n --fixed-strings "$home_prefix" -- src scripts tests .github || true)"
+          if [[ -n "$home_matches" ]]; then
+            echo "error: hardcoded user home path detected in tracked files:" >&2
+            printf '%s\n' "$home_matches" >&2
+            exit 1
+          fi
+
       - name: Install prebuilt Rul toolchain (${{ env.RUL_VERSION }})
         run: |
           set -euo pipefail
@@ -84,6 +94,20 @@ jobs:
             https://github.com/rul-lang/rul.git "$stdlib_repo"
           git -C "$stdlib_repo" sparse-checkout set stdlib
           echo "RUL_STDLIB=${stdlib_repo}/stdlib" >> "$GITHUB_ENV"
+
+      - name: Sparse-checkout Rul ext (time_iso)
+        run: |
+          set -euo pipefail
+          ext_repo="${RUNNER_TEMP}/rul-ext"
+          rm -rf "$ext_repo"
+          git init "$ext_repo"
+          git -C "$ext_repo" remote add origin https://github.com/rul-lang/rul-ext.git
+          git -C "$ext_repo" sparse-checkout init --cone
+          git -C "$ext_repo" sparse-checkout set time_iso
+          git -C "$ext_repo" fetch --depth 1 origin "${RUL_EXT_SHA}"
+          git -C "$ext_repo" checkout --detach FETCH_HEAD
+          test -f "${ext_repo}/time_iso/time_iso.rul"
+          echo "RUL_EXT=${ext_repo}" >> "$GITHUB_ENV"
 
       - name: Ensure SQLite 3 runtime and CLI
         run: |

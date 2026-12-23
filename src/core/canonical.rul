@@ -1,0 +1,2097 @@
+# NEP Wave 2: Canonical Markdown Directory Sync
+# Capability: cap FS_READ|CLOCK|FFI|DIVERGE (2 new regions: canon.buf, canon.stat)
+#
+# Exported regions (2 total):
+#   - canon.buf  (slot 0, u8:plain,  0..2097152): caller writes --dir path at [0..dir_len),
+#                                                 plus internal scratch, getdents64 buffer,
+#                                                 iterative directory stack, seen/prune lists,
+#                                                 and 1 MiB file read buffer.
+#   - canon.stat (slot 1, i64:plain, 0..256):     [0..8) SysStat buffer;
+#                                                 [16]=scanned, [17]=inserted, [18]=updated,
+#                                                 [19]=unchanged, [20]=pruned, [21]=err_code.
+#
+# Exported functions:
+#   - nep_canon::init() -> i64
+#   - nep_canon::sync_dir(dir_len: i64) -> i64
+
+cap FS_READ|CLOCK|FFI|DIVERGE
+default fg=1 pol=simd
+
+const BUF_CAP = 2097152
+const STAT_CAP = 256
+const PATH_MAX = 4096
+const SCRATCH_CAP = 1048576
+
+# canon.buf layout (total = 2,097,152 bytes)
+const OFF_INPUT_DIR = 0
+const OFF_ROOT_REAL = 4096
+const OFF_CUR_DIR = 8192
+const OFF_FULL_DIR = 12288
+const OFF_ENTRY_PATH = 16384
+const OFF_ENTRY_REAL = 20480
+const OFF_REL_DOC_ID = 24576
+const OFF_CAT = 28672
+const OFF_TITLE = 32768
+const OFF_DENTS = 36864
+const DENTS_CAP = 65536
+const OFF_DIR_STACK = 102400
+const DIR_STACK_CAP = 262144
+const OFF_SEEN_LIST = 364544
+const SEEN_LIST_CAP = 262144
+const OFF_PRUNE_LIST = 626688
+const PRUNE_LIST_CAP = 262144
+const OFF_FILE_BUF = 1048576
+const MAX_FILE_BYTES = 1048576
+const MAX_DEPTH = 16
+const MAX_META_STR = 512
+
+# canon.stat indices
+const STAT_SIZE = 0
+const STAT_MODE = 1
+const STAT_SCANNED = 16
+const STAT_INSERTED = 17
+const STAT_UPDATED = 18
+const STAT_UNCHANGED = 19
+const STAT_PRUNED = 20
+const STAT_ERR = 21
+const STAT_ROOT_LEN = 24
+const STAT_STACK_SP = 25
+const STAT_SEEN_END = 26
+const STAT_PRUNE_END = 27
+
+# Linux x86_64 filesystem constants
+const AT_FDCWD = -100
+const AT_SYMLINK_NOFOLLOW = 256
+const O_RDONLY = 0
+const OPENAT_DIR_FLAGS = 720896
+const S_IFMT = 61440
+const S_IFDIR = 16384
+const S_IFREG = 32768
+const S_IFLNK = 40960
+const CLOCK_REALTIME = 0
+const ERR_EINTR = -4
+
+# SQLite constants and dedicated statement slots (finalized before return)
+const SQLITE_ROW = 100
+const SQLITE_DONE = 101
+const STMT_SELECT_HASH = 50
+const STMT_UPSERT_DOC = 51
+const STMT_LIST_DOCS = 52
+const STMT_DELETE_DOC = 53
+
+# 2 exported regions owned by this module
+export region canon.buf 0
+export region canon.stat 1
+
+# 10 imported regions (exact frozen ABI)
+import region sqlitx.handles 2
+import region sqlitx.sql 3
+import region sqlitx.buf 4
+import region sqlitx.null 5
+import region sha256.msg 6
+import region sha256.key 7
+import region sha256.out 8
+import region sha256.state 9
+import region nep.scratch_a 10
+import region nep.scratch_b 11
+
+# Imported functions (0..11)
+import func sqlitx::exec 0
+import func sqlitx::prepare 1
+import func sqlitx::bind_text 2
+import func sqlitx::bind_int64 3
+import func sqlitx::step 4
+import func sqlitx::reset 5
+import func sqlitx::clear_bindings 6
+import func sqlitx::finalize 7
+import func sqlitx::column_text 8
+import func sha256::init 9
+import func sha256::digest_hex 10
+import func nep_vn::normalize 11
+
+# Exported functions (30..31)
+export func nep_canon::init 30
+export func nep_canon::sync_dir 31
+
+# libc FFI imports (worker_safe=true)
+ffi 0 lib="libc.so.6" sym="openat" params=i64,ptr_nul,i64,i64 ret=i64 worker_safe=true
+ffi 1 lib="libc.so.6" sym="getdents64" params=i64,ptr_mut,i64 ret=i64 worker_safe=true
+ffi 2 lib="libc.so.6" sym="close" params=i64 ret=i64 worker_safe=true
+ffi 3 lib="libc.so.6" sym="realpath" params=ptr_nul,ptr_mut ret=i64 worker_safe=true
+
+data seg 0 {
+  SQL_BEGIN = "BEGIN IMMEDIATE"
+  SQL_COMMIT = "COMMIT"
+  SQL_ROLLBACK = "ROLLBACK"
+  Q_SELECT_HASH = "SELECT file_hash FROM canonical_docs WHERE doc_id = ?1"
+  Q_UPSERT_DOC = "INSERT INTO canonical_docs(doc_id,category,title,content,content_normalized,file_hash,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(doc_id) DO UPDATE SET category=excluded.category,title=excluded.title,content=excluded.content,content_normalized=excluded.content_normalized,file_hash=excluded.file_hash,updated_at=excluded.updated_at"
+  Q_LIST_DOCS = "SELECT doc_id FROM canonical_docs ORDER BY doc_id ASC"
+  Q_DELETE_DOC = "DELETE FROM canonical_docs WHERE doc_id = ?1"
+  CAT_GENERAL = "general"
+}
+
+# Region declarations (2 exported + 10 imported)
+proof auto rule=region_decl target=0 lo=0 hi=BUF_CAP witness=u8:plain
+proof auto rule=region_decl target=1 lo=0 hi=STAT_CAP witness=i64:plain
+proof auto rule=region_decl target=2 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=3 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=5 lo=0 hi=16 witness=u8:plain
+proof auto rule=region_decl target=6 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=7 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=8 lo=0 hi=4096 witness=u8:plain
+proof auto rule=region_decl target=9 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=10 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=11 lo=0 hi=1048576 witness=u8:plain
+
+# Imported function signatures (0..11)
+proof auto rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=2 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=3 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=5 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=6 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=7 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=8 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=9 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=10 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=11 lo=3 hi=i64,i64,i64 witness=i64
+
+# Local helper signatures (12..29) and exports (30..31)
+proof auto rule=func_sig target=12 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=13 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=14 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=15 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=16 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=17 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=18 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=19 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=20 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=21 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=22 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=23 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=24 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=25 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=26 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=27 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=28 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=29 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_canon::init lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_canon::sync_dir lo=1 hi=i64 witness=i64
+
+# Imported function region effects (exact match with exporters)
+func_region_effect func=0 slots=2,3,5 pre=owned post=owned
+func_region_effect func=1 slots=2,3,5 pre=owned post=owned
+func_region_effect func=2 slots=2,4 pre=owned post=owned
+func_region_effect func=3 slot=2 pre=owned post=owned
+func_region_effect func=4 slot=2 pre=owned post=owned
+func_region_effect func=5 slot=2 pre=owned post=owned
+func_region_effect func=6 slot=2 pre=owned post=owned
+func_region_effect func=7 slot=2 pre=owned post=owned
+func_region_effect func=8 slots=2,4 pre=owned post=owned
+func_region_effect func=9 slots=6..=9 pre=owned post=owned
+func_region_effect func=10 slots=6,8,9 pre=owned post=owned
+func_region_effect func=11 slots=10,11 pre=owned post=owned
+
+# Local function region effects
+func_region_effect func=12 slot=0 pre=owned post=owned
+func_region_effect func=13 slot=0 pre=owned post=owned
+func_region_effect func=14 slots=2,3,5 pre=owned post=owned
+func_region_effect func=15 slots=2,3,5 pre=owned post=owned
+func_region_effect func=16 slot=2 pre=owned post=owned
+func_region_effect func=17 slots=0,2,4 pre=owned post=owned
+func_region_effect func=18 slots=0,10 pre=owned post=owned
+func_region_effect func=19 slots=0,1 pre=owned post=owned
+func_region_effect func=20 slots=0,1 pre=owned post=owned
+func_region_effect func=21 slots=0,1,4 pre=owned post=owned
+func_region_effect func=22 slots=0,1 pre=owned post=owned
+func_region_effect func=23 slots=0,1 pre=owned post=owned
+func_region_effect func=24 slot=0 pre=owned post=owned
+func_region_effect func=25 slot=0 pre=owned post=owned
+func_region_effect func=26 slot=0 pre=owned post=owned
+func_region_effect func=27 slot=0 pre=owned post=owned
+func_region_effect func=28 slots=0..=11 pre=owned post=owned
+func_region_effect func=29 slots=0..=5 pre=owned post=owned
+func_region_effect func=nep_canon::init slots=0,1,6..=9 pre=owned post=owned
+func_region_effect func=nep_canon::sync_dir slots=0..=11 pre=owned post=owned
+
+# Func 12: store_u16_buf(off, val) -> 0
+Func 12
+local %off = 0
+local %val = 1
+$f12_lo = BitAnd %val 255
+$f12_sh = ShrU %val 8
+$f12_hi = BitAnd $f12_sh 255
+$f12_b0 = Cast u8x1 $f12_lo
+$f12_b1 = Cast u8x1 $f12_hi
+RegionStore u8x1 0 %off $f12_b0
+$f12_p1 = Add %off 1
+RegionStore u8x1 0 $f12_p1 $f12_b1
+End 0
+
+# Func 13: load_u16_buf(off) -> i64
+Func 13
+local %off = 0
+$f13_p1 = Add %off 1
+$f13_b0 = RegionLoad u8x1 0 %off
+$f13_b1 = RegionLoad u8x1 0 $f13_p1
+$f13_lo = Cast $f13_b0
+$f13_hi = Cast $f13_b1
+$f13_sh = Shl $f13_hi 8
+$f13_v = BitOr $f13_lo $f13_sh
+End $f13_v
+
+# Func 14: exec_sql_seg(seg_off, seg_len) -> rc
+Func 14
+local %soff = 0
+local %slen = 1
+local %i = 2
+$f14_cur = RegionLen 3
+$f14_need = Add %slen 16
+$f14_small = CmpLt $f14_cur $f14_need
+If $f14_small
+  $f14_d = Sub $f14_need $f14_cur
+  RegionGrow 3 $f14_d
+End
+%i = 0
+Block
+  Loop
+    $f14_lt = CmpLt %i %slen
+    $f14_done = MaskNot $f14_lt
+    BrIf $f14_done 1
+    $f14_sp = Add %soff %i
+    $f14_b = ConstDataLoad u8x1 0 $f14_sp
+    RegionStore u8x1 3 %i $f14_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f14_rc = Call sqlitx::exec(%slen)
+End $f14_rc
+
+# Func 15: prep_sql_seg(seg_off, seg_len, stmt_slot) -> rc
+Func 15
+local %soff = 0
+local %slen = 1
+local %slot = 2
+local %i = 3
+$f15_cur = RegionLen 3
+$f15_need = Add %slen 16
+$f15_small = CmpLt $f15_cur $f15_need
+If $f15_small
+  $f15_d = Sub $f15_need $f15_cur
+  RegionGrow 3 $f15_d
+End
+%i = 0
+Block
+  Loop
+    $f15_lt = CmpLt %i %slen
+    $f15_done = MaskNot $f15_lt
+    BrIf $f15_done 1
+    $f15_sp = Add %soff %i
+    $f15_b = ConstDataLoad u8x1 0 $f15_sp
+    RegionStore u8x1 3 %i $f15_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f15_rc = Call sqlitx::prepare(%slen, %slot)
+End $f15_rc
+
+# Func 16: finalize_stmts() -> 0
+Func 16
+Call sqlitx::finalize(STMT_SELECT_HASH)
+Call sqlitx::finalize(STMT_UPSERT_DOC)
+Call sqlitx::finalize(STMT_LIST_DOCS)
+Call sqlitx::finalize(STMT_DELETE_DOC)
+End 0
+
+# Func 17: bind_text_from_buf(stmt_slot, bind_idx, buf_off, len) -> rc
+Func 17
+local %slot = 0
+local %bidx = 1
+local %boff = 2
+local %len = 3
+local %i = 4
+$f17_cur = RegionLen 4
+$f17_small = CmpLt $f17_cur %len
+If $f17_small
+  $f17_d = Sub %len $f17_cur
+  RegionGrow 4 $f17_d
+End
+%i = 0
+Block
+  Loop
+    $f17_lt = CmpLt %i %len
+    $f17_done = MaskNot $f17_lt
+    BrIf $f17_done 1
+    $f17_p = Add %boff %i
+    $f17_b = RegionLoad u8x1 0 $f17_p
+    RegionStore u8x1 4 %i $f17_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f17_rc = Call sqlitx::bind_text(%slot, %bidx, %len)
+End $f17_rc
+
+# Func 18: call_realpath(src_off, src_len, dst_off) -> resolved len (>0) or -1
+# Copies canon.buf[src_off..+src_len] into nep.scratch_a[0..src_len] with NUL terminator
+# (rejecting any interior NUL byte), leases nep.scratch_a, calls libc realpath into
+# canon.buf[dst_off..+4096], ends lease, and returns resolved NUL-terminated length.
+Func 18
+local %soff = 0
+local %slen = 1
+local %doff = 2
+local %i = 3
+local %ret = 4
+local %rlen = 5
+
+$f18_b0 = CmpLt %slen 1
+$f18_b1 = CmpGt %slen 4095
+$f18_bad = MaskOr $f18_b0 $f18_b1
+If $f18_bad
+  Return -1
+End
+
+%i = 0
+Block
+  Loop
+    $f18_lt = CmpLt %i %slen
+    $f18_done = MaskNot $f18_lt
+    BrIf $f18_done 1
+    $f18_p = Add %soff %i
+    $f18_b = RegionLoad u8x1 0 $f18_p
+    $f18_ci = Cast $f18_b
+    $f18_is0 = CmpEq $f18_ci 0
+    If $f18_is0
+      Return -1
+    End
+    RegionStore u8x1 10 %i $f18_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f18_nul = Cast u8x1 0
+RegionStore u8x1 10 %slen $f18_nul
+
+$f18_z = ConstI64 0
+$f18_nlen = Add %slen 1
+$f18_doff = LocalGet 2
+$f18_pmax = ConstI64 PATH_MAX
+RegionLease u8x1 a=10 b=0
+$f18_in = FfiBuf i64x1 a=10 b=ptr_nul c=$f18_z d=$f18_nlen
+$f18_out = FfiBuf i64x1 a=0 b=ptr_mut c=$f18_doff d=$f18_pmax
+%ret = FfiCall i64x1 a=3 b=$f18_in c=$f18_out d=none
+RegionEndLease u8x1 a=10 b=0
+
+$f18_fail = CmpEq %ret 0
+If $f18_fail
+  Return -1
+End
+
+%rlen = 0
+Block
+  Loop
+    $f18_lt2 = CmpLt %rlen PATH_MAX
+    $f18_done2 = MaskNot $f18_lt2
+    BrIf $f18_done2 1
+    $f18_rp = Add %doff %rlen
+    $f18_rb = RegionLoad u8x1 0 $f18_rp
+    $f18_ri = Cast $f18_rb
+    $f18_is_z = CmpEq $f18_ri 0
+    If $f18_is_z
+      Br 2
+    End
+    %rlen = Add %rlen 1
+    Br 0
+  End
+End
+$f18_r0 = CmpLt %rlen 1
+$f18_rmax = CmpGt %rlen 4095
+$f18_rbad = MaskOr $f18_r0 $f18_rmax
+If $f18_rbad
+  Return -1
+End
+End %rlen
+
+# Func 19: is_strictly_inside_root(real_off, real_len) -> 1 if strictly inside root_real + "/" else 0
+Func 19
+local %roff = 0
+local %rlen = 1
+local %root_len = 2
+local %i = 3
+
+%root_len = RegionLoad i64x1 1 STAT_ROOT_LEN
+$f19_is_r1 = CmpEq %root_len 1
+If $f19_is_r1
+  $f19_r0b = RegionLoad u8x1 0 OFF_ROOT_REAL
+  $f19_r0 = Cast $f19_r0b
+  $f19_rslash = CmpEq $f19_r0 47
+  If $f19_rslash
+    $f19_gt1 = CmpGt %rlen 1
+    $f19_e0b = RegionLoad u8x1 0 %roff
+    $f19_e0 = Cast $f19_e0b
+    $f19_esl = CmpEq $f19_e0 47
+    $f19_ok1 = MaskAnd $f19_gt1 $f19_esl
+    If $f19_ok1
+      Return 1
+    End
+    Return 0
+  End
+End
+
+$f19_min = Add %root_len 1
+$f19_gt = CmpGt %rlen $f19_min
+$f19_short = MaskNot $f19_gt
+If $f19_short
+  Return 0
+End
+
+$f19_sp = Add %roff %root_len
+$f19_sb = RegionLoad u8x1 0 $f19_sp
+$f19_si = Cast $f19_sb
+$f19_issl = CmpEq $f19_si 47
+$f19_notsl = MaskNot $f19_issl
+If $f19_notsl
+  Return 0
+End
+
+%i = 0
+Block
+  Loop
+    $f19_lt = CmpLt %i %root_len
+    $f19_done = MaskNot $f19_lt
+    BrIf $f19_done 1
+    $f19_p0 = Add OFF_ROOT_REAL %i
+    $f19_p1 = Add %roff %i
+    $f19_b0 = RegionLoad u8x1 0 $f19_p0
+    $f19_b1 = RegionLoad u8x1 0 $f19_p1
+    $f19_c0 = Cast $f19_b0
+    $f19_c1 = Cast $f19_b1
+    $f19_eq = CmpEq $f19_c0 $f19_c1
+    $f19_diff = MaskNot $f19_eq
+    If $f19_diff
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 20: seen_contains_buf(off, len) -> 1 if canon.buf[off..+len] is in seen_list else 0
+Func 20
+local %off = 0
+local %len = 1
+local %end = 2
+local %p = 3
+local %elen = 4
+local %i = 5
+local %eq = 6
+
+%end = RegionLoad i64x1 1 STAT_SEEN_END
+%p = 0
+Block
+  Loop
+    $f20_lt = CmpLt %p %end
+    $f20_done = MaskNot $f20_lt
+    BrIf $f20_done 1
+    $f20_lp = Add OFF_SEEN_LIST %p
+    %elen = Call 13($f20_lp)
+    $f20_same_len = CmpEq %elen %len
+    If $f20_same_len
+      %eq = 1
+      %i = 0
+      Block
+        Loop
+          $f20_lt2 = CmpLt %i %len
+          $f20_d2 = MaskNot $f20_lt2
+          BrIf $f20_d2 1
+          $f20_p0 = Add $f20_lp 2
+          $f20_p0i = Add $f20_p0 %i
+          $f20_p1i = Add %off %i
+          $f20_b0 = RegionLoad u8x1 0 $f20_p0i
+          $f20_b1 = RegionLoad u8x1 0 $f20_p1i
+          $f20_c0 = Cast $f20_b0
+          $f20_c1 = Cast $f20_b1
+          $f20_eb = CmpEq $f20_c0 $f20_c1
+          $f20_nb = MaskNot $f20_eb
+          If $f20_nb
+            %eq = 0
+            Br 2
+          End
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      $f20_hit = CmpEq %eq 1
+      If $f20_hit
+        Return 1
+      End
+    End
+    $f20_step = Add %elen 2
+    %p = Add %p $f20_step
+    Br 0
+  End
+End
+End 0
+
+# Func 21: seen_contains_sqlbuf(len) -> 1 if sqlitx.buf[0..len] is in seen_list else 0
+Func 21
+local %len = 0
+local %end = 1
+local %p = 2
+local %elen = 3
+local %i = 4
+local %eq = 5
+
+%end = RegionLoad i64x1 1 STAT_SEEN_END
+%p = 0
+Block
+  Loop
+    $f21_lt = CmpLt %p %end
+    $f21_done = MaskNot $f21_lt
+    BrIf $f21_done 1
+    $f21_lp = Add OFF_SEEN_LIST %p
+    %elen = Call 13($f21_lp)
+    $f21_same_len = CmpEq %elen %len
+    If $f21_same_len
+      %eq = 1
+      %i = 0
+      Block
+        Loop
+          $f21_lt2 = CmpLt %i %len
+          $f21_d2 = MaskNot $f21_lt2
+          BrIf $f21_d2 1
+          $f21_p0 = Add $f21_lp 2
+          $f21_p0i = Add $f21_p0 %i
+          $f21_b0 = RegionLoad u8x1 0 $f21_p0i
+          $f21_b1 = RegionLoad u8x1 4 %i
+          $f21_c0 = Cast $f21_b0
+          $f21_c1 = Cast $f21_b1
+          $f21_eb = CmpEq $f21_c0 $f21_c1
+          $f21_nb = MaskNot $f21_eb
+          If $f21_nb
+            %eq = 0
+            Br 2
+          End
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      $f21_hit = CmpEq %eq 1
+      If $f21_hit
+        Return 1
+      End
+    End
+    $f21_step = Add %elen 2
+    %p = Add %p $f21_step
+    Br 0
+  End
+End
+End 0
+
+# Func 22: seen_append(off, len) -> 0 or -3 on overflow
+Func 22
+local %off = 0
+local %len = 1
+local %end = 2
+local %dst = 3
+local %i = 4
+
+%end = RegionLoad i64x1 1 STAT_SEEN_END
+$f22_need = Add %end %len
+$f22_need2 = Add $f22_need 2
+$f22_ovf = CmpGt $f22_need2 SEEN_LIST_CAP
+If $f22_ovf
+  Return -3
+End
+%dst = Add OFF_SEEN_LIST %end
+Call 12(%dst, %len)
+%dst = Add %dst 2
+%i = 0
+Block
+  Loop
+    $f22_lt = CmpLt %i %len
+    $f22_done = MaskNot $f22_lt
+    BrIf $f22_done 1
+    $f22_sp = Add %off %i
+    $f22_dp = Add %dst %i
+    $f22_b = RegionLoad u8x1 0 $f22_sp
+    RegionStore u8x1 0 $f22_dp $f22_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+RegionStore i64x1 1 STAT_SEEN_END $f22_need2
+End 0
+
+# Func 23: stack_push(rel_off, rel_len, depth) -> 0 or -2 on depth/stack overflow
+# Frame layout in OFF_DIR_STACK: [rel_bytes (rel_len), depth (u16), rel_len (u16)]
+Func 23
+local %roff = 0
+local %rlen = 1
+local %depth = 2
+local %sp = 3
+local %dst = 4
+local %i = 5
+
+$f23_deep = CmpGt %depth MAX_DEPTH
+If $f23_deep
+  Return -2
+End
+$f23_badl = CmpGt %rlen 4095
+If $f23_badl
+  Return -2
+End
+%sp = RegionLoad i64x1 1 STAT_STACK_SP
+$f23_need = Add %sp %rlen
+$f23_need4 = Add $f23_need 4
+$f23_ovf = CmpGt $f23_need4 DIR_STACK_CAP
+If $f23_ovf
+  Return -2
+End
+%dst = Add OFF_DIR_STACK %sp
+%i = 0
+Block
+  Loop
+    $f23_lt = CmpLt %i %rlen
+    $f23_done = MaskNot $f23_lt
+    BrIf $f23_done 1
+    $f23_sp = Add %roff %i
+    $f23_dp = Add %dst %i
+    $f23_b = RegionLoad u8x1 0 $f23_sp
+    RegionStore u8x1 0 $f23_dp $f23_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f23_dpos = Add %dst %rlen
+Call 12($f23_dpos, %depth)
+$f23_lpos = Add $f23_dpos 2
+Call 12($f23_lpos, %rlen)
+RegionStore i64x1 1 STAT_STACK_SP $f23_need4
+End 0
+
+# Func 24: has_md_ext(name_off, name_len) -> 1 if ends with .md/.MD else 0
+Func 24
+local %noff = 0
+local %nlen = 1
+$f24_short = CmpLt %nlen 4
+If $f24_short
+  Return 0
+End
+$f24_p0 = Add %noff %nlen
+$f24_pd = Sub $f24_p0 3
+$f24_pm = Sub $f24_p0 2
+$f24_px = Sub $f24_p0 1
+$f24_bd = RegionLoad u8x1 0 $f24_pd
+$f24_bm = RegionLoad u8x1 0 $f24_pm
+$f24_bx = RegionLoad u8x1 0 $f24_px
+$f24_cd = Cast $f24_bd
+$f24_cm = Cast $f24_bm
+$f24_cx = Cast $f24_bx
+$f24_dot = CmpEq $f24_cd 46
+$f24_ml = CmpEq $f24_cm 109
+$f24_mu = CmpEq $f24_cm 77
+$f24_ism = MaskOr $f24_ml $f24_mu
+$f24_dl = CmpEq $f24_cx 100
+$f24_du = CmpEq $f24_cx 68
+$f24_isd = MaskOr $f24_dl $f24_du
+$f24_md = MaskAnd $f24_ism $f24_isd
+$f24_ok = MaskAnd $f24_dot $f24_md
+If $f24_ok
+  Return 1
+End
+End 0
+
+# Func 25: validate_dname(name_off, name_len) -> 0 (skip . or ..), 1 (valid), -2 (traversal)
+Func 25
+local %noff = 0
+local %nlen = 1
+local %i = 2
+local %c = 3
+
+$f25_empty = CmpLt %nlen 1
+If $f25_empty
+  Return -2
+End
+$f25_len1 = CmpEq %nlen 1
+If $f25_len1
+  $f25_b0 = RegionLoad u8x1 0 %noff
+  $f25_c0 = Cast $f25_b0
+  $f25_d0 = CmpEq $f25_c0 46
+  If $f25_d0
+    Return 0
+  End
+End
+$f25_len2 = CmpEq %nlen 2
+If $f25_len2
+  $f25_b0_2 = RegionLoad u8x1 0 %noff
+  $f25_p1 = Add %noff 1
+  $f25_b1 = RegionLoad u8x1 0 $f25_p1
+  $f25_c0_2 = Cast $f25_b0_2
+  $f25_c1 = Cast $f25_b1
+  $f25_e0 = CmpEq $f25_c0_2 46
+  $f25_e1 = CmpEq $f25_c1 46
+  $f25_dd = MaskAnd $f25_e0 $f25_e1
+  If $f25_dd
+    Return 0
+  End
+End
+
+%i = 0
+Block
+  Loop
+    $f25_lt = CmpLt %i %nlen
+    $f25_done = MaskNot $f25_lt
+    BrIf $f25_done 1
+    $f25_p = Add %noff %i
+    $f25_b = RegionLoad u8x1 0 $f25_p
+    %c = Cast $f25_b
+    $f25_sl = CmpEq %c 47
+    If $f25_sl
+      Return -2
+    End
+    $f25_dot = CmpEq %c 46
+    If $f25_dot
+      $f25_ip1 = Add %i 1
+      $f25_has_n = CmpLt $f25_ip1 %nlen
+      If $f25_has_n
+        $f25_pn = Add %noff $f25_ip1
+        $f25_bn = RegionLoad u8x1 0 $f25_pn
+        $f25_cn = Cast $f25_bn
+        $f25_dot2 = CmpEq $f25_cn 46
+        If $f25_dot2
+          Return -2
+        End
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 26: extract_category(rel_len) -> cat_len (writes OFF_CAT)
+Func 26
+local %rlen = 0
+local %i = 1
+local %slash = 2
+local %clen = 3
+
+%slash = -1
+%i = 0
+Block
+  Loop
+    $f26_lt = CmpLt %i %rlen
+    $f26_done = MaskNot $f26_lt
+    BrIf $f26_done 1
+    $f26_p = Add OFF_REL_DOC_ID %i
+    $f26_b = RegionLoad u8x1 0 $f26_p
+    $f26_c = Cast $f26_b
+    $f26_iss = CmpEq $f26_c 47
+    If $f26_iss
+      %slash = %i
+      Br 2
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f26_has_cat = CmpGt %slash 0
+If $f26_has_cat
+  %clen = %slash
+  $f26_gt = CmpGt %clen MAX_META_STR
+  If $f26_gt
+    %clen = MAX_META_STR
+  End
+  %i = 0
+  Block
+    Loop
+      $f26_lt2 = CmpLt %i %clen
+      $f26_d2 = MaskNot $f26_lt2
+      BrIf $f26_d2 1
+      $f26_sp = Add OFF_REL_DOC_ID %i
+      $f26_dp = Add OFF_CAT %i
+      $f26_b2 = RegionLoad u8x1 0 $f26_sp
+      RegionStore u8x1 0 $f26_dp $f26_b2
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return %clen
+End
+
+# Default category: "general"
+%i = 0
+Block
+  Loop
+    $f26_lt3 = CmpLt %i CAT_GENERAL.len
+    $f26_d3 = MaskNot $f26_lt3
+    BrIf $f26_d3 1
+    $f26_gp = Add CAT_GENERAL.off %i
+    $f26_gb = ConstDataLoad u8x1 0 $f26_gp
+    $f26_dp3 = Add OFF_CAT %i
+    RegionStore u8x1 0 $f26_dp3 $f26_gb
+    %i = Add %i 1
+    Br 0
+  End
+End
+End CAT_GENERAL.len
+
+# Func 27: extract_title(file_len, name_off, name_len) -> title_len (writes OFF_TITLE)
+# First line starting with "# " (strip leading '#' and spaces, trim \r\n and trailing spaces),
+# else filename stem without ".md".
+Func 27
+local %flen = 0
+local %noff = 1
+local %nlen = 2
+local %pos = 3
+local %le = 4
+local %ts = 5
+local %te = 6
+local %tlen = 7
+local %i = 8
+local %ch = 9
+
+%pos = 0
+# Skip optional UTF-8 BOM (EF BB BF)
+$f27_ge3 = CmpGt %flen 2
+If $f27_ge3
+  $f27_b0 = RegionLoad u8x1 0 OFF_FILE_BUF
+  $f27_p1 = Add OFF_FILE_BUF 1
+  $f27_p2 = Add OFF_FILE_BUF 2
+  $f27_b1 = RegionLoad u8x1 0 $f27_p1
+  $f27_b2 = RegionLoad u8x1 0 $f27_p2
+  $f27_c0 = Cast $f27_b0
+  $f27_c1 = Cast $f27_b1
+  $f27_c2 = Cast $f27_b2
+  $f27_e0 = CmpEq $f27_c0 239
+  $f27_e1 = CmpEq $f27_c1 187
+  $f27_e2 = CmpEq $f27_c2 191
+  $f27_m01 = MaskAnd $f27_e0 $f27_e1
+  $f27_bom = MaskAnd $f27_m01 $f27_e2
+  If $f27_bom
+    %pos = 3
+  End
+End
+
+Block
+  Loop
+    $f27_lt = CmpLt %pos %flen
+    $f27_done = MaskNot $f27_lt
+    BrIf $f27_done 1
+    # Find end of current line
+    %le = %pos
+    Block
+      Loop
+        $f27_lt2 = CmpLt %le %flen
+        $f27_d2 = MaskNot $f27_lt2
+        BrIf $f27_d2 1
+        $f27_lp = Add OFF_FILE_BUF %le
+        $f27_lb = RegionLoad u8x1 0 $f27_lp
+        $f27_lc = Cast $f27_lb
+        $f27_nl = CmpEq $f27_lc 10
+        If $f27_nl
+          Br 2
+        End
+        %le = Add %le 1
+        Br 0
+      End
+    End
+    $f27_llen = Sub %le %pos
+    $f27_ge2 = CmpGt $f27_llen 1
+    If $f27_ge2
+      $f27_h0p = Add OFF_FILE_BUF %pos
+      $f27_h1p = Add $f27_h0p 1
+      $f27_h0b = RegionLoad u8x1 0 $f27_h0p
+      $f27_h1b = RegionLoad u8x1 0 $f27_h1p
+      $f27_h0 = Cast $f27_h0b
+      $f27_h1 = Cast $f27_h1b
+      $f27_ish = CmpEq $f27_h0 35
+      $f27_issp = CmpEq $f27_h1 32
+      $f27_hdr = MaskAnd $f27_ish $f27_issp
+      If $f27_hdr
+        %ts = Add %pos 1
+        Block
+          Loop
+            $f27_lt3 = CmpLt %ts %le
+            $f27_d3 = MaskNot $f27_lt3
+            BrIf $f27_d3 1
+            $f27_tp = Add OFF_FILE_BUF %ts
+            $f27_tb = RegionLoad u8x1 0 $f27_tp
+            %ch = Cast $f27_tb
+            $f27_sp = CmpEq %ch 32
+            $f27_nsp = MaskNot $f27_sp
+            If $f27_nsp
+              Br 2
+            End
+            %ts = Add %ts 1
+            Br 0
+          End
+        End
+        %te = %le
+        Block
+          Loop
+            $f27_gt4 = CmpGt %te %ts
+            $f27_d4 = MaskNot $f27_gt4
+            BrIf $f27_d4 1
+            $f27_tm1 = Sub %te 1
+            $f27_tp2 = Add OFF_FILE_BUF $f27_tm1
+            $f27_tb2 = RegionLoad u8x1 0 $f27_tp2
+            %ch = Cast $f27_tb2
+            $f27_cr = CmpEq %ch 13
+            $f27_lf = CmpEq %ch 10
+            $f27_sp2 = CmpEq %ch 32
+            $f27_crlf = MaskOr $f27_cr $f27_lf
+            $f27_tr = MaskOr $f27_crlf $f27_sp2
+            $f27_ntr = MaskNot $f27_tr
+            If $f27_ntr
+              Br 2
+            End
+            %te = Sub %te 1
+            Br 0
+          End
+        End
+        %tlen = Sub %te %ts
+        $f27_has_t = CmpGt %tlen 0
+        If $f27_has_t
+          $f27_ov = CmpGt %tlen MAX_META_STR
+          If $f27_ov
+            %tlen = MAX_META_STR
+          End
+          %i = 0
+          Block
+            Loop
+              $f27_lt5 = CmpLt %i %tlen
+              $f27_d5 = MaskNot $f27_lt5
+              BrIf $f27_d5 1
+              $f27_sp5 = Add OFF_FILE_BUF %ts
+              $f27_sp5i = Add $f27_sp5 %i
+              $f27_dp5 = Add OFF_TITLE %i
+              $f27_b5 = RegionLoad u8x1 0 $f27_sp5i
+              RegionStore u8x1 0 $f27_dp5 $f27_b5
+              %i = Add %i 1
+              Br 0
+            End
+          End
+          Return %tlen
+        End
+      End
+    End
+    %pos = Add %le 1
+    Br 0
+  End
+End
+
+# Fallback: filename stem without .md
+%tlen = Sub %nlen 3
+$f27_neg = CmpLt %tlen 0
+If $f27_neg
+  %tlen = 0
+End
+$f27_ov2 = CmpGt %tlen MAX_META_STR
+If $f27_ov2
+  %tlen = MAX_META_STR
+End
+%i = 0
+Block
+  Loop
+    $f27_lt6 = CmpLt %i %tlen
+    $f27_d6 = MaskNot $f27_lt6
+    BrIf $f27_d6 1
+    $f27_sp6 = Add %noff %i
+    $f27_dp6 = Add OFF_TITLE %i
+    $f27_b6 = RegionLoad u8x1 0 $f27_sp6
+    RegionStore u8x1 0 $f27_dp6 $f27_b6
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %tlen
+
+# Func 28: process_md_file(rel_len, entry_len, name_off, name_len) -> 0 or negative error
+Func 28
+local %rel_len = 0
+local %entry_len = 1
+local %name_off = 2
+local %name_len = 3
+local %rlen = 4
+local %inside = 5
+local %fsize = 6
+local %fd = 7
+local %total = 8
+local %n = 9
+local %i = 10
+local %rc = 11
+local %exists = 12
+local %same_hash = 13
+local %cat_len = 14
+local %title_len = 15
+local %norm_len = 16
+local %now_sec = 17
+
+# Double-check realpath of regular .md file stays strictly inside root_real + "/"
+%rlen = Call 18(OFF_ENTRY_PATH, %entry_len, OFF_ENTRY_REAL)
+$f28_rbad = CmpLt %rlen 1
+If $f28_rbad
+  Return -2
+End
+%inside = Call 19(OFF_ENTRY_REAL, %rlen)
+$f28_esc = CmpEq %inside 0
+If $f28_esc
+  Return -2
+End
+
+# Skip if this doc_id was already processed (e.g. reachable via safe internal symlink)
+$f28_dup = Call 20(OFF_REL_DOC_ID, %rel_len)
+$f28_is_dup = CmpEq $f28_dup 1
+If $f28_is_dup
+  Return 0
+End
+
+# Check stat size <= 1 MiB
+%fsize = RegionLoad i64x1 1 STAT_SIZE
+$f28_sneg = CmpLt %fsize 0
+$f28_sbig = CmpGt %fsize MAX_FILE_BYTES
+$f28_sbad = MaskOr $f28_sneg $f28_sbig
+If $f28_sbad
+  Return -3
+End
+
+# Open file via SysOpenAt(AT_FDCWD, canon.buf, OFF_ENTRY_PATH, entry_len, O_RDONLY, 0)
+$f28_atcwd = ConstI64 AT_FDCWD
+$f28_poff = ConstI64 OFF_ENTRY_PATH
+$f28_plen = LocalGet 1
+$f28_ord = ConstI64 O_RDONLY
+$f28_z0 = ConstI64 0
+CallArg i64x1 a=$f28_poff b=$f28_plen c=$f28_ord d=$f28_z0
+%fd = SysOpenAt i64x1 a=$f28_atcwd b=0
+$f28_fdbad = CmpLt %fd 3
+If $f28_fdbad
+  Return -3
+End
+
+# Read loop up to MAX_FILE_BYTES
+%total = 0
+Block
+  Loop
+    $f28_rem = Sub MAX_FILE_BYTES %total
+    $f28_full = CmpLt $f28_rem 1
+    BrIf $f28_full 1
+    $f28_dst = Add OFF_FILE_BUF %total
+    %n = SysRead %fd 0 $f28_dst $f28_rem
+    $f28_eof = CmpEq %n 0
+    If $f28_eof
+      Br 2
+    End
+    $f28_eintr = CmpEq %n ERR_EINTR
+    If $f28_eintr
+      Br 1
+    End
+    $f28_rerr = CmpLt %n 0
+    If $f28_rerr
+      SysClose %fd
+      Return -3
+    End
+    %total = Add %total %n
+    Br 0
+  End
+End
+
+# If file filled 1 MiB, probe 1 extra byte to fail-closed on > 1 MiB files
+$f28_at_max = CmpEq %total MAX_FILE_BYTES
+If $f28_at_max
+  Block
+    Loop
+      %n = SysRead %fd 10 0 1
+      $f28_eintr2 = CmpEq %n ERR_EINTR
+      If $f28_eintr2
+        Br 1
+      End
+      $f28_extra = CmpGt %n 0
+      $f28_rerr2 = CmpLt %n 0
+      $f28_ovf = MaskOr $f28_extra $f28_rerr2
+      If $f28_ovf
+        SysClose %fd
+        Return -3
+      End
+      Br 1
+    End
+  End
+End
+SysClose %fd
+
+# Record doc_id in seen_list and increment scanned
+%rc = Call 22(OFF_REL_DOC_ID, %rel_len)
+$f28_sfail = CmpLt %rc 0
+If $f28_sfail
+  Return -3
+End
+$f28_sc = RegionLoad i64x1 1 STAT_SCANNED
+$f28_sc1 = Add $f28_sc 1
+RegionStore i64x1 1 STAT_SCANNED $f28_sc1
+
+# Compute 64-char hex SHA-256 into sha256.out[0..64)
+$f28_mlen = RegionLen 6
+$f28_msmall = CmpLt $f28_mlen %total
+If $f28_msmall
+  $f28_md = Sub %total $f28_mlen
+  RegionGrow 6 $f28_md
+End
+%i = 0
+Block
+  Loop
+    $f28_lt = CmpLt %i %total
+    $f28_done = MaskNot $f28_lt
+    BrIf $f28_done 1
+    $f28_fp = Add OFF_FILE_BUF %i
+    $f28_fb = RegionLoad u8x1 0 $f28_fp
+    RegionStore u8x1 6 %i $f28_fb
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call sha256::digest_hex(0, %total, 0)
+$f28_hbad = CmpEq %rc 64
+$f28_hfail = MaskNot $f28_hbad
+If $f28_hfail
+  Return -3
+End
+
+# Check existing file_hash in canonical_docs
+Call sqlitx::reset(STMT_SELECT_HASH)
+Call sqlitx::clear_bindings(STMT_SELECT_HASH)
+%rc = Call 17(STMT_SELECT_HASH, 1, OFF_REL_DOC_ID, %rel_len)
+$f28_b1ok = CmpEq %rc 0
+$f28_b1bad = MaskNot $f28_b1ok
+If $f28_b1bad
+  Call sqlitx::reset(STMT_SELECT_HASH)
+  Return -4
+End
+%rc = Call sqlitx::step(STMT_SELECT_HASH)
+%exists = 0
+%same_hash = 0
+$f28_is_row = CmpEq %rc SQLITE_ROW
+If $f28_is_row
+  %exists = 1
+  $f28_old_len = Call sqlitx::column_text(STMT_SELECT_HASH, 0)
+  $f28_is64 = CmpEq $f28_old_len 64
+  If $f28_is64
+    %same_hash = 1
+    %i = 0
+    Block
+      Loop
+        $f28_lt2 = CmpLt %i 64
+        $f28_d2 = MaskNot $f28_lt2
+        BrIf $f28_d2 1
+        $f28_hb0 = RegionLoad u8x1 4 %i
+        $f28_hb1 = RegionLoad u8x1 8 %i
+        $f28_hc0 = Cast $f28_hb0
+        $f28_hc1 = Cast $f28_hb1
+        $f28_heq = CmpEq $f28_hc0 $f28_hc1
+        $f28_hneq = MaskNot $f28_heq
+        If $f28_hneq
+          %same_hash = 0
+          Br 2
+        End
+        %i = Add %i 1
+        Br 0
+      End
+    End
+  End
+Else
+  $f28_is_done = CmpEq %rc SQLITE_DONE
+  $f28_not_done = MaskNot $f28_is_done
+  If $f28_not_done
+    Call sqlitx::reset(STMT_SELECT_HASH)
+    Return -4
+  End
+End
+Call sqlitx::reset(STMT_SELECT_HASH)
+
+$f28_unch = CmpEq %same_hash 1
+If $f28_unch
+  $f28_uc = RegionLoad i64x1 1 STAT_UNCHANGED
+  $f28_uc1 = Add $f28_uc 1
+  RegionStore i64x1 1 STAT_UNCHANGED $f28_uc1
+  Return 0
+End
+
+# Extract category, title, and Vietnamese-normalized content
+%cat_len = Call 26(%rel_len)
+%title_len = Call 27(%total, %name_off, %name_len)
+
+%i = 0
+Block
+  Loop
+    $f28_lt3 = CmpLt %i %total
+    $f28_d3 = MaskNot $f28_lt3
+    BrIf $f28_d3 1
+    $f28_fp3 = Add OFF_FILE_BUF %i
+    $f28_fb3 = RegionLoad u8x1 0 $f28_fp3
+    RegionStore u8x1 10 %i $f28_fb3
+    %i = Add %i 1
+    Br 0
+  End
+End
+%norm_len = Call nep_vn::normalize(0, %total, 0)
+$f28_nbad = CmpLt %norm_len 0
+If $f28_nbad
+  Return -3
+End
+
+$f28_ns = SysClockGettime CLOCK_REALTIME
+%now_sec = Div $f28_ns 1000000000
+
+# Upsert row into canonical_docs (FTS5 triggers sync automatically)
+Call sqlitx::reset(STMT_UPSERT_DOC)
+Call sqlitx::clear_bindings(STMT_UPSERT_DOC)
+
+%rc = Call 17(STMT_UPSERT_DOC, 1, OFF_REL_DOC_ID, %rel_len)
+$f28_u1 = CmpEq %rc 0
+$f28_u1b = MaskNot $f28_u1
+If $f28_u1b
+  Call sqlitx::reset(STMT_UPSERT_DOC)
+  Return -4
+End
+
+%rc = Call 17(STMT_UPSERT_DOC, 2, OFF_CAT, %cat_len)
+$f28_u2 = CmpEq %rc 0
+$f28_u2b = MaskNot $f28_u2
+If $f28_u2b
+  Call sqlitx::reset(STMT_UPSERT_DOC)
+  Return -4
+End
+
+%rc = Call 17(STMT_UPSERT_DOC, 3, OFF_TITLE, %title_len)
+$f28_u3 = CmpEq %rc 0
+$f28_u3b = MaskNot $f28_u3
+If $f28_u3b
+  Call sqlitx::reset(STMT_UPSERT_DOC)
+  Return -4
+End
+
+%rc = Call 17(STMT_UPSERT_DOC, 4, OFF_FILE_BUF, %total)
+$f28_u4 = CmpEq %rc 0
+$f28_u4b = MaskNot $f28_u4
+If $f28_u4b
+  Call sqlitx::reset(STMT_UPSERT_DOC)
+  Return -4
+End
+
+# Bind ?5 = content_normalized from nep.scratch_b[0..norm_len)
+$f28_bcur = RegionLen 4
+$f28_bsm = CmpLt $f28_bcur %norm_len
+If $f28_bsm
+  $f28_bd = Sub %norm_len $f28_bcur
+  RegionGrow 4 $f28_bd
+End
+%i = 0
+Block
+  Loop
+    $f28_lt4 = CmpLt %i %norm_len
+    $f28_d4 = MaskNot $f28_lt4
+    BrIf $f28_d4 1
+    $f28_nb = RegionLoad u8x1 11 %i
+    RegionStore u8x1 4 %i $f28_nb
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call sqlitx::bind_text(STMT_UPSERT_DOC, 5, %norm_len)
+$f28_u5 = CmpEq %rc 0
+$f28_u5b = MaskNot $f28_u5
+If $f28_u5b
+  Call sqlitx::reset(STMT_UPSERT_DOC)
+  Return -4
+End
+
+# Bind ?6 = file_hash from sha256.out[0..64)
+%i = 0
+Block
+  Loop
+    $f28_lt5 = CmpLt %i 64
+    $f28_d5 = MaskNot $f28_lt5
+    BrIf $f28_d5 1
+    $f28_hb = RegionLoad u8x1 8 %i
+    RegionStore u8x1 4 %i $f28_hb
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call sqlitx::bind_text(STMT_UPSERT_DOC, 6, 64)
+$f28_u6 = CmpEq %rc 0
+$f28_u6b = MaskNot $f28_u6
+If $f28_u6b
+  Call sqlitx::reset(STMT_UPSERT_DOC)
+  Return -4
+End
+
+# Bind ?7 = updated_at
+%rc = Call sqlitx::bind_int64(STMT_UPSERT_DOC, 7, %now_sec)
+$f28_u7 = CmpEq %rc 0
+$f28_u7b = MaskNot $f28_u7
+If $f28_u7b
+  Call sqlitx::reset(STMT_UPSERT_DOC)
+  Return -4
+End
+
+%rc = Call sqlitx::step(STMT_UPSERT_DOC)
+Call sqlitx::reset(STMT_UPSERT_DOC)
+$f28_up_ok = CmpEq %rc SQLITE_DONE
+$f28_up_bad = MaskNot $f28_up_ok
+If $f28_up_bad
+  Return -4
+End
+
+$f28_was_ex = CmpEq %exists 1
+If $f28_was_ex
+  $f28_upd = RegionLoad i64x1 1 STAT_UPDATED
+  $f28_upd1 = Add $f28_upd 1
+  RegionStore i64x1 1 STAT_UPDATED $f28_upd1
+Else
+  $f28_ins = RegionLoad i64x1 1 STAT_INSERTED
+  $f28_ins1 = Add $f28_ins 1
+  RegionStore i64x1 1 STAT_INSERTED $f28_ins1
+End
+End 0
+
+# Func 29: prune_stale_docs() -> 0 or negative error
+Func 29
+local %rc = 0
+local %dlen = 1
+local %in_seen = 2
+local %pend = 3
+local %p = 4
+local %i = 5
+local %dst = 6
+
+%pend = 0
+Call sqlitx::reset(STMT_LIST_DOCS)
+Block
+  Loop
+    %rc = Call sqlitx::step(STMT_LIST_DOCS)
+    $f29_done = CmpEq %rc SQLITE_DONE
+    If $f29_done
+      Br 2
+    End
+    $f29_is_row = CmpEq %rc SQLITE_ROW
+    $f29_not_row = MaskNot $f29_is_row
+    If $f29_not_row
+      Call sqlitx::reset(STMT_LIST_DOCS)
+      Return -4
+    End
+    %dlen = Call sqlitx::column_text(STMT_LIST_DOCS, 0)
+    $f29_dbad = CmpLt %dlen 0
+    If $f29_dbad
+      Call sqlitx::reset(STMT_LIST_DOCS)
+      Return -4
+    End
+    %in_seen = Call 21(%dlen)
+    $f29_stale = CmpEq %in_seen 0
+    If $f29_stale
+      $f29_need = Add %pend %dlen
+      $f29_need2 = Add $f29_need 2
+      $f29_ovf = CmpGt $f29_need2 PRUNE_LIST_CAP
+      If $f29_ovf
+        Call sqlitx::reset(STMT_LIST_DOCS)
+        Return -3
+      End
+      %dst = Add OFF_PRUNE_LIST %pend
+      Call 12(%dst, %dlen)
+      %dst = Add %dst 2
+      %i = 0
+      Block
+        Loop
+          $f29_lt = CmpLt %i %dlen
+          $f29_d = MaskNot $f29_lt
+          BrIf $f29_d 1
+          $f29_b = RegionLoad u8x1 4 %i
+          $f29_dp = Add %dst %i
+          RegionStore u8x1 0 $f29_dp $f29_b
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      %pend = $f29_need2
+    End
+    Br 0
+  End
+End
+Call sqlitx::reset(STMT_LIST_DOCS)
+
+%p = 0
+Block
+  Loop
+    $f29_lt2 = CmpLt %p %pend
+    $f29_d2 = MaskNot $f29_lt2
+    BrIf $f29_d2 1
+    $f29_lp = Add OFF_PRUNE_LIST %p
+    %dlen = Call 13($f29_lp)
+    $f29_str_off = Add $f29_lp 2
+    Call sqlitx::reset(STMT_DELETE_DOC)
+    Call sqlitx::clear_bindings(STMT_DELETE_DOC)
+    %rc = Call 17(STMT_DELETE_DOC, 1, $f29_str_off, %dlen)
+    $f29_bok = CmpEq %rc 0
+    $f29_bbad = MaskNot $f29_bok
+    If $f29_bbad
+      Call sqlitx::reset(STMT_DELETE_DOC)
+      Return -4
+    End
+    %rc = Call sqlitx::step(STMT_DELETE_DOC)
+    Call sqlitx::reset(STMT_DELETE_DOC)
+    $f29_dok = CmpEq %rc SQLITE_DONE
+    $f29_dbad2 = MaskNot $f29_dok
+    If $f29_dbad2
+      Return -4
+    End
+    $f29_pr = RegionLoad i64x1 1 STAT_PRUNED
+    $f29_pr1 = Add $f29_pr 1
+    RegionStore i64x1 1 STAT_PRUNED $f29_pr1
+    $f29_step = Add %dlen 2
+    %p = Add %p $f29_step
+    Br 0
+  End
+End
+End 0
+
+# Func nep_canon::init: allocate canon.buf (2 MiB), canon.stat (256), init sha256
+Func nep_canon::init
+RegionNew u8x1 0 BUF_CAP
+RegionNew i64x1 1 STAT_CAP
+Call sha256::init()
+End 0
+
+# Func nep_canon::sync_dir(dir_len: i64) -> 0 on success or negative error code
+Func nep_canon::sync_dir
+local %dir_len = 0
+local %root_len = 1
+local %err = 2
+local %tx_open = 3
+local %cur_depth = 4
+local %cur_dir_len = 5
+local %full_dir_len = 6
+local %os_fd = 7
+local %nread = 8
+local %dent_pos = 9
+local %reclen = 10
+local %name_off = 11
+local %name_len = 12
+local %entry_len = 13
+local %rel_len = 14
+local %ftype = 15
+local %is_lnk = 16
+local %rlen = 17
+local %rc = 18
+local %i = 19
+local %sp = 20
+local %root_is_slash = 21
+local %skip = 22
+
+# Ensure working regions are allocated
+$f31_blen = RegionLen 0
+$f31_bsmall = CmpLt $f31_blen BUF_CAP
+If $f31_bsmall
+  $f31_bd = Sub BUF_CAP $f31_blen
+  RegionGrow 0 $f31_bd
+End
+$f31_slen = RegionLen 1
+$f31_ssmall = CmpLt $f31_slen STAT_CAP
+If $f31_ssmall
+  RegionNew i64x1 1 STAT_CAP
+End
+$f31_alen = RegionLen 10
+$f31_asmall = CmpLt $f31_alen SCRATCH_CAP
+If $f31_asmall
+  $f31_ad = Sub SCRATCH_CAP $f31_alen
+  RegionGrow 10 $f31_ad
+End
+$f31_xlen = RegionLen 11
+$f31_xsmall = CmpLt $f31_xlen SCRATCH_CAP
+If $f31_xsmall
+  $f31_xd = Sub SCRATCH_CAP $f31_xlen
+  RegionGrow 11 $f31_xd
+End
+
+# Reset summary counters and internal state
+RegionStore i64x1 1 STAT_SCANNED 0
+RegionStore i64x1 1 STAT_INSERTED 0
+RegionStore i64x1 1 STAT_UPDATED 0
+RegionStore i64x1 1 STAT_UNCHANGED 0
+RegionStore i64x1 1 STAT_PRUNED 0
+RegionStore i64x1 1 STAT_ERR 0
+RegionStore i64x1 1 STAT_ROOT_LEN 0
+RegionStore i64x1 1 STAT_STACK_SP 0
+RegionStore i64x1 1 STAT_SEEN_END 0
+RegionStore i64x1 1 STAT_PRUNE_END 0
+
+# Validate input dir_len
+$f31_dneg = CmpLt %dir_len 1
+$f31_dbig = CmpGt %dir_len 4095
+$f31_dbad = MaskOr $f31_dneg $f31_dbig
+If $f31_dbad
+  RegionStore i64x1 1 STAT_ERR -1
+  Return -1
+End
+
+# Step 1: Canonicalize --dir via realpath into OFF_ROOT_REAL
+%root_len = Call 18(OFF_INPUT_DIR, %dir_len, OFF_ROOT_REAL)
+$f31_rbad = CmpLt %root_len 1
+If $f31_rbad
+  RegionStore i64x1 1 STAT_ERR -1
+  Return -1
+End
+RegionStore i64x1 1 STAT_ROOT_LEN %root_len
+
+# Verify root_real is a directory via SysStat(-100, root_real, 0)
+$f31_st_atcwd = ConstI64 AT_FDCWD
+$f31_st_off = ConstI64 OFF_ROOT_REAL
+$f31_st_len = LocalGet 1
+$f31_st_flg = ConstI64 0
+$f31_st_out = ConstI64 0
+CallArg i64x1 a=$f31_st_off b=$f31_st_len c=$f31_st_flg
+%rc = SysStat i64x1 a=$f31_st_atcwd b=0 c=1 d=$f31_st_out
+$f31_stbad = CmpLt %rc 0
+If $f31_stbad
+  RegionStore i64x1 1 STAT_ERR -1
+  Return -1
+End
+$f31_rmode = RegionLoad i64x1 1 STAT_MODE
+$f31_rft = BitAnd $f31_rmode S_IFMT
+$f31_is_rdir = CmpEq $f31_rft S_IFDIR
+$f31_not_rdir = MaskNot $f31_is_rdir
+If $f31_not_rdir
+  RegionStore i64x1 1 STAT_ERR -1
+  Return -1
+End
+
+# Detect if root_real is "/"
+%root_is_slash = 0
+$f31_rlen1 = CmpEq %root_len 1
+If $f31_rlen1
+  $f31_rb0 = RegionLoad u8x1 0 OFF_ROOT_REAL
+  $f31_rc0 = Cast $f31_rb0
+  $f31_rsl = CmpEq $f31_rc0 47
+  If $f31_rsl
+    %root_is_slash = 1
+  End
+End
+
+# Verify SQLite handle is open
+$f31_hlen = RegionLen 2
+$f31_hshort = CmpLt $f31_hlen 64
+If $f31_hshort
+  RegionStore i64x1 1 STAT_ERR -4
+  Return -4
+End
+$f31_dbh = RegionLoad i64x1 2 0
+$f31_dbz = CmpEq $f31_dbh 0
+If $f31_dbz
+  RegionStore i64x1 1 STAT_ERR -4
+  Return -4
+End
+
+# Step 2: Start atomic SQLite transaction (BEGIN IMMEDIATE) and prepare statements
+%err = 0
+%tx_open = 0
+%rc = Call 14(SQL_BEGIN.off, SQL_BEGIN.len)
+$f31_bg_ok = CmpEq %rc 0
+$f31_bg_bad = MaskNot $f31_bg_ok
+If $f31_bg_bad
+  RegionStore i64x1 1 STAT_ERR -4
+  Return -4
+End
+%tx_open = 1
+
+Block
+  %rc = Call 15(Q_SELECT_HASH.off, Q_SELECT_HASH.len, STMT_SELECT_HASH)
+  $f31_p0 = CmpEq %rc 0
+  $f31_p0b = MaskNot $f31_p0
+  If $f31_p0b
+    %err = -4
+    Br 1
+  End
+  %rc = Call 15(Q_UPSERT_DOC.off, Q_UPSERT_DOC.len, STMT_UPSERT_DOC)
+  $f31_p1 = CmpEq %rc 0
+  $f31_p1b = MaskNot $f31_p1
+  If $f31_p1b
+    %err = -4
+    Br 1
+  End
+  %rc = Call 15(Q_LIST_DOCS.off, Q_LIST_DOCS.len, STMT_LIST_DOCS)
+  $f31_p2 = CmpEq %rc 0
+  $f31_p2b = MaskNot $f31_p2
+  If $f31_p2b
+    %err = -4
+    Br 1
+  End
+  %rc = Call 15(Q_DELETE_DOC.off, Q_DELETE_DOC.len, STMT_DELETE_DOC)
+  $f31_p3 = CmpEq %rc 0
+  $f31_p3b = MaskNot $f31_p3
+  If $f31_p3b
+    %err = -4
+    Br 1
+  End
+
+  # Step 3: Push root dir (empty relative path, depth 0) onto iterative DFS stack
+  %rc = Call 23(OFF_CUR_DIR, 0, 0)
+  $f31_push0 = CmpLt %rc 0
+  If $f31_push0
+    %err = %rc
+    Br 1
+  End
+
+  Block
+    Loop
+      %sp = RegionLoad i64x1 1 STAT_STACK_SP
+      $f31_empty_st = CmpLt %sp 4
+      BrIf $f31_empty_st 1
+
+      # Pop [rel_bytes, depth(u16), rel_len(u16)]
+      $f31_lpos = Sub %sp 2
+      $f31_dpos = Sub %sp 4
+      $f31_lp_abs = Add OFF_DIR_STACK $f31_lpos
+      $f31_dp_abs = Add OFF_DIR_STACK $f31_dpos
+      %cur_dir_len = Call 13($f31_lp_abs)
+      %cur_depth = Call 13($f31_dp_abs)
+      %sp = Sub $f31_dpos %cur_dir_len
+      RegionStore i64x1 1 STAT_STACK_SP %sp
+
+      # Copy popped rel_dir into OFF_CUR_DIR
+      %i = 0
+      Block
+        Loop
+          $f31_lt_c = CmpLt %i %cur_dir_len
+          $f31_dc = MaskNot $f31_lt_c
+          BrIf $f31_dc 1
+          $f31_sp_c = Add OFF_DIR_STACK %sp
+          $f31_sp_ci = Add $f31_sp_c %i
+          $f31_dp_c = Add OFF_CUR_DIR %i
+          $f31_bc = RegionLoad u8x1 0 $f31_sp_ci
+          RegionStore u8x1 0 $f31_dp_c $f31_bc
+          %i = Add %i 1
+          Br 0
+        End
+      End
+
+      # Construct full_dir at OFF_FULL_DIR = root_real [ + "/" + cur_dir ]
+      %i = 0
+      Block
+        Loop
+          $f31_lt_r = CmpLt %i %root_len
+          $f31_dr = MaskNot $f31_lt_r
+          BrIf $f31_dr 1
+          $f31_rp = Add OFF_ROOT_REAL %i
+          $f31_fp = Add OFF_FULL_DIR %i
+          $f31_br = RegionLoad u8x1 0 $f31_rp
+          RegionStore u8x1 0 $f31_fp $f31_br
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      %full_dir_len = %root_len
+      $f31_has_sub = CmpGt %cur_dir_len 0
+      If $f31_has_sub
+        $f31_need_sl = CmpEq %root_is_slash 0
+        If $f31_need_sl
+          $f31_fsl_p = Add OFF_FULL_DIR %full_dir_len
+          $f31_slb = Cast u8x1 47
+          RegionStore u8x1 0 $f31_fsl_p $f31_slb
+          %full_dir_len = Add %full_dir_len 1
+        End
+        $f31_fchk = Add %full_dir_len %cur_dir_len
+        $f31_fovf = CmpGt $f31_fchk 4095
+        If $f31_fovf
+          %err = -3
+          Br 3
+        End
+        %i = 0
+        Block
+          Loop
+            $f31_lt_s = CmpLt %i %cur_dir_len
+            $f31_ds = MaskNot $f31_lt_s
+            BrIf $f31_ds 1
+            $f31_cp = Add OFF_CUR_DIR %i
+            $f31_fp2 = Add OFF_FULL_DIR %full_dir_len
+            $f31_fp2i = Add $f31_fp2 %i
+            $f31_bs = RegionLoad u8x1 0 $f31_cp
+            RegionStore u8x1 0 $f31_fp2i $f31_bs
+            %i = Add %i 1
+            Br 0
+          End
+        End
+        %full_dir_len = Add %full_dir_len %cur_dir_len
+      End
+
+      # Copy full_dir to nep.scratch_a[0..full_dir_len] + NUL for libc openat
+      %i = 0
+      Block
+        Loop
+          $f31_lt_o = CmpLt %i %full_dir_len
+          $f31_do = MaskNot $f31_lt_o
+          BrIf $f31_do 1
+          $f31_op = Add OFF_FULL_DIR %i
+          $f31_ob = RegionLoad u8x1 0 $f31_op
+          $f31_oci = Cast $f31_ob
+          $f31_onul = CmpEq $f31_oci 0
+          If $f31_onul
+            %err = -2
+            Br 4
+          End
+          RegionStore u8x1 10 %i $f31_ob
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      $f31_nulb = Cast u8x1 0
+      RegionStore u8x1 10 %full_dir_len $f31_nulb
+
+      # openat(AT_FDCWD, full_dir, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, 0)
+      $f31_oa_atcwd = ConstI64 AT_FDCWD
+      $f31_oa_flags = ConstI64 OPENAT_DIR_FLAGS
+      $f31_oa_mode = ConstI64 0
+      $f31_oa_z = ConstI64 0
+      $f31_oa_nlen = Add %full_dir_len 1
+      RegionLease u8x1 a=10 b=0
+      $f31_oa_buf = FfiBuf i64x1 a=10 b=ptr_nul c=$f31_oa_z d=$f31_oa_nlen
+      CallArg i64x1 proof=1 a=$f31_oa_mode b=none c=none
+      %os_fd = FfiCall i64x1 a=0 b=$f31_oa_atcwd c=$f31_oa_buf d=$f31_oa_flags
+      RegionEndLease u8x1 a=10 b=0
+
+      $f31_oa_bad = CmpLt %os_fd 0
+      If $f31_oa_bad
+        %err = -2
+        Br 2
+      End
+
+      # Read directory entries via getdents64; always close(os_fd) on exit or error
+      Block
+        Loop
+          $f31_gd_fd = LocalGet 7
+          $f31_gd_off = ConstI64 OFF_DENTS
+          $f31_gd_cap = ConstI64 DENTS_CAP
+          $f31_gd_buf = FfiBuf i64x1 a=0 b=ptr_mut c=$f31_gd_off d=$f31_gd_cap
+          %nread = FfiCall i64x1 a=1 b=$f31_gd_fd c=$f31_gd_buf d=$f31_gd_cap
+
+          $f31_gd_eof = CmpEq %nread 0
+          If $f31_gd_eof
+            Br 2
+          End
+          $f31_gd_err = CmpLt %nread 0
+          If $f31_gd_err
+            %err = -3
+            Br 2
+          End
+
+          %dent_pos = 0
+          Block
+            Loop
+              $f31_dlt = CmpLt %dent_pos %nread
+              $f31_ddone = MaskNot $f31_dlt
+              BrIf $f31_ddone 1
+
+              $f31_hdr_end = Add %dent_pos 19
+              $f31_hdr_ovf = CmpGt $f31_hdr_end %nread
+              If $f31_hdr_ovf
+                %err = -3
+                Br 4
+              End
+
+              $f31_rec_off = Add OFF_DENTS %dent_pos
+              $f31_rec_len_p = Add $f31_rec_off 16
+              %reclen = Call 13($f31_rec_len_p)
+              $f31_rl_sm = CmpLt %reclen 20
+              $f31_rec_end = Add %dent_pos %reclen
+              $f31_rl_ov = CmpGt $f31_rec_end %nread
+              $f31_rl_bad = MaskOr $f31_rl_sm $f31_rl_ov
+              If $f31_rl_bad
+                %err = -3
+                Br 4
+              End
+
+              # Measure NUL-terminated d_name at +19
+              %name_off = Add $f31_rec_off 19
+              $f31_max_nlen = Sub %reclen 19
+              %name_len = 0
+              Block
+                Loop
+                  $f31_nlt = CmpLt %name_len $f31_max_nlen
+                  $f31_nd = MaskNot $f31_nlt
+                  BrIf $f31_nd 1
+                  $f31_np = Add %name_off %name_len
+                  $f31_nb = RegionLoad u8x1 0 $f31_np
+                  $f31_nc = Cast $f31_nb
+                  $f31_is0 = CmpEq $f31_nc 0
+                  If $f31_is0
+                    Br 2
+                  End
+                  %name_len = Add %name_len 1
+                  Br 0
+                End
+              End
+
+              # Validate d_name: skip "." / "..", reject '/' or ".."
+              %rc = Call 25(%name_off, %name_len)
+              $f31_vbad = CmpLt %rc 0
+              If $f31_vbad
+                %err = -2
+                Br 4
+              End
+              $f31_vok = CmpEq %rc 1
+              If $f31_vok
+                # Build entry_path = full_dir + "/" + d_name
+                %i = 0
+                Block
+                  Loop
+                    $f31_lt_e0 = CmpLt %i %full_dir_len
+                    $f31_de0 = MaskNot $f31_lt_e0
+                    BrIf $f31_de0 1
+                    $f31_sp_e0 = Add OFF_FULL_DIR %i
+                    $f31_dp_e0 = Add OFF_ENTRY_PATH %i
+                    $f31_be0 = RegionLoad u8x1 0 $f31_sp_e0
+                    RegionStore u8x1 0 $f31_dp_e0 $f31_be0
+                    %i = Add %i 1
+                    Br 0
+                  End
+                End
+                %entry_len = %full_dir_len
+                $f31_e_last_m1 = Sub %entry_len 1
+                $f31_e_last_p = Add OFF_ENTRY_PATH $f31_e_last_m1
+                $f31_e_last_b = RegionLoad u8x1 0 $f31_e_last_p
+                $f31_e_last_c = Cast $f31_e_last_b
+                $f31_e_ends_sl = CmpEq $f31_e_last_c 47
+                $f31_e_add_sl = MaskNot $f31_e_ends_sl
+                If $f31_e_add_sl
+                  $f31_ep_sl = Add OFF_ENTRY_PATH %entry_len
+                  $f31_slb2 = Cast u8x1 47
+                  RegionStore u8x1 0 $f31_ep_sl $f31_slb2
+                  %entry_len = Add %entry_len 1
+                End
+                $f31_echk = Add %entry_len %name_len
+                $f31_eovf = CmpGt $f31_echk 4095
+                If $f31_eovf
+                  %err = -3
+                  Br 5
+                End
+                %i = 0
+                Block
+                  Loop
+                    $f31_lt_e1 = CmpLt %i %name_len
+                    $f31_de1 = MaskNot $f31_lt_e1
+                    BrIf $f31_de1 1
+                    $f31_sp_e1 = Add %name_off %i
+                    $f31_dp_e1 = Add OFF_ENTRY_PATH %entry_len
+                    $f31_dp_e1i = Add $f31_dp_e1 %i
+                    $f31_be1 = RegionLoad u8x1 0 $f31_sp_e1
+                    RegionStore u8x1 0 $f31_dp_e1i $f31_be1
+                    %i = Add %i 1
+                    Br 0
+                  End
+                End
+                %entry_len = Add %entry_len %name_len
+
+                # Build rel_doc_id = cur_dir [ + "/" ] + d_name
+                %rel_len = 0
+                $f31_has_cd = CmpGt %cur_dir_len 0
+                If $f31_has_cd
+                  %i = 0
+                  Block
+                    Loop
+                      $f31_lt_rd0 = CmpLt %i %cur_dir_len
+                      $f31_drd0 = MaskNot $f31_lt_rd0
+                      BrIf $f31_drd0 1
+                      $f31_sp_rd0 = Add OFF_CUR_DIR %i
+                      $f31_dp_rd0 = Add OFF_REL_DOC_ID %i
+                      $f31_brd0 = RegionLoad u8x1 0 $f31_sp_rd0
+                      RegionStore u8x1 0 $f31_dp_rd0 $f31_brd0
+                      %i = Add %i 1
+                      Br 0
+                    End
+                  End
+                  $f31_rd_slp = Add OFF_REL_DOC_ID %cur_dir_len
+                  $f31_slb3 = Cast u8x1 47
+                  RegionStore u8x1 0 $f31_rd_slp $f31_slb3
+                  %rel_len = Add %cur_dir_len 1
+                End
+                $f31_rchk = Add %rel_len %name_len
+                $f31_rovf = CmpGt $f31_rchk 4095
+                If $f31_rovf
+                  %err = -3
+                  Br 5
+                End
+                %i = 0
+                Block
+                  Loop
+                    $f31_lt_rd1 = CmpLt %i %name_len
+                    $f31_drd1 = MaskNot $f31_lt_rd1
+                    BrIf $f31_drd1 1
+                    $f31_sp_rd1 = Add %name_off %i
+                    $f31_dp_rd1 = Add OFF_REL_DOC_ID %rel_len
+                    $f31_dp_rd1i = Add $f31_dp_rd1 %i
+                    $f31_brd1 = RegionLoad u8x1 0 $f31_sp_rd1
+                    RegionStore u8x1 0 $f31_dp_rd1i $f31_brd1
+                    %i = Add %i 1
+                    Br 0
+                  End
+                End
+                %rel_len = Add %rel_len %name_len
+
+                # Stat entry with AT_SYMLINK_NOFOLLOW (256)
+                $f31_es_atcwd = ConstI64 AT_FDCWD
+                $f31_es_off = ConstI64 OFF_ENTRY_PATH
+                $f31_es_len = LocalGet 13
+                $f31_es_flg = ConstI64 AT_SYMLINK_NOFOLLOW
+                $f31_es_out = ConstI64 0
+                CallArg i64x1 a=$f31_es_off b=$f31_es_len c=$f31_es_flg
+                %rc = SysStat i64x1 a=$f31_es_atcwd b=0 c=1 d=$f31_es_out
+                $f31_es_bad = CmpLt %rc 0
+                If $f31_es_bad
+                  %err = -3
+                  Br 5
+                End
+
+                $f31_emode = RegionLoad i64x1 1 STAT_MODE
+                %ftype = BitAnd $f31_emode S_IFMT
+                %is_lnk = 0
+                %rlen = 0
+
+                # Symlink check: realpath MUST succeed and stay strictly inside root_real + "/"
+                $f31_is_symlink = CmpEq %ftype S_IFLNK
+                If $f31_is_symlink
+                  %is_lnk = 1
+                  %rlen = Call 18(OFF_ENTRY_PATH, %entry_len, OFF_ENTRY_REAL)
+                  $f31_lbad = CmpLt %rlen 1
+                  If $f31_lbad
+                    %err = -2
+                    Br 6
+                  End
+                  $f31_lins = Call 19(OFF_ENTRY_REAL, %rlen)
+                  $f31_lesc = CmpEq $f31_lins 0
+                  If $f31_lesc
+                    %err = -2
+                    Br 6
+                  End
+                  # Stat resolved target with flags=0
+                  $f31_ls_atcwd = ConstI64 AT_FDCWD
+                  $f31_ls_off = ConstI64 OFF_ENTRY_REAL
+                  $f31_ls_len = LocalGet 17
+                  $f31_ls_flg = ConstI64 0
+                  $f31_ls_out = ConstI64 0
+                  CallArg i64x1 a=$f31_ls_off b=$f31_ls_len c=$f31_ls_flg
+                  %rc = SysStat i64x1 a=$f31_ls_atcwd b=0 c=1 d=$f31_ls_out
+                  $f31_ls_bad = CmpLt %rc 0
+                  If $f31_ls_bad
+                    %err = -2
+                    Br 6
+                  End
+                  $f31_lmode = RegionLoad i64x1 1 STAT_MODE
+                  %ftype = BitAnd $f31_lmode S_IFMT
+                End
+
+                # Directory -> push onto iterative stack (depth <= 16)
+                $f31_is_dir = CmpEq %ftype S_IFDIR
+                If $f31_is_dir
+                  $f31_ndepth = Add %cur_depth 1
+                  $f31_was_lnk = CmpEq %is_lnk 1
+                  If $f31_was_lnk
+                    # Use resolved relative path inside root_real so openat(O_NOFOLLOW) succeeds
+                    %skip = Add %root_len 1
+                    $f31_ris1 = CmpEq %root_is_slash 1
+                    If $f31_ris1
+                      %skip = 1
+                    End
+                    $f31_sub_off = Add OFF_ENTRY_REAL %skip
+                    $f31_sub_len = Sub %rlen %skip
+                    %rc = Call 23($f31_sub_off, $f31_sub_len, $f31_ndepth)
+                  Else
+                    %rc = Call 23(OFF_REL_DOC_ID, %rel_len, $f31_ndepth)
+                  End
+                  $f31_pbad = CmpLt %rc 0
+                  If $f31_pbad
+                    %err = -2
+                    Br 6
+                  End
+                Else
+                  # Regular file -> check .md/.MD extension and process
+                  $f31_is_reg = CmpEq %ftype S_IFREG
+                  If $f31_is_reg
+                    $f31_ismd = Call 24(%name_off, %name_len)
+                    $f31_eqmd = CmpEq $f31_ismd 1
+                    If $f31_eqmd
+                      %rc = Call 28(%rel_len, %entry_len, %name_off, %name_len)
+                      $f31_fbad = CmpLt %rc 0
+                      If $f31_fbad
+                        %err = %rc
+                        Br 8
+                      End
+                    End
+                  End
+                End
+              End
+
+              %dent_pos = Add %dent_pos %reclen
+              Br 0
+            End
+          End
+
+          Br 0
+        End
+      End
+
+      # Always close os_fd before continuing or aborting
+      $f31_cl_fd = LocalGet 7
+      FfiCall i64x1 a=2 b=$f31_cl_fd c=none d=none
+
+      $f31_has_err = CmpLt %err 0
+      If $f31_has_err
+        Br 2
+      End
+
+      Br 0
+    End
+  End
+
+  $f31_err_chk = CmpLt %err 0
+  If $f31_err_chk
+    Br 1
+  End
+
+  # Step 4: Prune deleted canonical_docs rows
+  %rc = Call 29()
+  $f31_pr_bad = CmpLt %rc 0
+  If $f31_pr_bad
+    %err = %rc
+    Br 1
+  End
+End
+
+# Finalize dedicated SQLite statements before COMMIT or ROLLBACK
+Call 16()
+
+$f31_any_err = CmpLt %err 0
+If $f31_any_err
+  $f31_has_tx = CmpEq %tx_open 1
+  If $f31_has_tx
+    Call 14(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  End
+  RegionStore i64x1 1 STAT_ERR %err
+  Return %err
+End
+
+# Step 5: COMMIT transaction
+%rc = Call 14(SQL_COMMIT.off, SQL_COMMIT.len)
+$f31_cm_ok = CmpEq %rc 0
+$f31_cm_bad = MaskNot $f31_cm_ok
+If $f31_cm_bad
+  Call 14(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  RegionStore i64x1 1 STAT_ERR -4
+  Return -4
+End
+
+RegionStore i64x1 1 STAT_ERR 0
+End 0

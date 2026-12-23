@@ -24,18 +24,23 @@ NEP separates memory into three tiers with strict capability isolation (`cap NON
      with tiered decay rates (`core: 0.0`, `preference: 0.005`, `episodic: 0.02`, `working: 0.15`).
 4. **Memory Safety Guardrails (`src/core/guardrails.rul`, `cap NONE`)**: Deterministic PII/secret filter (including Luhn card validation and API key prefixes) and XML data-only framing to mitigate indirect prompt injection.
 
-## Wave 1 HTTP API
+## HTTP API & CLI (Waves 1–2)
 
-| Method & Path | Description |
+| Method / Command | Description |
 | :--- | :--- |
 | `GET /health` | Liveness and storage readiness probe. |
-| `GET /v1/context/{entity_id}` | Returns Tier 0 hot entity summary and top active `core` memories (`O(1)` lookup). |
-| `POST /v1/recall` | Runs Byte-DFA routing + Hybrid RRF (FTS5 + SIMD cosine) + Hebbian/EMA/decay scoring, returning XML-framed memory context. |
+| `GET /v1/context/{entity_id}` | Returns Tier 0 hot entity summary and top active `core` memories (`O(1)` lookup, `< 1 ms`). |
+| `POST /v1/recall` | Runs Byte-DFA routing + Hybrid RRF (FTS5 + SIMD cosine) + Hebbian/EMA/decay scoring + 1-hop `memory_edges` expansion + async `access_count` bump, returning XML-framed context with Tier 1 `<canonical_policies>` precedence (`< 10 ms`). |
+| `POST /v1/ingest` | Validates JSON & PII/Secret guardrails (`422` fail-closed), persists raw `episodes`, executes atomic Bi-Temporal `ADD`/`SUPERSEDE` facts + 1-hop `memory_edges` + optional `entity_summaries` via the dedicated single SQLite writer task (`202 Accepted`, `< 2 ms`). |
+| `POST /v1/feedback` | Updates `feedback_weight` per `(memory_id, entity_id)` using EMA (`alpha = 0.30` explicit / `0.15` implicit, clamped to `[0.0, 1.0]`). |
+| `POST /v1/invalidate` | Bi-temporally invalidates an active memory and its active `memory_edges` for `(memory_id, entity_id)` while preserving historical auditability (`404` on missing/cross-tenant/already-invalidated). |
+| `nepd sync-canonical --dir <path> [--db <path>]` | Incrementally syncs Markdown files into read-only Tier 1 `canonical_docs` + `canonical_docs_fts` using SHA-256 (`stdlib/sha256.rul`), pruning deleted files and rejecting path traversal or symlink escapes outside `--dir` fail-closed. |
 
 ## Prerequisites
 
 - [Rul toolchain](https://github.com/rul-lang/rul/releases) `v1.3.1+` (`rul` on `PATH`, or set `RUL_BIN`)
 - Rul `stdlib/` checkout matching `v1.3.1` (auto-detected at `../rul/stdlib`, or set `RUL_STDLIB`)
+- [`rul-ext`](https://github.com/rul-lang/rul-ext) checkout providing `time_iso/time_iso.rul` (auto-detected at `../rul-ext`, or set `RUL_EXT`)
 - SQLite 3 runtime (`libsqlite3.so.0` and `sqlite3` CLI for E2E tests)
 
 ## Build, Verify, Test & Run
@@ -43,9 +48,10 @@ NEP separates memory into three tiers with strict capability isolation (`cap NON
 All build and verification steps are driven by `./scripts/build.sh`:
 
 ```bash
-# Optional overrides (defaults: RUL_BIN=rul, RUL_STDLIB=../rul/stdlib)
+# Optional overrides (defaults: RUL_BIN=rul, RUL_STDLIB=../rul/stdlib, RUL_EXT=../rul-ext)
 export RUL_BIN=rul
 export RUL_STDLIB=/path/to/rul/stdlib
+export RUL_EXT=/path/to/rul-ext
 
 # 1. Static O(N) module verification across core, server, binary, and tests
 ./scripts/build.sh check
@@ -65,9 +71,10 @@ export RUL_STDLIB=/path/to/rul/stdlib
 ./tests/integration_e2e.sh
 ```
 
-Run the compiled daemon:
+Run the compiled daemon or sync canonical Markdown policies:
 
 ```bash
+./build/nepd sync-canonical --dir ./policies --db ./data/nep.db
 ./build/nepd serve --db ./data/nep.db --listen 127.0.0.1:8080
 ```
 
@@ -76,8 +83,8 @@ Run the compiled daemon:
 Rul `v1.3.1` enforces a hard static limit of **64 regions** (`0..63`) per linked `.rl` executable.
 
 - Instead of linking the 16-region generic `stdlib/http.rul`, NEP uses a dedicated 3-region wire parser (`src/server/http_wire.rul`), saving 13 static slots.
-- `./scripts/build.sh build` reads `region_count` directly from `rul link --json` and fails the build if the linked binary exceeds `64` regions.
-- Across all four waves, the full `nepd.rl` binary is budgeted at **50 / 64 regions**, leaving **14 slots** reserved for optional adapters (such as Qdrant or ONNX embedding).
+- `./scripts/build.sh build` reads `region_count` directly from `rul link --json` and enforces both the Wave 2 ceiling (`<= 42`) and the hard static limit (`<= 64`).
+- Current linked `build/nepd.rl` uses **38 / 64 regions**, leaving **26 slots** for Waves 3–4 (debounce, TLS/HTTP extractor, MCP, and optional adapters).
 
 ## Roadmap
 

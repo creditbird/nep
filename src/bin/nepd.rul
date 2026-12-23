@@ -1,59 +1,79 @@
-# NEP Wave 1: Native Daemon CLI Entrypoint (`nepd`)
-# Capability: cap NET|CLOCK|STDIO|FFI|DIVERGE (1 new region: srv.cli_arg)
+# NEP Wave 2: Native Daemon CLI Entrypoint (`nepd`)
+# Capability: cap NET|CLOCK|STDIO|FS_READ|TASK|FFI|DIVERGE (1 new region: srv.cli_arg)
 #
 # Usage:
 #   nepd serve [--db <path>] [--listen <host:port>]
+#   nepd sync-canonical --dir <path> [--db <path>]
 #   nepd --help | -h
 #   nepd --version | -V
 
-cap NET|CLOCK|STDIO|FFI|DIVERGE
+cap NET|CLOCK|STDIO|FS_READ|TASK|FFI|DIVERGE
 default fg=1 pol=simd
 
 const CLI_ARG_CAP = 4096
+const CLI_DIR_OFF = 2048
+const CLI_MAX_ARG = 2000
 const DEFAULT_IPV4 = 2130706433
 const DEFAULT_PORT = 8080
 
 # 1 new region owned by this module
 export region srv.cli_arg 0
 
-# Imported regions required by nep_repo and nep_server
+# Imported regions required by nep_repo, nep_server, writer_worker, and nep_canon
 import region srv.epoll_ev 1
 import region srv.addr 2
-import region srv.rx 3
-import region srv.tx 4
-import region srv.req_meta 5
-import region json.src 6
-import region json.tape 7
-import region json.stack 8
-import region json.out 9
-import region nep.hit_text 10
-import region sqlitx.handles 11
-import region sqlitx.sql 12
-import region sqlitx.buf 13
-import region sqlitx.null 14
-import region nep.scratch_a 15
-import region nep.scratch_b 16
-import region nep.vec_query 17
-import region nep.vec_cand 18
-import region nep.vec_scores 19
-import region nep.rrf_ids 20
-import region nep.rrf_scores 21
-import region nep.top_k 22
-import region nep.xml_out 23
+import region srv.conn_rx 3
+import region srv.conn_meta 4
+import region srv.rx 5
+import region srv.tx 6
+import region srv.req_meta 7
+import region json.src 8
+import region json.tape 9
+import region json.stack 10
+import region json.out 11
+import region nep.hit_text 12
+import region sqlitx.handles 13
+import region sqlitx.sql 14
+import region sqlitx.buf 15
+import region sqlitx.null 16
+import region nep.scratch_a 17
+import region nep.scratch_b 18
+import region nep.vec_query 19
+import region nep.vec_cand 20
+import region nep.vec_scores 21
+import region nep.rrf_ids 22
+import region nep.rrf_scores 23
+import region nep.top_k 24
+import region nep.xml_out 25
+import region srv.writer_pkt 26
+import region srv.resp_pkt 27
+import region canon.buf 28
+import region canon.stat 29
+import region sha256.msg 30
+import region sha256.key 31
+import region sha256.out 32
+import region sha256.state 33
 
-# Imported functions (0..3)
+# Imported functions (0..8)
 import func nep_repo::init 0
 import func nep_repo::open_db 1
 import func nep_repo::close_db 2
 import func nep_server::serve 3
+import func writer_worker::init 4
+import func writer_worker::start 5
+import func writer_worker::shutdown 6
+import func nep_canon::init 7
+import func nep_canon::sync_dir 8
 
 # Exported entrypoint (last local function)
-export func nep::main 8
+export func nep::main 16
 
 data seg 0 {
   ARG_SERVE = "serve"
+  ARG_SYNC = "sync-canonical"
   ARG_DB = "--db"
   ARG_LISTEN = "--listen"
+  ARG_DIR = "--dir"
   ARG_HELP = "--help"
   ARG_H = "-h"
   ARG_VERSION = "--version"
@@ -61,65 +81,101 @@ data seg 0 {
   DEFAULT_DB = "./nep.db"
   LOCALHOST = "localhost"
   TXT_VERSION = "nepd 0.1.0\n"
-  TXT_USAGE = "Usage:\n  nepd serve [--db <path>] [--listen <host:port>]\n  nepd --help\n  nepd --version\n\nDefaults:\n  --db     ./nep.db\n  --listen 127.0.0.1:8080\n"
+  TXT_USAGE = "Usage:\n  nepd serve [--db <path>] [--listen <host:port>]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd --help\n  nepd --version\n\nDefaults:\n  --db     ./nep.db\n  --listen 127.0.0.1:8080\n"
   ERR_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
   ERR_LISTEN = "nepd: invalid --listen address (expected <ipv4|localhost>:<port>)\n"
   ERR_DB = "nepd: failed to open or initialize SQLite database\n"
+  ERR_WRITER = "nepd: failed to start single-writer worker thread\n"
   ERR_BIND = "nepd: failed to bind or listen on TCP address\n"
+  ERR_SYNC = "nepd: failed to synchronize canonical directory\n"
+  J_SYNC_0 = "{\"status\":\"ok\",\"scanned\":"
+  J_SYNC_1 = ",\"inserted\":"
+  J_SYNC_2 = ",\"updated\":"
+  J_SYNC_3 = ",\"unchanged\":"
+  J_SYNC_4 = ",\"pruned\":"
+  J_SYNC_5 = "}\n"
 }
 
-# Region declarations
+# Region declarations (local 0 + imported 1..33)
 proof auto rule=region_decl target=0 lo=0 hi=CLI_ARG_CAP witness=u8:plain
 proof auto rule=region_decl target=1 lo=0 hi=512 witness=i64:plain
 proof auto rule=region_decl target=2 lo=0 hi=64 witness=u8:plain
-proof auto rule=region_decl target=3 lo=0 hi=1048576 witness=u8:plain
-proof auto rule=region_decl target=4 lo=0 hi=4194304 witness=u8:plain
-proof auto rule=region_decl target=5 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=3 lo=0 hi=33554432 witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=512 witness=i64:plain
+proof auto rule=region_decl target=5 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
-proof auto rule=region_decl target=7 lo=0 hi=4194304 witness=i64:plain
-proof auto rule=region_decl target=8 lo=0 hi=256 witness=i64:plain
-proof auto rule=region_decl target=9 lo=0 hi=4194304 witness=u8:plain
-proof auto rule=region_decl target=10 lo=0 hi=1048576 witness=u8:plain
-proof auto rule=region_decl target=11 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=7 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=8 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=9 lo=0 hi=4194304 witness=i64:plain
+proof auto rule=region_decl target=10 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=11 lo=0 hi=4194304 witness=u8:plain
 proof auto rule=region_decl target=12 lo=0 hi=1048576 witness=u8:plain
-proof auto rule=region_decl target=13 lo=0 hi=67108864 witness=u8:plain
-proof auto rule=region_decl target=14 lo=0 hi=16 witness=u8:plain
-proof auto rule=region_decl target=15 lo=0 hi=1048576 witness=u8:plain
-proof auto rule=region_decl target=16 lo=0 hi=1048576 witness=u8:plain
-proof auto rule=region_decl target=17 lo=0 hi=4096 witness=f64:plain
-proof auto rule=region_decl target=18 lo=0 hi=262144 witness=f64:plain
-proof auto rule=region_decl target=19 lo=0 hi=65536 witness=f64:plain
-proof auto rule=region_decl target=20 lo=0 hi=65536 witness=i64:plain
+proof auto rule=region_decl target=13 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=14 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=15 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=16 lo=0 hi=16 witness=u8:plain
+proof auto rule=region_decl target=17 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=18 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=19 lo=0 hi=4096 witness=f64:plain
+proof auto rule=region_decl target=20 lo=0 hi=262144 witness=f64:plain
 proof auto rule=region_decl target=21 lo=0 hi=65536 witness=f64:plain
-proof auto rule=region_decl target=22 lo=0 hi=1024 witness=i64:plain
-proof auto rule=region_decl target=23 lo=0 hi=2097152 witness=u8:plain
+proof auto rule=region_decl target=22 lo=0 hi=65536 witness=i64:plain
+proof auto rule=region_decl target=23 lo=0 hi=65536 witness=f64:plain
+proof auto rule=region_decl target=24 lo=0 hi=1024 witness=i64:plain
+proof auto rule=region_decl target=25 lo=0 hi=2097152 witness=u8:plain
+proof auto rule=region_decl target=26 lo=0 hi=524288 witness=u8:plain
+proof auto rule=region_decl target=27 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=28 lo=0 hi=2097152 witness=u8:plain
+proof auto rule=region_decl target=29 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=30 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=31 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=32 lo=0 hi=4096 witness=u8:plain
+proof auto rule=region_decl target=33 lo=0 hi=256 witness=i64:plain
 
-# Function signatures
+# Imported function signatures (0..8)
 proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=1 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=2 lo=0 hi=0 witness=i64
-proof auto rule=func_sig target=3 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=4 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=5 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=6 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=7 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=3 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=4 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=5 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=6 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=7 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=8 lo=1 hi=i64 witness=i64
+
+# Local helper signatures (9..15) and entrypoint (16)
+proof auto rule=func_sig target=9 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=10 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=11 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=12 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=13 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=14 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=15 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
 
-# Imported function region effects (exact match)
-func_region_effect func=0 slots=10..=23 pre=owned post=owned
-func_region_effect func=1 slots=10..=14 pre=owned post=owned
-func_region_effect func=2 slot=11 pre=owned post=owned
-func_region_effect func=3 slots=1..=23 pre=owned post=owned
+# Imported function region effects (exact match with exporters)
+func_region_effect func=0 slots=12..=25 pre=owned post=owned
+func_region_effect func=1 slots=12..=16 pre=owned post=owned
+func_region_effect func=2 slot=13 pre=owned post=owned
+func_region_effect func=3 slots=1..=27 pre=owned post=owned
+func_region_effect func=4 slots=26,27 pre=owned post=owned
+func_region_effect func=5 slots=26,27 pre=owned post=owned
+func_region_effect func=6 slot=none pre=owned post=owned
+func_region_effect func=7 slots=28..=33 pre=owned post=owned
+func_region_effect func=8 slots=13..=18,28..=33 pre=owned post=owned
 
 # Local function region effects
-func_region_effect func=4 slot=0 pre=owned post=owned
-func_region_effect func=5 slot=0 pre=owned post=owned
-func_region_effect func=6 slot=0 pre=owned post=owned
-func_region_effect func=7 slots=0,10 pre=owned post=owned
-func_region_effect func=nep::main slots=0..=23 pre=owned post=owned
+func_region_effect func=9 slot=0 pre=owned post=owned
+func_region_effect func=10 slot=0 pre=owned post=owned
+func_region_effect func=11 slot=0 pre=owned post=owned
+func_region_effect func=12 slots=0,12 pre=owned post=owned
+func_region_effect func=13 slot=0 pre=owned post=owned
+func_region_effect func=14 slot=0 pre=owned post=owned
+func_region_effect func=15 slots=0,12..=18,28..=33 pre=owned post=owned
+func_region_effect func=nep::main slots=0..=33 pre=owned post=owned
 
-# Func 4: write_seg(fd, seg_off, seg_len) -> 0
-Func 4
+# Func 9: write_seg(fd, seg_off, seg_len) -> 0
+Func 9
 local %fd = 0
 local %soff = 1
 local %slen = 2
@@ -127,12 +183,12 @@ local %i = 3
 %i = 0
 Block
   Loop
-    $fn0_f4_lt = CmpLt %i %slen
-    $fn0_f4_done = MaskNot $fn0_f4_lt
-    BrIf $fn0_f4_done 1
-    $fn0_f4_sp = Add %soff %i
-    $fn0_f4_b = ConstDataLoad u8x1 0 $fn0_f4_sp
-    RegionStore u8x1 0 %i $fn0_f4_b
+    $f9_lt = CmpLt %i %slen
+    $f9_dn = MaskNot $f9_lt
+    BrIf $f9_dn 1
+    $f9_sp = Add %soff %i
+    $f9_b = ConstDataLoad u8x1 0 $f9_sp
+    RegionStore u8x1 0 %i $f9_b
     %i = Add %i 1
     Br 0
   End
@@ -140,31 +196,31 @@ End
 SysWrite %fd 0 0 %slen
 End 0
 
-# Func 5: arg_eq_seg(arg_len, seg_off, seg_len) -> 1 if srv.cli_arg[0..arg_len] == seg
-Func 5
+# Func 10: arg_eq_seg(arg_len, seg_off, seg_len) -> 1 if srv.cli_arg[0..arg_len] == seg
+Func 10
 local %alen = 0
 local %soff = 1
 local %slen = 2
 local %i = 3
-$fn1_f5_eq = CmpEq %alen %slen
-$fn1_f5_neq = MaskNot $fn1_f5_eq
-If $fn1_f5_neq
+$f10_eq = CmpEq %alen %slen
+$f10_ne = MaskNot $f10_eq
+If $f10_ne
   Return 0
 End
 %i = 0
 Block
   Loop
-    $fn1_f5_lt = CmpLt %i %alen
-    $fn1_f5_done = MaskNot $fn1_f5_lt
-    BrIf $fn1_f5_done 1
-    $fn1_f5_sp = Add %soff %i
-    $fn1_f5_ab = RegionLoad u8x1 0 %i
-    $fn1_f5_sb = ConstDataLoad u8x1 0 $fn1_f5_sp
-    $fn1_f5_ai = Cast $fn1_f5_ab
-    $fn1_f5_si = Cast $fn1_f5_sb
-    $fn1_f5_eqb = CmpEq $fn1_f5_ai $fn1_f5_si
-    $fn1_f5_diff = MaskNot $fn1_f5_eqb
-    If $fn1_f5_diff
+    $f10_lt = CmpLt %i %alen
+    $f10_dn = MaskNot $f10_lt
+    BrIf $f10_dn 1
+    $f10_sp = Add %soff %i
+    $f10_ab = RegionLoad u8x1 0 %i
+    $f10_sb = ConstDataLoad u8x1 0 $f10_sp
+    $f10_ai = Cast $f10_ab
+    $f10_si = Cast $f10_sb
+    $f10_eb = CmpEq $f10_ai $f10_si
+    $f10_df = MaskNot $f10_eb
+    If $f10_df
       Return 0
     End
     %i = Add %i 1
@@ -173,9 +229,8 @@ Block
 End
 End 1
 
-# Func 6: parse_listen(len) -> packed ((ipv4_u32 << 16) | port) or -1 on error
-# Parses srv.cli_arg[0..len] as "<ipv4|localhost>:<port>".
-Func 6
+# Func 11: parse_listen(len) -> packed ((ipv4_u32 << 16) | port) or -1 on error
+Func 11
 local %len = 0
 local %colon = 1
 local %i = 2
@@ -190,13 +245,13 @@ local %ch = 8
 %i = 0
 Block
   Loop
-    $fn2_f6_lt = CmpLt %i %len
-    $fn2_f6_done = MaskNot $fn2_f6_lt
-    BrIf $fn2_f6_done 1
-    $fn2_f6_b = RegionLoad u8x1 0 %i
-    %ch = Cast $fn2_f6_b
-    $fn2_f6_ic = CmpEq %ch 58
-    If $fn2_f6_ic
+    $f11_lt = CmpLt %i %len
+    $f11_dn = MaskNot $f11_lt
+    BrIf $f11_dn 1
+    $f11_b = RegionLoad u8x1 0 %i
+    %ch = Cast $f11_b
+    $f11_ic = CmpEq %ch 58
+    If $f11_ic
       %colon = %i
       Br 2
     End
@@ -205,18 +260,18 @@ Block
   End
 End
 
-$fn2_f6_badc = CmpLt %colon 1
-$fn2_t_1 = Add %colon 2
-$fn2_f6_nop = CmpGt $fn2_t_1 %len
-$fn2_f6_bc = MaskOr $fn2_f6_badc $fn2_f6_nop
-If $fn2_f6_bc
+$f11_badc = CmpLt %colon 1
+$f11_t1 = Add %colon 2
+$f11_nop = CmpGt $f11_t1 %len
+$f11_bc = MaskOr $f11_badc $f11_nop
+If $f11_bc
   Return -1
 End
 
 # Parse host [0..colon)
-$fn2_f6_is_lh = Call 5(%colon, LOCALHOST.off, LOCALHOST.len)
-$fn2_f6_lh1 = CmpEq $fn2_f6_is_lh 1
-If $fn2_f6_lh1
+$f11_is_lh = Call 10(%colon, LOCALHOST.off, LOCALHOST.len)
+$f11_lh1 = CmpEq $f11_is_lh 1
+If $f11_lh1
   %ip = DEFAULT_IPV4
 Else
   %ip = 0
@@ -226,36 +281,36 @@ Else
   %i = 0
   Block
     Loop
-      $fn2_f6_lt_2 = CmpLt %i %colon
-      $fn2_f6_done_2 = MaskNot $fn2_f6_lt_2
-      BrIf $fn2_f6_done_2 1
-      $fn2_f6_b_2 = RegionLoad u8x1 0 %i
-      %ch = Cast $fn2_f6_b_2
-      $fn2_f6_dot = CmpEq %ch 46
-      If $fn2_f6_dot
-        $fn2_f6_nd = CmpEq %dig_cnt 0
-        $fn2_f6_o3 = CmpGt %oct_cnt 2
-        $fn2_f6_bo = MaskOr $fn2_f6_nd $fn2_f6_o3
-        If $fn2_f6_bo
+      $f11_lt2 = CmpLt %i %colon
+      $f11_dn2 = MaskNot $f11_lt2
+      BrIf $f11_dn2 1
+      $f11_b2 = RegionLoad u8x1 0 %i
+      %ch = Cast $f11_b2
+      $f11_dot = CmpEq %ch 46
+      If $f11_dot
+        $f11_nd = CmpEq %dig_cnt 0
+        $f11_o3 = CmpGt %oct_cnt 2
+        $f11_bo = MaskOr $f11_nd $f11_o3
+        If $f11_bo
           Return -1
         End
-        $fn2_f6_sh = Shl %ip 8
-        %ip = BitOr $fn2_f6_sh %oct
+        $f11_sh = Shl %ip 8
+        %ip = BitOr $f11_sh %oct
         %oct = 0
         %dig_cnt = 0
         %oct_cnt = Add %oct_cnt 1
       Else
-        $fn2_f6_lt0 = CmpLt %ch 48
-        $fn2_f6_gt9 = CmpGt %ch 57
-        $fn2_f6_ndig = MaskOr $fn2_f6_lt0 $fn2_f6_gt9
-        If $fn2_f6_ndig
+        $f11_lt0 = CmpLt %ch 48
+        $f11_gt9 = CmpGt %ch 57
+        $f11_ndig = MaskOr $f11_lt0 $f11_gt9
+        If $f11_ndig
           Return -1
         End
-        $fn2_f6_m10 = Mul %oct 10
-        $fn2_f6_d = Sub %ch 48
-        %oct = Add $fn2_f6_m10 $fn2_f6_d
-        $fn2_f6_ovf = CmpGt %oct 255
-        If $fn2_f6_ovf
+        $f11_m10 = Mul %oct 10
+        $f11_d = Sub %ch 48
+        %oct = Add $f11_m10 $f11_d
+        $f11_ovf = CmpGt %oct 255
+        If $f11_ovf
           Return -1
         End
         %dig_cnt = Add %dig_cnt 1
@@ -264,15 +319,15 @@ Else
       Br 0
     End
   End
-  $fn2_f6_nd2 = CmpEq %dig_cnt 0
-  $fn2_f6_c3 = CmpEq %oct_cnt 3
-  $fn2_f6_nc3 = MaskNot $fn2_f6_c3
-  $fn2_f6_badip = MaskOr $fn2_f6_nd2 $fn2_f6_nc3
-  If $fn2_f6_badip
+  $f11_nd2 = CmpEq %dig_cnt 0
+  $f11_c3 = CmpEq %oct_cnt 3
+  $f11_nc3 = MaskNot $f11_c3
+  $f11_badip = MaskOr $f11_nd2 $f11_nc3
+  If $f11_badip
     Return -1
   End
-  $fn2_f6_sh2 = Shl %ip 8
-  %ip = BitOr $fn2_f6_sh2 %oct
+  $f11_sh2 = Shl %ip 8
+  %ip = BitOr $f11_sh2 %oct
 End
 
 # Parse port [colon+1 .. len)
@@ -280,56 +335,308 @@ End
 %i = Add %colon 1
 Block
   Loop
-    $fn2_f6_lt_3 = CmpLt %i %len
-    $fn2_f6_done_3 = MaskNot $fn2_f6_lt_3
-    BrIf $fn2_f6_done_3 1
-    $fn2_f6_b_3 = RegionLoad u8x1 0 %i
-    %ch = Cast $fn2_f6_b_3
-    $fn2_f6_lt0_2 = CmpLt %ch 48
-    $fn2_f6_gt9_2 = CmpGt %ch 57
-    $fn2_f6_ndig_2 = MaskOr $fn2_f6_lt0_2 $fn2_f6_gt9_2
-    If $fn2_f6_ndig_2
+    $f11_lt3 = CmpLt %i %len
+    $f11_dn3 = MaskNot $f11_lt3
+    BrIf $f11_dn3 1
+    $f11_b3 = RegionLoad u8x1 0 %i
+    %ch = Cast $f11_b3
+    $f11_lt0_2 = CmpLt %ch 48
+    $f11_gt9_2 = CmpGt %ch 57
+    $f11_ndig2 = MaskOr $f11_lt0_2 $f11_gt9_2
+    If $f11_ndig2
       Return -1
     End
-    $fn2_f6_m10_2 = Mul %port 10
-    $fn2_f6_d_2 = Sub %ch 48
-    %port = Add $fn2_f6_m10_2 $fn2_f6_d_2
-    $fn2_f6_povf = CmpGt %port 65535
-    If $fn2_f6_povf
+    $f11_m10_2 = Mul %port 10
+    $f11_d2 = Sub %ch 48
+    %port = Add $f11_m10_2 $f11_d2
+    $f11_povf = CmpGt %port 65535
+    If $f11_povf
       Return -1
     End
     %i = Add %i 1
     Br 0
   End
 End
-$fn2_f6_p0 = CmpLt %port 1
-If $fn2_f6_p0
+$f11_p0 = CmpLt %port 1
+If $f11_p0
   Return -1
 End
 
-$fn2_f6_ips = Shl %ip 16
-$fn2_f6_res = BitOr $fn2_f6_ips %port
-End $fn2_f6_res
+$f11_ips = Shl %ip 16
+$f11_res = BitOr $f11_ips %port
+End $f11_res
 
-# Func 7: copy_cli_to_hit(len) -> len (copies srv.cli_arg[0..len] -> nep.hit_text[0..len])
-Func 7
+# Func 12: copy_cli_to_hit(len) -> len (copies srv.cli_arg[0..len] -> nep.hit_text[0..len])
+Func 12
 local %len = 0
 local %i = 1
 %i = 0
 Block
   Loop
-    $fn3_f7_lt = CmpLt %i %len
-    $fn3_f7_done = MaskNot $fn3_f7_lt
-    BrIf $fn3_f7_done 1
-    $fn3_f7_b = RegionLoad u8x1 0 %i
-    RegionStore u8x1 10 %i $fn3_f7_b
+    $f12_lt = CmpLt %i %len
+    $f12_dn = MaskNot $f12_lt
+    BrIf $f12_dn 1
+    $f12_b = RegionLoad u8x1 0 %i
+    RegionStore u8x1 12 %i $f12_b
     %i = Add %i 1
     Br 0
   End
 End
 End %len
 
-# Func 8: nep::main() -> exit code
+# Func 13: cli_append_seg(seg_off, seg_len, pos) -> new_pos (into srv.cli_arg[pos..])
+Func 13
+local %soff = 0
+local %slen = 1
+local %pos = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $f13_lt = CmpLt %i %slen
+    $f13_dn = MaskNot $f13_lt
+    BrIf $f13_dn 1
+    $f13_sp = Add %soff %i
+    $f13_dp = Add %pos %i
+    $f13_b = ConstDataLoad u8x1 0 $f13_sp
+    RegionStore u8x1 0 $f13_dp $f13_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f13_end = Add %pos %slen
+End $f13_end
+
+# Func 14: cli_append_i64(val, pos) -> new_pos (decimal i64 into srv.cli_arg[pos..])
+Func 14
+local %val = 0
+local %pos = 1
+local %start = 2
+local %i = 3
+local %j = 4
+local %rem = 5
+$f14_z = CmpEq %val 0
+If $f14_z
+  $f14_c0 = Cast u8x1 48
+  RegionStore u8x1 0 %pos $f14_c0
+  $f14_r0 = Add %pos 1
+  Return $f14_r0
+End
+$f14_neg = CmpLt %val 0
+If $f14_neg
+  $f14_cm = Cast u8x1 45
+  RegionStore u8x1 0 %pos $f14_cm
+  %pos = Add %pos 1
+End
+%start = %pos
+Block
+  Loop
+    $f14_dn = CmpEq %val 0
+    BrIf $f14_dn 1
+    %rem = Rem %val 10
+    $f14_rn = CmpLt %rem 0
+    If $f14_rn
+      %rem = Sub 0 %rem
+    End
+    $f14_dc = Add 48 %rem
+    $f14_db = Cast u8x1 $f14_dc
+    RegionStore u8x1 0 %pos $f14_db
+    %pos = Add %pos 1
+    %val = Div %val 10
+    Br 0
+  End
+End
+%i = %start
+%j = Sub %pos 1
+Block
+  Loop
+    $f14_lt = CmpLt %i %j
+    $f14_dn2 = MaskNot $f14_lt
+    BrIf $f14_dn2 1
+    $f14_bi = RegionLoad u8x1 0 %i
+    $f14_bj = RegionLoad u8x1 0 %j
+    RegionStore u8x1 0 %i $f14_bj
+    RegionStore u8x1 0 %j $f14_bi
+    %i = Add %i 1
+    %j = Sub %j 1
+    Br 0
+  End
+End
+End %pos
+
+# Func 15: run_sync_canonical(argc) -> exit code (0 on success, 1 on sync/db error, 2 on args error)
+Func 15
+local %argc = 0
+local %idx = 1
+local %alen = 2
+local %db_len = 3
+local %dir_len = 4
+local %rc = 5
+local %i = 6
+local %pos = 7
+
+# Default --db ./nep.db
+%db_len = DEFAULT_DB.len
+%i = 0
+Block
+  Loop
+    $f15_lt0 = CmpLt %i DEFAULT_DB.len
+    $f15_dn0 = MaskNot $f15_lt0
+    BrIf $f15_dn0 1
+    $f15_sp0 = Add DEFAULT_DB.off %i
+    $f15_b0 = ConstDataLoad u8x1 0 $f15_sp0
+    RegionStore u8x1 12 %i $f15_b0
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%dir_len = 0
+%idx = 1
+Block
+  Loop
+    $f15_lt1 = CmpLt %idx %argc
+    $f15_dn1 = MaskNot $f15_lt1
+    BrIf $f15_dn1 1
+    %alen = SysArgv %idx 0 0 CLI_MAX_ARG
+    $f15_lb = CmpLt %alen 1
+    If $f15_lb
+      Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
+      Return 2
+    End
+
+    $f15_ih = Call 10(%alen, ARG_HELP.off, ARG_HELP.len)
+    $f15_ih2 = Call 10(%alen, ARG_H.off, ARG_H.len)
+    $f15_h1 = CmpEq $f15_ih 1
+    $f15_h2 = CmpEq $f15_ih2 1
+    $f15_want_h = MaskOr $f15_h1 $f15_h2
+    If $f15_want_h
+      Call 9(1, TXT_USAGE.off, TXT_USAGE.len)
+      Return 0
+    End
+
+    $f15_idir = Call 10(%alen, ARG_DIR.off, ARG_DIR.len)
+    $f15_eq_dir = CmpEq $f15_idir 1
+    If $f15_eq_dir
+      %idx = Add %idx 1
+      $f15_hnext = CmpLt %idx %argc
+      $f15_miss = MaskNot $f15_hnext
+      If $f15_miss
+        Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %alen = SysArgv %idx 0 0 CLI_MAX_ARG
+      $f15_dbad = CmpLt %alen 1
+      If $f15_dbad
+        Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      # Stage --dir in srv.cli_arg[CLI_DIR_OFF..] so nep_canon::init cannot overwrite it
+      %i = 0
+      Block
+        Loop
+          $f15_ltd = CmpLt %i %alen
+          $f15_dnd = MaskNot $f15_ltd
+          BrIf $f15_dnd 1
+          $f15_db = RegionLoad u8x1 0 %i
+          $f15_dd = Add CLI_DIR_OFF %i
+          RegionStore u8x1 0 $f15_dd $f15_db
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      %dir_len = %alen
+      %idx = Add %idx 1
+    Else
+      $f15_idb = Call 10(%alen, ARG_DB.off, ARG_DB.len)
+      $f15_eq_db = CmpEq $f15_idb 1
+      If $f15_eq_db
+        %idx = Add %idx 1
+        $f15_hnext2 = CmpLt %idx %argc
+        $f15_miss2 = MaskNot $f15_hnext2
+        If $f15_miss2
+          Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        %alen = SysArgv %idx 0 0 CLI_MAX_ARG
+        $f15_dbbad = CmpLt %alen 1
+        If $f15_dbbad
+          Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        %db_len = Call 12(%alen)
+        %idx = Add %idx 1
+      Else
+        Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+    End
+    Br 0
+  End
+End
+
+$f15_no_dir = CmpLt %dir_len 1
+If $f15_no_dir
+  Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
+  Return 2
+End
+
+%rc = Call nep_repo::open_db(%db_len)
+$f15_dbok = CmpEq %rc 0
+$f15_dbfail = MaskNot $f15_dbok
+If $f15_dbfail
+  Call 9(2, ERR_DB.off, ERR_DB.len)
+  Return 1
+End
+
+Call nep_canon::init()
+# Copy staged --dir path into canon.buf[0..dir_len]
+%i = 0
+Block
+  Loop
+    $f15_ltc = CmpLt %i %dir_len
+    $f15_dnc = MaskNot $f15_ltc
+    BrIf $f15_dnc 1
+    $f15_src = Add CLI_DIR_OFF %i
+    $f15_cb = RegionLoad u8x1 0 $f15_src
+    RegionStore u8x1 28 %i $f15_cb
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%rc = Call nep_canon::sync_dir(%dir_len)
+Call nep_repo::close_db()
+
+$f15_sok = CmpEq %rc 0
+$f15_sfail = MaskNot $f15_sok
+If $f15_sfail
+  Call 9(2, ERR_SYNC.off, ERR_SYNC.len)
+  Return 1
+End
+
+$f15_scanned = RegionLoad i64x1 29 16
+$f15_inserted = RegionLoad i64x1 29 17
+$f15_updated = RegionLoad i64x1 29 18
+$f15_unchanged = RegionLoad i64x1 29 19
+$f15_pruned = RegionLoad i64x1 29 20
+
+%pos = 0
+%pos = Call 13(J_SYNC_0.off, J_SYNC_0.len, %pos)
+%pos = Call 14($f15_scanned, %pos)
+%pos = Call 13(J_SYNC_1.off, J_SYNC_1.len, %pos)
+%pos = Call 14($f15_inserted, %pos)
+%pos = Call 13(J_SYNC_2.off, J_SYNC_2.len, %pos)
+%pos = Call 14($f15_updated, %pos)
+%pos = Call 13(J_SYNC_3.off, J_SYNC_3.len, %pos)
+%pos = Call 14($f15_unchanged, %pos)
+%pos = Call 13(J_SYNC_4.off, J_SYNC_4.len, %pos)
+%pos = Call 14($f15_pruned, %pos)
+%pos = Call 13(J_SYNC_5.off, J_SYNC_5.len, %pos)
+SysWrite 1 0 0 %pos
+End 0
+
+# Func 16: nep::main() -> exit code
 $fn_main = Func nep::main
 local %argc = 0
 local %alen = 1
@@ -340,52 +647,61 @@ local %port = 5
 local %packed = 6
 local %rc = 7
 local %i = 8
+local %evfd = 9
 
 RegionNew u8x1 0 CLI_ARG_CAP
 Call nep_repo::init()
 
 %argc = SysArgc
-$fn4_f8_noargs = CmpLt %argc 1
-If $fn4_f8_noargs
-  Call 4(1, TXT_USAGE.off, TXT_USAGE.len)
+$f16_noargs = CmpLt %argc 1
+If $f16_noargs
+  Call 9(1, TXT_USAGE.off, TXT_USAGE.len)
   SysExit 0
 End
 
-%alen = SysArgv 0 0 0 4000
-$fn4_f8_abad = CmpLt %alen 1
-If $fn4_f8_abad
-  Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+%alen = SysArgv 0 0 0 CLI_MAX_ARG
+$f16_abad = CmpLt %alen 1
+If $f16_abad
+  Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
   SysExit 2
 End
 
 # Check --help / -h
-$fn4_f8_h1 = Call 5(%alen, ARG_HELP.off, ARG_HELP.len)
-$fn4_f8_h2 = Call 5(%alen, ARG_H.off, ARG_H.len)
-$fn4_t_2 = CmpEq $fn4_f8_h1 1
-$fn4_t_3 = CmpEq $fn4_f8_h2 1
-$fn4_f8_ish = MaskOr $fn4_t_2 $fn4_t_3
-If $fn4_f8_ish
-  Call 4(1, TXT_USAGE.off, TXT_USAGE.len)
+$f16_h1 = Call 10(%alen, ARG_HELP.off, ARG_HELP.len)
+$f16_h2 = Call 10(%alen, ARG_H.off, ARG_H.len)
+$f16_t2 = CmpEq $f16_h1 1
+$f16_t3 = CmpEq $f16_h2 1
+$f16_ish = MaskOr $f16_t2 $f16_t3
+If $f16_ish
+  Call 9(1, TXT_USAGE.off, TXT_USAGE.len)
   SysExit 0
 End
 
 # Check --version / -V
-$fn4_f8_v1 = Call 5(%alen, ARG_VERSION.off, ARG_VERSION.len)
-$fn4_f8_v2 = Call 5(%alen, ARG_V.off, ARG_V.len)
-$fn4_t_4 = CmpEq $fn4_f8_v1 1
-$fn4_t_5 = CmpEq $fn4_f8_v2 1
-$fn4_f8_isv = MaskOr $fn4_t_4 $fn4_t_5
-If $fn4_f8_isv
-  Call 4(1, TXT_VERSION.off, TXT_VERSION.len)
+$f16_v1 = Call 10(%alen, ARG_VERSION.off, ARG_VERSION.len)
+$f16_v2 = Call 10(%alen, ARG_V.off, ARG_V.len)
+$f16_t4 = CmpEq $f16_v1 1
+$f16_t5 = CmpEq $f16_v2 1
+$f16_isv = MaskOr $f16_t4 $f16_t5
+If $f16_isv
+  Call 9(1, TXT_VERSION.off, TXT_VERSION.len)
   SysExit 0
 End
 
+# Check `sync-canonical` subcommand
+$f16_is_sync = Call 10(%alen, ARG_SYNC.off, ARG_SYNC.len)
+$f16_eq_sync = CmpEq $f16_is_sync 1
+If $f16_eq_sync
+  %rc = Call 15(%argc)
+  SysExit %rc
+End
+
 # Must be `serve`
-$fn4_f8_is_srv = Call 5(%alen, ARG_SERVE.off, ARG_SERVE.len)
-$fn4_t_6 = CmpEq $fn4_f8_is_srv 1
-$fn4_f8_not_srv = MaskNot $fn4_t_6
-If $fn4_f8_not_srv
-  Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+$f16_is_srv = Call 10(%alen, ARG_SERVE.off, ARG_SERVE.len)
+$f16_t6 = CmpEq $f16_is_srv 1
+$f16_not_srv = MaskNot $f16_t6
+If $f16_not_srv
+  Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
   SysExit 2
 End
 
@@ -396,87 +712,87 @@ End
 %i = 0
 Block
   Loop
-    $fn4_f8_lt = CmpLt %i DEFAULT_DB.len
-    $fn4_f8_done = MaskNot $fn4_f8_lt
-    BrIf $fn4_f8_done 1
-    $fn4_f8_sp = Add DEFAULT_DB.off %i
-    $fn4_f8_b = ConstDataLoad u8x1 0 $fn4_f8_sp
-    RegionStore u8x1 10 %i $fn4_f8_b
+    $f16_lt = CmpLt %i DEFAULT_DB.len
+    $f16_dn = MaskNot $f16_lt
+    BrIf $f16_dn 1
+    $f16_sp = Add DEFAULT_DB.off %i
+    $f16_b = ConstDataLoad u8x1 0 $f16_sp
+    RegionStore u8x1 12 %i $f16_b
     %i = Add %i 1
     Br 0
   End
 End
 
-# Parse flags
+# Parse serve flags
 %idx = 1
 Block
   Loop
-    $fn4_f8_lt_2 = CmpLt %idx %argc
-    $fn4_f8_done_2 = MaskNot $fn4_f8_lt_2
-    BrIf $fn4_f8_done_2 1
-    %alen = SysArgv %idx 0 0 4000
-    $fn4_f8_lb = CmpLt %alen 1
-    If $fn4_f8_lb
-      Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+    $f16_lt2 = CmpLt %idx %argc
+    $f16_dn2 = MaskNot $f16_lt2
+    BrIf $f16_dn2 1
+    %alen = SysArgv %idx 0 0 CLI_MAX_ARG
+    $f16_lb = CmpLt %alen 1
+    If $f16_lb
+      Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
       SysExit 2
     End
 
-    $fn4_f8_ih = Call 5(%alen, ARG_HELP.off, ARG_HELP.len)
-    $fn4_f8_ih2 = Call 5(%alen, ARG_H.off, ARG_H.len)
-    $fn4_t_7 = CmpEq $fn4_f8_ih 1
-    $fn4_t_8 = CmpEq $fn4_f8_ih2 1
-    $fn4_f8_want_h = MaskOr $fn4_t_7 $fn4_t_8
-    If $fn4_f8_want_h
-      Call 4(1, TXT_USAGE.off, TXT_USAGE.len)
+    $f16_ih = Call 10(%alen, ARG_HELP.off, ARG_HELP.len)
+    $f16_ih2 = Call 10(%alen, ARG_H.off, ARG_H.len)
+    $f16_t7 = CmpEq $f16_ih 1
+    $f16_t8 = CmpEq $f16_ih2 1
+    $f16_want_h = MaskOr $f16_t7 $f16_t8
+    If $f16_want_h
+      Call 9(1, TXT_USAGE.off, TXT_USAGE.len)
       SysExit 0
     End
 
-    $fn4_f8_idb = Call 5(%alen, ARG_DB.off, ARG_DB.len)
-    $fn4_f8_eq_db = CmpEq $fn4_f8_idb 1
-    If $fn4_f8_eq_db
+    $f16_idb = Call 10(%alen, ARG_DB.off, ARG_DB.len)
+    $f16_eq_db = CmpEq $f16_idb 1
+    If $f16_eq_db
       %idx = Add %idx 1
-      $fn4_t_9 = CmpLt %idx %argc
-      $fn4_f8_miss = MaskNot $fn4_t_9
-      If $fn4_f8_miss
-        Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+      $f16_t9 = CmpLt %idx %argc
+      $f16_miss = MaskNot $f16_t9
+      If $f16_miss
+        Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
         SysExit 2
       End
-      %alen = SysArgv %idx 0 0 4000
-      $fn4_f8_dbbad = CmpLt %alen 1
-      If $fn4_f8_dbbad
-        Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+      %alen = SysArgv %idx 0 0 CLI_MAX_ARG
+      $f16_dbbad = CmpLt %alen 1
+      If $f16_dbbad
+        Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
         SysExit 2
       End
-      %db_len = Call 7(%alen)
+      %db_len = Call 12(%alen)
       %idx = Add %idx 1
     Else
-      $fn4_f8_ilis = Call 5(%alen, ARG_LISTEN.off, ARG_LISTEN.len)
-      $fn4_f8_eq_lis = CmpEq $fn4_f8_ilis 1
-      If $fn4_f8_eq_lis
+      $f16_ilis = Call 10(%alen, ARG_LISTEN.off, ARG_LISTEN.len)
+      $f16_eq_lis = CmpEq $f16_ilis 1
+      If $f16_eq_lis
         %idx = Add %idx 1
-        $fn4_t_10 = CmpLt %idx %argc
-        $fn4_f8_miss2 = MaskNot $fn4_t_10
-        If $fn4_f8_miss2
-          Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+        $f16_t10 = CmpLt %idx %argc
+        $f16_miss2 = MaskNot $f16_t10
+        If $f16_miss2
+          Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
           SysExit 2
         End
-        %alen = SysArgv %idx 0 0 4000
-        $fn4_f8_lbad = CmpLt %alen 1
-        If $fn4_f8_lbad
-          Call 4(2, ERR_LISTEN.off, ERR_LISTEN.len)
+        %alen = SysArgv %idx 0 0 CLI_MAX_ARG
+        $f16_lbad = CmpLt %alen 1
+        If $f16_lbad
+          Call 9(2, ERR_LISTEN.off, ERR_LISTEN.len)
           SysExit 2
         End
-        %packed = Call 6(%alen)
-        $fn4_f8_pbad = CmpLt %packed 0
-        If $fn4_f8_pbad
-          Call 4(2, ERR_LISTEN.off, ERR_LISTEN.len)
+        %packed = Call 11(%alen)
+        $f16_pbad = CmpLt %packed 0
+        If $f16_pbad
+          Call 9(2, ERR_LISTEN.off, ERR_LISTEN.len)
           SysExit 2
         End
         %port = BitAnd %packed 65535
         %ipv4 = ShrU %packed 16
         %idx = Add %idx 1
       Else
-        Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+        Call 9(2, ERR_ARGS.off, ERR_ARGS.len)
         SysExit 2
       End
     End
@@ -484,21 +800,46 @@ Block
   End
 End
 
-# Open and initialize SQLite database
+# Open and initialize SQLite read connection + schema DDL
 %rc = Call nep_repo::open_db(%db_len)
-$fn4_f8_dbok = CmpEq %rc 0
-$fn4_f8_dbfail = MaskNot $fn4_f8_dbok
-If $fn4_f8_dbfail
-  Call 4(2, ERR_DB.off, ERR_DB.len)
+$f16_dbok = CmpEq %rc 0
+$f16_dbfail = MaskNot $f16_dbok
+If $f16_dbfail
+  Call 9(2, ERR_DB.off, ERR_DB.len)
   SysExit 1
 End
 
-# Run epoll server loop
-%rc = Call nep_server::serve(%ipv4, %port)
+# Initialize and start dedicated single-writer worker thread
+Call writer_worker::init()
+%i = 0
+Block
+  Loop
+    $f16_ltw = CmpLt %i %db_len
+    $f16_dnw = MaskNot $f16_ltw
+    BrIf $f16_dnw 1
+    $f16_wb = RegionLoad u8x1 12 %i
+    RegionStore u8x1 26 %i $f16_wb
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%evfd = Call writer_worker::start(%db_len)
+$f16_wfail = CmpLt %evfd 0
+If $f16_wfail
+  Call nep_repo::close_db()
+  Call 9(2, ERR_WRITER.off, ERR_WRITER.len)
+  SysExit 1
+End
+
+# Run non-blocking epoll HTTP server loop with writer eventfd wakeups
+%rc = Call nep_server::serve(%ipv4, %port, %evfd)
+Call writer_worker::shutdown()
+SysClose %evfd
 Call nep_repo::close_db()
-$fn4_f8_srvbad = CmpLt %rc 0
-If $fn4_f8_srvbad
-  Call 4(2, ERR_BIND.off, ERR_BIND.len)
+$f16_srvbad = CmpLt %rc 0
+If $f16_srvbad
+  Call 9(2, ERR_BIND.off, ERR_BIND.len)
   SysExit 1
 End
 End 0

@@ -13,6 +13,8 @@ export region nep.top_k 2
 export func nep_scorer::init 0
 export func nep_scorer::assign_vec_ranks 1
 export func nep_scorer::compute_and_rank 2
+export func nep_scorer::ema_update 3
+export func nep_scorer::check_valid_window 4
 
 const IDS_CAP = 65536
 const SCORES_CAP = 65536
@@ -27,10 +29,14 @@ proof 5 rule=region_decl target=2 lo=0 hi=1024 witness=i64:plain
 proof 6 rule=func_sig target=nep_scorer::init lo=0 hi=0 witness=i64
 proof 7 rule=func_sig target=nep_scorer::assign_vec_ranks lo=1 hi=i64 witness=i64
 proof 8 rule=func_sig target=nep_scorer::compute_and_rank lo=3 hi=i64,i64,i64 witness=i64
+proof 9 rule=func_sig target=nep_scorer::ema_update lo=3 hi=f64,f64,i64 witness=f64
+proof 10 rule=func_sig target=nep_scorer::check_valid_window lo=2 hi=i64,i64 witness=i64
 
 func_region_effect func=nep_scorer::init slots=0,1,2 pre=owned post=owned
 func_region_effect func=nep_scorer::assign_vec_ranks slots=0,1 pre=owned post=owned
 func_region_effect func=nep_scorer::compute_and_rank slots=0,1,2 pre=owned post=owned
+func_region_effect func=nep_scorer::ema_update slot=none pre=owned post=owned
+func_region_effect func=nep_scorer::check_valid_window slot=none pre=owned post=owned
 
 # Func 0: nep_scorer::init() -> 0
 Func nep_scorer::init
@@ -508,6 +514,70 @@ Block
 End
 
 Return %k
+End
+
+# Func 3: nep_scorer::ema_update(w_old: f64, r_norm: f64, is_explicit: i64) -> f64
+# NaN inputs map to 0.5; inputs clamped to [0.0, 1.0]; alpha = 0.30 (explicit) or 0.15 (implicit).
+# Returns AssertContract(clamp(w_old + alpha * (r_norm - w_old), 0.0, 1.0)).
+Func f64x1 nep_scorer::ema_update
+local %w_old = 0
+local %r_norm = 1
+local %is_explicit = 2
+local %w = 3
+local %r = 4
+local %alpha = 5
+
+$f3_c0 = ConstF64 const=0.0
+$f3_c05 = ConstF64 const=0.5
+$f3_c1 = ConstF64 const=1.0
+$f3_a_exp = ConstF64 const=0.30
+$f3_a_imp = ConstF64 const=0.15
+
+$f3_wok = CmpEq %w_old %w_old
+If $f3_wok
+  $f3_wlo = Max f64x1 %w_old $f3_c0
+  $f3_wcl = Min f64x1 $f3_wlo $f3_c1
+  %w = $f3_wcl
+Else
+  %w = $f3_c05
+End
+
+$f3_rok = CmpEq %r_norm %r_norm
+If $f3_rok
+  $f3_rlo = Max f64x1 %r_norm $f3_c0
+  $f3_rcl = Min f64x1 $f3_rlo $f3_c1
+  %r = $f3_rcl
+Else
+  %r = $f3_c05
+End
+
+$f3_z = CmpEq %is_explicit 0
+If $f3_z
+  %alpha = $f3_a_imp
+Else
+  %alpha = $f3_a_exp
+End
+
+$f3_diff = Sub f64x1 %r %w
+$f3_step = Mul f64x1 %alpha $f3_diff
+$f3_raw = Add f64x1 %w $f3_step
+$f3_lo = Max f64x1 $f3_raw $f3_c0
+$f3_hi = Min f64x1 $f3_lo $f3_c1
+$f3_out = AssertContract f64x1 $f3_hi
+Return f64x1 $f3_out
+End
+
+# Func 4: nep_scorer::check_valid_window(vf_sec: i64, vu_sec: i64) -> i64
+# Returns 1 if vu_sec >= vf_sec, else 0.
+Func nep_scorer::check_valid_window
+local %vf_sec = 0
+local %vu_sec = 1
+
+$f4_lt = CmpLt %vu_sec %vf_sec
+If $f4_lt
+  Return 0
+End
+Return 1
 End
 
 output $fn_car
