@@ -1764,8 +1764,20 @@ local %e_idx = 40
 local %e_rec = 41
 local %e_emitted = 42
 local %e_start = 43
+local %qd_n = 44
+local %qd_keep = 45
+local %vblen = 46
 
 %q_dim = BitAnd %packed 65535
+# --- WAVE4: optional Qdrant hit list (ids at nep.top_k[512..], score*1e6 at nep.top_k[576..]); count in packed bits 32..39 ---
+$wq_sh = ShrU %packed 32
+%qd_n = BitAnd $wq_sh 255
+$wq_hi = CmpGt %qd_n 64
+If $wq_hi
+  %qd_n = 64
+End
+%qd_keep = 0
+%vblen = 0
 $fn18_f49_sh = ShrU %packed 16
 %top_k = BitAnd $fn18_f49_sh 65535
 $fn18_f49_tk0 = CmpLt %top_k 1
@@ -1947,6 +1959,8 @@ If $fn18_f49_do_vec
 
     $fn18_f49_z1 = ConstF64 f64x1 const=0.0
     $fn18_f49_eps = ConstF64 f64x1 const=0.0001
+    $wq_scale = ConstF64 f64x1 const=0.000001
+    LocalSet f64x1 47 $fn18_f49_z1
     Block
       Loop
         %rc = Call sqlitx::step(%stmt)
@@ -1954,20 +1968,52 @@ If $fn18_f49_do_vec
         $fn18_t_86 = MaskNot $fn18_f49_isrow_2
         BrIf $fn18_t_86 1
 
-        $fn18_f49_blen = Call sqlitx::column_blob(%stmt, 8)
-        $fn18_f49_has_b = CmpGt $fn18_f49_blen 0
+        # --- WAVE4: with a Qdrant hit list only the listed active rows are candidates (no blob decode/cosine scan) ---
+        %qd_keep = 0
+        %vblen = 0
+        $wq_on = CmpGt %qd_n 0
+        If $wq_on
+          %mid = Call sqlitx::column_int64(%stmt, 0)
+          %i = 0
+          Block
+            Loop
+              $wq_lt = CmpLt %i %qd_n
+              $wq_dn = MaskNot $wq_lt
+              BrIf $wq_dn 1
+              $wq_ip = Add 512 %i
+              $wq_id = RegionLoad i64x1 12 $wq_ip
+              $wq_eq = CmpEq $wq_id %mid
+              If $wq_eq
+                $wq_sp = Add 576 %i
+                $wq_fp = RegionLoad i64x1 12 $wq_sp
+                $wq_ff = Cast f64x1 $wq_fp
+                $wq_sc = Mul f64x1 $wq_ff $wq_scale
+                LocalSet f64x1 47 $wq_sc
+                %qd_keep = 1
+                Br 2
+              End
+              %i = Add %i 1
+              Br 0
+            End
+          End
+        Else
+          %vblen = Call sqlitx::column_blob(%stmt, 8)
+        End
+        $wq_hb0 = CmpGt %vblen 0
+        $wq_kp = CmpEq %qd_keep 1
+        $fn18_f49_has_b = MaskOr $wq_hb0 $wq_kp
         If $fn18_f49_has_b
           # Copy blob from sqlitx.buf -> nep.scratch_a[0..blen]
           $fn18_f49_sa_len = RegionLen 5
-          $fn18_f49_sa_sm = CmpLt $fn18_f49_sa_len $fn18_f49_blen
+          $fn18_f49_sa_sm = CmpLt $fn18_f49_sa_len %vblen
           If $fn18_f49_sa_sm
-            $fn18_f49_d = Sub $fn18_f49_blen $fn18_f49_sa_len
+            $fn18_f49_d = Sub %vblen $fn18_f49_sa_len
             RegionGrow 5 $fn18_f49_d
           End
           %i = 0
           Block
             Loop
-              $fn18_f49_lt = CmpLt %i $fn18_f49_blen
+              $fn18_f49_lt = CmpLt %i %vblen
               $fn18_t_87 = MaskNot $fn18_f49_lt
               BrIf $fn18_t_87 1
               $fn18_f49_bb = RegionLoad u8x1 3 %i
@@ -1977,7 +2023,13 @@ If $fn18_f49_do_vec
             End
           End
 
-          $fn18_f49_cos = Call f64x1 nep_vec::cosine_blob(0, $fn18_f49_blen, %q_dim)
+          $wq_on2 = CmpEq %qd_n 0
+          If $wq_on2
+            $wq_c0 = Call f64x1 nep_vec::cosine_blob(0, %vblen, %q_dim)
+            LocalSet f64x1 47 $wq_c0
+          End
+          # (with a Qdrant hit list the score was loaded into slot 47 above)
+          $fn18_f49_cos = LocalGet f64x1 47
           $fn18_f49_above = CmpGt maskx1 $fn18_f49_cos $fn18_f49_eps
           If $fn18_f49_above
             %mid = Call sqlitx::column_int64(%stmt, 0)
