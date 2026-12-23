@@ -109,14 +109,22 @@ jobs:
           test -f "${ext_repo}/time_iso/time_iso.rul"
           echo "RUL_EXT=${ext_repo}" >> "$GITHUB_ENV"
 
-      - name: Ensure SQLite 3 runtime and CLI
+      - name: Ensure SQLite 3 and OpenSSL 3 runtimes
         run: |
           set -euo pipefail
+          need_apt=0
           if ! command -v sqlite3 >/dev/null 2>&1 || ! ldconfig -p | grep -q 'libsqlite3\.so\.0'; then
+            need_apt=1
+          fi
+          if ! command -v openssl >/dev/null 2>&1 || ! ldconfig -p | grep -q 'libssl\.so\.3'; then
+            need_apt=1
+          fi
+          if (( need_apt == 1 )); then
             sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends sqlite3 libsqlite3-0
+            sudo apt-get install -y --no-install-recommends sqlite3 libsqlite3-0 openssl libssl3
           fi
           sqlite3 --version
+          openssl version
 
       - name: Static module verification
         run: ./scripts/build.sh check

@@ -24,24 +24,31 @@ NEP separates memory into three tiers with strict capability isolation (`cap NON
      with tiered decay rates (`core: 0.0`, `preference: 0.005`, `episodic: 0.02`, `working: 0.15`).
 4. **Memory Safety Guardrails (`src/core/guardrails.rul`, `cap NONE`)**: Deterministic PII/secret filter (including Luhn card validation and API key prefixes) and XML data-only framing to mitigate indirect prompt injection.
 
-## HTTP API & CLI (Waves 1–2)
+## HTTP API & CLI (Waves 1–3)
 
 | Method / Command | Description |
 | :--- | :--- |
 | `GET /health` | Liveness and storage readiness probe. |
-| `GET /v1/context/{entity_id}` | Returns Tier 0 hot entity summary and top active `core` memories (`O(1)` lookup, `< 1 ms`). |
-| `POST /v1/recall` | Runs Byte-DFA routing + Hybrid RRF (FTS5 + SIMD cosine) + Hebbian/EMA/decay scoring + 1-hop `memory_edges` expansion + async `access_count` bump, returning XML-framed context with Tier 1 `<canonical_policies>` precedence (`< 10 ms`). |
-| `POST /v1/ingest` | Validates JSON & PII/Secret guardrails (`422` fail-closed), persists raw `episodes`, executes atomic Bi-Temporal `ADD`/`SUPERSEDE` facts + 1-hop `memory_edges` + optional `entity_summaries` via the dedicated single SQLite writer task (`202 Accepted`, `< 2 ms`). |
+| `GET /v1/context/{entity_id}` | Returns Tier 0 hot entity summary and top active `core` memories (`O(1)` lookup, `< 1 ms`). Supports `X-Tenant-Id`. |
+| `POST /v1/recall` | Runs Byte-DFA routing + optional router-gated HTTP/TLS query embedding (0 embedder calls for `EXACT_CODE_OR_QUOTED`, graceful offline fallback to FTS5) + Hybrid RRF (FTS5 + SIMD cosine) + Hebbian/EMA/decay scoring + 1-hop `memory_edges` expansion + async `access_count` bump (`< 10 ms`). |
+| `POST /v1/ingest` | Validates JSON & PII/Secret guardrails (`422` fail-closed), stages `raw_content`/`session_end` into the background Sliding-Window Debounce Queue (`413`/`503` fail-closed), persists raw `episodes` + atomic Bi-Temporal `ADD`/`SUPERSEDE` facts + 1-hop `memory_edges` + `entity_summaries`, and dispatches background auto-embedding (`202 Accepted`, `< 2 ms`). |
+| `POST /v1/flush` | Deterministic barrier flushing matching active debounce sessions (optional `entity_id`, `session_id`, `tenant_id` / `X-Tenant-Id`) through the 1-call 3-in-1 LLM extractor and SQLite writer (`200 OK` with `flushed_sessions`, `extracted_facts`, `pii_blocked`). |
 | `POST /v1/feedback` | Updates `feedback_weight` per `(memory_id, entity_id)` using EMA (`alpha = 0.30` explicit / `0.15` implicit, clamped to `[0.0, 1.0]`). |
 | `POST /v1/invalidate` | Bi-temporally invalidates an active memory and its active `memory_edges` for `(memory_id, entity_id)` while preserving historical auditability (`404` on missing/cross-tenant/already-invalidated). |
 | `nepd sync-canonical --dir <path> [--db <path>]` | Incrementally syncs Markdown files into read-only Tier 1 `canonical_docs` + `canonical_docs_fts` using SHA-256 (`stdlib/sha256.rul`), pruning deleted files and rejecting path traversal or symlink escapes outside `--dir` fail-closed. |
+
+### Wave 3 Features: Debounce, 1-Call 3-in-1 Extractor & Multi-Tenant Pool
+
+- **Sliding-Window Debounce Queue (`src/server/debounce.rul`)**: Two-stage background pipeline (`stdlib/slab.rul`, 64 active sessions × 16 KiB) flushing per `(tenant_id, entity_id, session_id)` on 30 s silence (`--debounce-ms` / `NEP_DEBOUNCE_MS`), 6 messages (`--debounce-max-msgs` / `NEP_DEBOUNCE_MAX_MSGS`), `"session_end": true`, or `POST /v1/flush`, keeping `POST /v1/ingest` under 2 ms.
+- **1-Call 3-in-1 LLM Extractor & HTTP/TLS Embedder (`src/server/extractor.rul`, `src/core/extract_codec.rul`)**: Pure Rul over `stdlib/http_client.rul` + `stdlib/tls.rul` (OpenSSL 3 Memory BIOs) + `stdlib/json_tape.rul`. Supports OpenAI-compatible & Gemini structured JSON extraction (`ADD`/`SUPERSEDE` facts + `edges` + `updated_entity_summary`) and Ollama / OpenAI / Gemini embeddings (`--embed-codec f32|sq8|f64`). Every LLM-produced fact, edge, and summary passes `guardrails.rul` before atomic SQLite commit; API keys and TX buffers are zeroized immediately after send; SSRF + DNS rebinding guards block cloud metadata (`169.254.0.0/16`, `0.0.0.0/8`, `fe80::/10`, `::`) fail-closed with hard connect/read timeouts.
+- **Multi-Tenant SQLite WAL Pool (`src/server/tenant_pool.rul`)**: Pass `--data-dir <dir>` (`NEP_DATA_DIR`) and route tenants via `X-Tenant-Id` header or JSON `tenant_id` (`^[A-Za-z0-9_-]{1,64}$`, path-traversal `400` and symlink `.db`/`-wal`/`-shm` `403` defense) with bounded LRU eviction (`--tenant-pool-size 1..16`, 0 FD leak). Single-file `--db <path>` remains 100% backward-compatible.
 
 ## Prerequisites
 
 - [Rul toolchain](https://github.com/rul-lang/rul/releases) `v1.3.1+` (`rul` on `PATH`, or set `RUL_BIN`)
 - Rul `stdlib/` checkout matching `v1.3.1` (auto-detected at `../rul/stdlib`, or set `RUL_STDLIB`)
 - [`rul-ext`](https://github.com/rul-lang/rul-ext) checkout providing `time_iso/time_iso.rul` (auto-detected at `../rul-ext`, or set `RUL_EXT`)
-- SQLite 3 runtime (`libsqlite3.so.0` and `sqlite3` CLI for E2E tests)
+- SQLite 3 runtime (`libsqlite3.so.0` and `sqlite3` CLI for E2E tests) and OpenSSL 3 runtime (`libssl.so.3`, `libcrypto.so.3`)
 
 ## Build, Verify, Test & Run
 
@@ -71,11 +78,20 @@ export RUL_EXT=/path/to/rul-ext
 ./tests/integration_e2e.sh
 ```
 
-Run the compiled daemon or sync canonical Markdown policies:
+Run the compiled daemon (single-DB or multi-tenant with LLM extractor + embedder):
 
 ```bash
 ./build/nepd sync-canonical --dir ./policies --db ./data/nep.db
 ./build/nepd serve --db ./data/nep.db --listen 127.0.0.1:8080
+
+# Multi-tenant WAL pool with 1-call LLM extraction + local Ollama embeddings:
+NEP_LLM_API_KEY="$OPENAI_API_KEY" ./build/nepd serve \
+  --data-dir ./data/tenants \
+  --tenant-pool-size 16 \
+  --listen 127.0.0.1:8080 \
+  --debounce-ms 30000 --debounce-max-msgs 6 \
+  --llm-provider openai --llm-url https://api.openai.com/v1/chat/completions --llm-model gpt-4o-mini \
+  --embed-provider ollama --embed-url http://127.0.0.1:11434/api/embed --embed-model nomic-embed-text --embed-codec f32
 ```
 
 > **Storage note (Linux Btrfs):** When hosting SQLite WAL databases on Copy-on-Write filesystems such as Btrfs, disable CoW on the data directory (`chattr +C ./data`) before creating the DB file to avoid CoW write-amplification latency spikes on `POST /v1/ingest`.
@@ -85,8 +101,8 @@ Run the compiled daemon or sync canonical Markdown policies:
 Rul `v1.3.1` enforces a hard static limit of **64 regions** (`0..63`) per linked `.rl` executable.
 
 - Instead of linking the 16-region generic `stdlib/http.rul`, NEP uses a dedicated 3-region wire parser (`src/server/http_wire.rul`), saving 13 static slots.
-- `./scripts/build.sh build` reads `region_count` directly from `rul link --json` and enforces both the Wave 2 ceiling (`<= 42`) and the hard static limit (`<= 64`).
-- Current linked `build/nepd.rl` uses **38 / 64 regions**, leaving **26 slots** for Waves 3–4 (debounce, TLS/HTTP extractor, MCP, and optional adapters).
+- `./scripts/build.sh build` reads `region_count` directly from `rul link --json` and enforces both the Wave 3 ceiling (`<= 55`) and the hard static limit (`<= 64`).
+- Current linked `build/nepd.rl` uses **54 / 64 regions**, leaving **10 slots** for Wave 4 (MCP dual-head, CLI lifecycle hooks, and optional Qdrant adapter).
 
 ## Roadmap
 

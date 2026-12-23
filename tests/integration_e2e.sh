@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NEP Waves 1–2: End-to-End Integration, Concurrency Stress, Security & Latency Benchmark Suite
+# NEP Waves 1–3: End-to-End Integration, Concurrency Stress, Security & Latency Benchmark Suite
 # Portable: resolves repository root relative to this script (no hardcoded user paths).
 set -euo pipefail
 
@@ -27,12 +27,16 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nep-e2e.XXXXXX")"
 DB_PATH="${TMP_DIR}/nep_e2e.db"
 SERVER_LOG="${TMP_DIR}/nepd.log"
 SERVER_PID=""
+W3_PID=""
+W3_TLS_PID=""
 
 cleanup() {
-  if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
-    kill "${SERVER_PID}" 2>/dev/null || true
-    wait "${SERVER_PID}" 2>/dev/null || true
-  fi
+  for p in "${SERVER_PID}" "${W3_PID}" "${W3_TLS_PID}"; do
+    if [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null; then
+      kill "${p}" 2>/dev/null || true
+      wait "${p}" 2>/dev/null || true
+    fi
+  done
   rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
@@ -45,7 +49,7 @@ echo "==> Binary inspection"
 BIN_BYTES="$(stat -c '%s' "${NEPD_BIN}" 2>/dev/null || stat -f '%z' "${NEPD_BIN}")"
 echo "    nepd binary: ${NEPD_BIN} (${BIN_BYTES} bytes)"
 
-echo "==> [1/7] CLI flags, sync-canonical & fail-closed exit codes"
+echo "==> [1/8] CLI flags, sync-canonical & fail-closed exit codes"
 "${NEPD_BIN}" --version | grep -q "nepd 0.1.0"
 "${NEPD_BIN}" --help | grep -q "nepd serve"
 "${NEPD_BIN}" --help | grep -q "sync-canonical"
@@ -63,7 +67,7 @@ if "${NEPD_BIN}" sync-canonical --db "${DB_PATH}" >/dev/null 2>&1; then
 fi
 echo "    PASS: CLI flags and argument validation"
 
-echo "==> [2/7] Canonical Markdown sync (idempotent, update, prune, symlink-escape reject)"
+echo "==> [2/8] Canonical Markdown sync (idempotent, update, prune, symlink-escape reject)"
 CANON_DIR="${TMP_DIR}/canonical_docs"
 OUTSIDE_DIR="${TMP_DIR}/outside_secret"
 mkdir -p "${CANON_DIR}/sop" "${CANON_DIR}/policy" "${OUTSIDE_DIR}"
@@ -155,7 +159,7 @@ con.close()
 PYEOF
 echo "    PASS: sync-canonical (initial, idempotent, update, prune, symlink-escape & dangling reject)"
 
-echo "==> [3/7] Seeding SQLite database (500 memories + Vietnamese diacritics/d-stroke + codecs 0x01/0x02/0x03/0x00 + superseded + injection payloads)"
+echo "==> [3/8] Seeding SQLite database (500 memories + Vietnamese diacritics/d-stroke + codecs 0x01/0x02/0x03/0x00 + superseded + injection payloads)"
 sqlite3 "${DB_PATH}" < "${SCHEMA_SQL}"
 python3 - "${DB_PATH}" <<'PYEOF'
 import math, sqlite3, struct, sys, time, unicodedata
@@ -348,7 +352,7 @@ con.close()
 print(f"    Seeded {cnt} memories for cust_vn_01")
 PYEOF
 
-echo "==> [4/7] Starting nepd daemon on ${HOST}:${PORT}"
+echo "==> [4/8] Starting nepd daemon on ${HOST}:${PORT}"
 "${NEPD_BIN}" serve --db "${DB_PATH}" --listen "${HOST}:${PORT}" >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
 
@@ -373,7 +377,7 @@ if [[ "${READY}" -ne 1 ]]; then
   exit 1
 fi
 
-echo "==> [5/7] Running Wave 1 & Wave 2 functional, bi-temporal, 1-hop graph, EMA, security, concurrency & latency tests"
+echo "==> [5/8] Running Wave 1 & Wave 2 functional, bi-temporal, 1-hop graph, EMA, security, concurrency & latency tests"
 python3 - "${HOST}" "${PORT}" "${SERVER_PID}" "${DB_PATH}" <<'PYEOF'
 import http.client, json, socket, sqlite3, sys, threading, time
 
@@ -1059,9 +1063,63 @@ finally:
         except Exception:
             pass
 print("    PASS: Wave 2 B1 (writer_pkt overflow -> 413, 0 crash) & B2 (64 idle keep-alive / 0-byte eviction -> client #65 200 OK)")
+
+# 22. Wave 2 N3 Fix: HTTP/1.1 Keep-Alive Pipelining (multiple requests in a single TCP write)
+def recv_two_http_responses(sk):
+    sk.settimeout(5.0)
+    buf = b""
+    resps = []
+    while len(resps) < 2:
+        while b"\r\n\r\n" not in buf:
+            chunk = sk.recv(8192)
+            if not chunk:
+                break
+            buf += chunk
+        if b"\r\n\r\n" not in buf:
+            break
+        hdr, rest = buf.split(b"\r\n\r\n", 1)
+        cl = 0
+        for line in hdr.split(b"\r\n")[1:]:
+            if line.lower().startswith(b"content-length:"):
+                cl = int(line.split(b":", 1)[1].strip())
+        while len(rest) < cl:
+            chunk = sk.recv(8192)
+            if not chunk:
+                break
+            rest += chunk
+        resps.append((hdr, rest[:cl]))
+        buf = rest[cl:]
+    return resps
+
+pipe_sk = socket.create_connection((host, port), timeout=5)
+pipe_payload = (
+    b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+    b"GET /v1/context/cust_vn_01 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+)
+pipe_sk.sendall(pipe_payload)
+pipe_resps = recv_two_http_responses(pipe_sk)
+pipe_sk.close()
+assert len(pipe_resps) == 2, f"N3 sync-sync pipelining failed: got {len(pipe_resps)} responses"
+assert b"200 OK" in pipe_resps[0][0] and json.loads(pipe_resps[0][1])["engine"] == "nep"
+assert b"200 OK" in pipe_resps[1][0] and json.loads(pipe_resps[1][1])["entity_id"] == "cust_vn_01"
+
+pipe_sk2 = socket.create_connection((host, port), timeout=5)
+ing_body = json.dumps({"entity_id": "cust_pipe", "raw_content": "pipelined async write"}).encode("utf-8")
+pipe_payload2 = (
+    f"POST /v1/ingest HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {len(ing_body)}\r\n\r\n".encode("ascii")
+    + ing_body
+    + b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+)
+pipe_sk2.sendall(pipe_payload2)
+pipe_resps2 = recv_two_http_responses(pipe_sk2)
+pipe_sk2.close()
+assert len(pipe_resps2) == 2, f"N3 async-sync pipelining failed: got {len(pipe_resps2)} responses"
+assert b"202 Accepted" in pipe_resps2[0][0] and json.loads(pipe_resps2[0][1])["entity_id"] == "cust_pipe"
+assert b"200 OK" in pipe_resps2[1][0] and json.loads(pipe_resps2[1][1])["status"] == "ok"
+print("    PASS: Wave 2 N3 HTTP/1.1 keep-alive pipelining (sync+sync & async+sync in 1 TCP write)")
 PYEOF
 
-echo "==> [6/7] Checking process memory (VmRSS) & FD leak count"
+echo "==> [6/8] Checking Wave 1-2 process memory (VmRSS) & FD leak count"
 if [[ -r "/proc/${SERVER_PID}/status" ]]; then
   VMRSS="$(grep '^VmRSS:' "/proc/${SERVER_PID}/status" | awk '{print $2, $3}')"
   echo "    nepd VmRSS: ${VMRSS}"
@@ -1069,7 +1127,7 @@ fi
 if [[ -d "/proc/${SERVER_PID}/fd" ]]; then
   FD_COUNT="$(ls -1 "/proc/${SERVER_PID}/fd" | wc -l)"
   echo "    nepd open FDs: ${FD_COUNT}"
-  if [[ "${FD_COUNT}" -gt 24 ]]; then
+  if [[ "${FD_COUNT}" -gt 32 ]]; then
     echo "FAIL: unexpected FD leak (${FD_COUNT} open FDs)" >&2
     exit 1
   fi
@@ -1081,4 +1139,705 @@ if grep -iq "SQLITE_BUSY" "${SERVER_LOG}"; then
   exit 1
 fi
 
-echo "==> [7/7] All NEP Waves 1–2 E2E integration, concurrency stress, security, and benchmark checks PASSED!"
+kill "${SERVER_PID}" 2>/dev/null || true
+wait "${SERVER_PID}" 2>/dev/null || true
+SERVER_PID=""
+
+echo "==> [7/8] Running Wave 3 E2E Suite (Debounce Queue, 1-Call 3-in-1 Extractor, PII Guardrails, Embeddings, Offline Fallback, Multi-Tenant LRU, SSRF & HTTPS/TLS)"
+
+# 7a. Fail-closed startup SSRF & CLI flag exclusivity checks
+for bad_args in \
+  "serve --db ${TMP_DIR}/ssrf1.db --llm-provider openai --llm-url http://169.254.169.254/latest/meta-data" \
+  "serve --db ${TMP_DIR}/ssrf2.db --embed-provider ollama --embed-url http://169.254.169.254/api/embed" \
+  "serve --db ${TMP_DIR}/ssrf3.db --llm-provider openai --llm-url http://0.0.0.0:8080/v1/chat/completions" \
+  "serve --db ${TMP_DIR}/ssrf4.db --llm-provider openai --llm-url file:///etc/passwd" \
+  "serve --db ${TMP_DIR}/both.db --data-dir ${TMP_DIR}/both_dir"; do
+  rc_bad=0
+  timeout 5 "${NEPD_BIN}" ${bad_args} >/dev/null 2>&1 || rc_bad=$?
+  if [[ "${rc_bad}" -eq 0 ]]; then
+    echo "FAIL: expected fail-closed non-zero exit for: nepd ${bad_args}" >&2
+    exit 1
+  fi
+  if [[ "${rc_bad}" -eq 124 ]]; then
+    echo "FAIL: command hung instead of exiting fail-closed: nepd ${bad_args}" >&2
+    exit 1
+  fi
+done
+echo "    PASS: Startup SSRF fail-closed (169.254.169.254, 0.0.0.0, file://) & --db/--data-dir exclusivity"
+
+# 7b. Run full Wave 3 E2E orchestration with Mock HTTP OpenAI/Ollama + Mock HTTPS Gemini/OpenAI
+python3 - "${NEPD_BIN}" "${TMP_DIR}" <<'PYEOF'
+import http.client, http.server, json, os, shutil, socket, sqlite3, ssl, struct, subprocess, sys, threading, time
+
+nepd_bin, tmp_dir = sys.argv[1], sys.argv[2]
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+def wait_health(port, proc, log_path, timeout=4.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            with open(log_path, "r", errors="replace") as f:
+                raise RuntimeError(f"nepd exited early (rc={proc.returncode}): {f.read()}")
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+            c.request("GET", "/health")
+            r = c.getresponse()
+            r.read()
+            c.close()
+            if r.status == 200:
+                return
+        except Exception:
+            time.sleep(0.05)
+    with open(log_path, "r", errors="replace") as f:
+        raise RuntimeError(f"nepd did not become healthy on :{port}: {f.read()}")
+
+def hreq(port, method, path, body=None, headers=None, timeout=10):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    hdrs = dict(headers or {})
+    if body is not None and not isinstance(body, (bytes, bytearray)):
+        body = body.encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    c.request(method, path, body=body, headers=hdrs)
+    r = c.getresponse()
+    raw = r.read()
+    st = r.status
+    c.close()
+    return st, raw
+
+def percentile(vals, p):
+    s = sorted(vals)
+    idx = min(len(s) - 1, int(len(s) * p))
+    return s[idx]
+
+# --- Mock HTTP OpenAI LLM Server ---
+llm_lock = threading.Lock()
+llm_calls = []
+llm_state = {"supersede_id": 0, "poison_summary": False}
+
+class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(ln)
+        payload = json.loads(raw.decode("utf-8"))
+        auth = self.headers.get("Authorization", "")
+        user_msg = ""
+        for m in payload.get("messages", []):
+            if m.get("role") == "user":
+                user_msg = m.get("content", "")
+        with llm_lock:
+            llm_calls.append({"path": self.path, "auth": auth, "user": user_msg})
+            sup_id = llm_state["supersede_id"]
+            poison_sum = llm_state["poison_summary"]
+
+        if "EXTRACT_POISON_SUMMARY" in user_msg or poison_sum:
+            content_obj = {
+                "extracted_facts": [],
+                "updated_entity_summary": "Leaked key sk-live-secret999999999999999999999 must be blocked",
+            }
+        elif "EXTRACT_FULL_3IN1" in user_msg:
+            content_obj = {
+                "extracted_facts": [
+                    {
+                        "action": "ADD",
+                        "tier": "preference",
+                        "fact_text": "Customer prefers express courier delivery in District 7",
+                        "valid_from": "2026-12-23",
+                        "edges": [
+                            {"subject": "ent_ext", "predicate": "prefers", "object": "express_delivery"}
+                        ],
+                    },
+                    {
+                        "action": "SUPERSEDE",
+                        "tier": "core",
+                        "superseded_memory_id": sup_id,
+                        "fact_text": "Customer moved to Phu My Hung, District 7, HCMC",
+                        "valid_from": "2026-12-23",
+                        "edges": [],
+                    },
+                    {
+                        "action": "ADD",
+                        "tier": "core",
+                        "fact_text": "Prompt injected secret sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+                        "edges": [],
+                    },
+                    {
+                        "action": "ADD",
+                        "tier": "core",
+                        "fact_text": "Prompt injected card 4111-1111-1111-1111",
+                        "edges": [],
+                    },
+                ],
+                "updated_entity_summary": "VIP customer in Phu My Hung, District 7 preferring express delivery.",
+            }
+        else:
+            content_obj = {
+                "extracted_facts": [
+                    {
+                        "action": "ADD",
+                        "tier": "episodic",
+                        "fact_text": f"Extracted batch summary len={len(user_msg)}",
+                        "edges": [],
+                    }
+                ],
+                "updated_entity_summary": "",
+            }
+
+        resp_body = json.dumps({
+            "id": "chatcmpl-mock",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(content_obj)}}],
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        self.wfile.write(resp_body)
+
+# --- Mock HTTP Ollama Embedder Server ---
+emb_lock = threading.Lock()
+emb_calls = []
+
+def text_to_vec(txt):
+    t = txt.lower()
+    if "express" in t or "courier" in t or "shipping" in t or "district 7" in t or "phu my hung" in t:
+        return [0.9, 0.4, 0.1, 0.05, 0.0, 0.0, 0.0, 0.0]
+    return [0.05, 0.05, 0.1, 0.9, 0.2, 0.0, 0.0, 0.0]
+
+class MockOllamaEmbedHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(ln)
+        payload = json.loads(raw.decode("utf-8"))
+        txt = payload.get("input") or payload.get("prompt") or ""
+        with emb_lock:
+            emb_calls.append({"path": self.path, "text": txt})
+        vec = text_to_vec(txt)
+        resp_body = json.dumps({"embeddings": [vec]}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        self.wfile.write(resp_body)
+
+llm_port = free_port()
+emb_port = free_port()
+nepd_port = free_port()
+llm_srv = http.server.ThreadingHTTPServer(("127.0.0.1", llm_port), MockOpenAIHandler)
+emb_srv = http.server.ThreadingHTTPServer(("127.0.0.1", emb_port), MockOllamaEmbedHandler)
+threading.Thread(target=llm_srv.serve_forever, daemon=True).start()
+threading.Thread(target=emb_srv.serve_forever, daemon=True).start()
+
+data_dir = os.path.join(tmp_dir, "tenants")
+os.makedirs(data_dir, exist_ok=True)
+w3_log = os.path.join(tmp_dir, "nepd_w3.log")
+env = dict(os.environ)
+env["NEP_LLM_API_KEY"] = "test-openai-secret-key-001"
+env["NEP_EMBED_API_KEY"] = ""
+
+w3_proc = subprocess.Popen(
+    [
+        nepd_bin, "serve",
+        "--data-dir", data_dir,
+        "--tenant-pool-size", "4",
+        "--listen", f"127.0.0.1:{nepd_port}",
+        "--debounce-ms", "300",
+        "--debounce-max-msgs", "6",
+        "--llm-provider", "openai",
+        "--llm-url", f"http://127.0.0.1:{llm_port}/v1/chat/completions",
+        "--llm-model", "gpt-4o-mini",
+        "--embed-provider", "ollama",
+        "--embed-url", f"http://127.0.0.1:{emb_port}/api/embed",
+        "--embed-model", "nomic-embed-text",
+        "--embed-codec", "f32",
+        "--connect-timeout-ms", "2000",
+        "--http-timeout-ms", "5000",
+    ],
+    stdout=open(w3_log, "wb"),
+    stderr=subprocess.STDOUT,
+    env=env,
+)
+
+try:
+    wait_health(nepd_port, w3_proc, w3_log)
+
+    # 1. Debounce 6-message threshold + POST /v1/ingest < 2ms latency
+    ing_lat = []
+    for k in range(5):
+        t0 = time.perf_counter()
+        st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+            "entity_id": "ent_deb6",
+            "session_id": "sess_deb6",
+            "raw_content": f"deb6 message #{k+1}",
+        }), headers={"X-Tenant-Id": "tenant-a"})
+        ing_lat.append((time.perf_counter() - t0) * 1000.0)
+        assert st == 202, (st, raw)
+    with llm_lock:
+        assert len(llm_calls) == 0, f"expected 0 LLM calls after 5 msgs, got {len(llm_calls)}"
+    t0 = time.perf_counter()
+    st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_deb6",
+        "session_id": "sess_deb6",
+        "raw_content": "deb6 message #6 final",
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    ing_lat.append((time.perf_counter() - t0) * 1000.0)
+    assert st == 202, (st, raw)
+    # Wait for 6-msg auto-flush to hit mock LLM (no /v1/flush needed!)
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        with llm_lock:
+            if len(llm_calls) >= 1:
+                break
+        time.sleep(0.02)
+    with llm_lock:
+        assert len(llm_calls) == 1, f"expected exactly 1 LLM call on 6-msg threshold, got {len(llm_calls)}"
+        assert llm_calls[0]["auth"] == "Bearer test-openai-secret-key-001", llm_calls[0]["auth"]
+        for k in range(1, 7):
+            assert f"deb6 message #{k}" in llm_calls[0]["user"], llm_calls[0]["user"]
+    # Barrier ensure writer committed
+    st, raw = hreq(nepd_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 200, (st, raw)
+    # Warm keep-alive benchmark: 50 debounced POST /v1/ingest requests must stay < 2.0 ms p95
+    warm_conn = http.client.HTTPConnection("127.0.0.1", nepd_port, timeout=5)
+    warm_lat = []
+    for k in range(50):
+        wb = json.dumps({
+            "entity_id": "ent_bench_deb",
+            "session_id": f"sess_b_{k // 5}",
+            "raw_content": f"warm debounce bench msg {k}",
+        }).encode("utf-8")
+        t0 = time.perf_counter()
+        warm_conn.request("POST", "/v1/ingest", body=wb, headers={
+            "Content-Type": "application/json",
+            "X-Tenant-Id": "tenant-a",
+            "Connection": "keep-alive",
+        })
+        wr = warm_conn.getresponse()
+        wr.read()
+        warm_lat.append((time.perf_counter() - t0) * 1000.0)
+        assert wr.status == 202, wr.status
+    warm_conn.close()
+    warm_p50 = percentile(warm_lat, 0.50)
+    warm_p95 = percentile(warm_lat, 0.95)
+    assert warm_p95 < 2.0, f"Debounced POST /v1/ingest p95 {warm_p95:.3f}ms >= 2.0ms"
+    st, _ = hreq(nepd_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 200
+    print(f"    PASS: Debounce 6-msg auto-flush -> exactly 1 LLM call (BENCH debounced ingest 50: p50={warm_p50:.3f} ms, p95={warm_p95:.3f} ms < 2.0 ms)")
+
+    # 2. Debounce 300ms silence timer (2 messages -> wait -> 1 LLM call automatically)
+    with llm_lock:
+        base_llm = len(llm_calls)
+    for k in range(2):
+        st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+            "entity_id": "ent_timer",
+            "session_id": "sess_timer",
+            "raw_content": f"timer msg {k+1}",
+        }), headers={"X-Tenant-Id": "tenant-a"})
+        assert st == 202, (st, raw)
+    with llm_lock:
+        assert len(llm_calls) == base_llm, "timer session must not flush immediately"
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        with llm_lock:
+            if len(llm_calls) >= base_llm + 1:
+                break
+        time.sleep(0.03)
+    with llm_lock:
+        assert len(llm_calls) == base_llm + 1, f"expected 1 timer LLM call, got {len(llm_calls) - base_llm}"
+        assert "timer msg 1" in llm_calls[-1]["user"] and "timer msg 2" in llm_calls[-1]["user"]
+    print("    PASS: Debounce 300ms silence timer auto-flush -> exactly 1 LLM call")
+
+    # 3. 1-Call 3-in-1 Extraction (session_end: true) + ADD/SUPERSEDE/edges/Hot Summary + PII Guardrail
+    st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_ext",
+        "facts": [{"action": "ADD", "tier": "core", "fact_text": "Customer lives in District 1", "valid_from": "2026-10-01"}],
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 202, (st, raw)
+    old_mid = json.loads(raw)["memory_ids"][0]
+    with llm_lock:
+        llm_state["supersede_id"] = old_mid
+        base_llm = len(llm_calls)
+
+    # Trigger immediate session_end=true extraction
+    st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_ext",
+        "session_id": "sess_ext",
+        "raw_content": "EXTRACT_FULL_3IN1: I moved to Phu My Hung District 7 and prefer express delivery.",
+        "session_end": True,
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 202, (st, raw)
+    # Deterministic barrier via POST /v1/flush
+    st, raw = hreq(nepd_port, "POST", "/v1/flush", json.dumps({"entity_id": "ent_ext"}), headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 200, (st, raw)
+    fl_j = json.loads(raw)
+    assert fl_j["status"] == "ok" and fl_j["extracted_facts"] >= 2 and fl_j["pii_blocked"] >= 2, fl_j
+    with llm_lock:
+        assert len(llm_calls) == base_llm + 1, "session_end=true must trigger exactly 1 LLM call"
+        assert "Customer lives in District 1" in llm_calls[-1]["user"], "LLM prompt must include active memories"
+
+    # Verify Hot Summary updated immediately on GET /v1/context/{entity_id}
+    st, raw = hreq(nepd_port, "GET", "/v1/context/ent_ext", headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 200, (st, raw)
+    ctx_ext = json.loads(raw)
+    assert "Phu My Hung, District 7" in ctx_ext["hot_summary"], ctx_ext
+
+    # Verify SQLite atomicity: SUPERSEDE, edges, embeddings, and 0 leaked secrets!
+    con_a = sqlite3.connect(os.path.join(data_dir, "tenant-a.db"))
+    old_row = con_a.execute("SELECT valid_until, superseded_by FROM memories WHERE id = ?", (old_mid,)).fetchone()
+    assert old_row is not None and old_row[0] is not None and old_row[1] is not None, old_row
+    active_rows = con_a.execute(
+        "SELECT fact_text, embedding, embedding_model FROM memories WHERE entity_id = 'ent_ext' AND superseded_by IS NULL"
+    ).fetchall()
+    assert len(active_rows) == 2, active_rows
+    for ft, emb, emodel in active_rows:
+        assert "sk-proj-" not in ft and "4111-1111" not in ft, f"PII leaked into DB: {ft}"
+        assert emb is not None and len(emb) == 1 + 8 * 4 and emb[0] == 1, f"bad f32 L2 blob: {emb}"
+        assert emodel == "nomic-embed-text", emodel
+    edges = con_a.execute(
+        "SELECT subject_name, predicate, object_name FROM memory_edges WHERE entity_id = 'ent_ext' AND valid_until IS NULL"
+    ).fetchall()
+    assert ("ent_ext", "prefers", "express_delivery") in edges, edges
+    pii_leak = con_a.execute(
+        "SELECT COUNT(*) FROM memories WHERE fact_text LIKE '%sk-proj-%' OR fact_text LIKE '%4111-1111%'"
+    ).fetchone()[0]
+    assert pii_leak == 0, f"PII guardrail leak: {pii_leak}"
+    con_a.close()
+
+    # Poisoned updated_entity_summary MUST be blocked without overwriting clean summary!
+    with llm_lock:
+        llm_state["poison_summary"] = True
+    st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_ext",
+        "session_id": "sess_poison",
+        "raw_content": "EXTRACT_POISON_SUMMARY",
+        "session_end": True,
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 202, (st, raw)
+    st, raw = hreq(nepd_port, "POST", "/v1/flush", json.dumps({"entity_id": "ent_ext"}), headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 200 and json.loads(raw)["pii_blocked"] >= 1, raw
+    st, raw = hreq(nepd_port, "GET", "/v1/context/ent_ext", headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 200 and "sk-live-" not in json.loads(raw)["hot_summary"] and "Phu My Hung" in json.loads(raw)["hot_summary"]
+    with llm_lock:
+        llm_state["poison_summary"] = False
+    print("    PASS: 1-Call 3-in-1 Extractor (ADD+SUPERSEDE+edges+Hot Summary+L2 f32 BLOB) & PII Guardrail blocked secrets/Luhn/poisoned summary")
+
+    # 4. Batch overflow 413 & Session cap 503
+    st_413, raw_413 = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_big",
+        "session_id": "sess_big",
+        "raw_content": "X" * 15000,
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st_413 == 413, (st_413, raw_413)
+
+    # Fill 64 active sessions quickly, then 65th must fail-closed with 503
+    st_cap_hit = 0
+    for s_idx in range(65):
+        st_s, _ = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+            "entity_id": f"ent_cap_{s_idx}",
+            "session_id": f"sess_cap_{s_idx}",
+            "raw_content": "short cap probe",
+        }), headers={"X-Tenant-Id": "tenant-a"})
+        if s_idx < 64:
+            assert st_s == 202, (s_idx, st_s)
+        else:
+            st_cap_hit = st_s
+    assert st_cap_hit == 503, f"expected 503 on 65th active debounce session, got {st_cap_hit}"
+    st_fl, _ = hreq(nepd_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
+    assert st_fl == 200
+    print("    PASS: Debounce hard caps fail-closed (batch >14KiB -> 413, >64 sessions -> 503, clean recovery after /v1/flush)")
+
+    # 5. Auto-embedding on direct facts + Router-gated recall (0 embedder calls for EXACT_CODE_OR_QUOTED) + Offline Fallback
+    st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_emb",
+        "facts": [
+            {"action": "ADD", "tier": "core", "fact_text": "Express courier shipping order #DH77889 phone 0909123456"},
+        ],
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 202, (st, raw)
+    emb_mid = json.loads(raw)["memory_ids"][0]
+    st, _ = hreq(nepd_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 200
+    con_a = sqlite3.connect(os.path.join(data_dir, "tenant-a.db"))
+    emb_row = con_a.execute("SELECT embedding, embedding_model FROM memories WHERE id = ?", (emb_mid,)).fetchone()
+    con_a.close()
+    assert emb_row is not None and emb_row[0] is not None and emb_row[0][0] == 1 and emb_row[1] == "nomic-embed-text", emb_row
+
+    # Natural-language query MUST call embedder (+1)
+    with emb_lock:
+        e_before = len(emb_calls)
+    st, raw = hreq(nepd_port, "POST", "/v1/recall", json.dumps({
+        "entity_id": "ent_emb",
+        "query": "express courier shipping",
+        "top_k": 5,
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 200, (st, raw)
+    r_nl = json.loads(raw)
+    with emb_lock:
+        e_after_nl = len(emb_calls)
+    assert e_after_nl == e_before + 1, f"expected +1 embedder call for NL recall, got {e_after_nl - e_before}"
+    assert len(r_nl["hits"]) >= 1 and r_nl["hits"][0]["vec_rank"] >= 1 and r_nl["hits"][0]["cosine_sim"] > 0.5, r_nl["hits"]
+
+    # EXACT_CODE_OR_QUOTED queries MUST make 0 embedder calls!
+    for exact_q in ['"express courier"', "0909123456", "#DH77889"]:
+        st, raw = hreq(nepd_port, "POST", "/v1/recall", json.dumps({
+            "entity_id": "ent_emb",
+            "query": exact_q,
+            "top_k": 5,
+        }), headers={"X-Tenant-Id": "tenant-a"})
+        assert st == 200, (exact_q, st, raw)
+        r_ex = json.loads(raw)
+        assert r_ex["route_mode"] == 1, (exact_q, r_ex["route_mode"])
+    with emb_lock:
+        e_after_ex = len(emb_calls)
+    assert e_after_ex == e_after_nl, f"EXACT_CODE_OR_QUOTED must make 0 embedder calls, got {e_after_ex - e_after_nl}"
+
+    # Offline Embedder Fallback: shut down embedder server -> POST /v1/recall MUST return 200 OK via FTS5!
+    emb_srv.shutdown()
+    emb_srv.server_close()
+    st, raw = hreq(nepd_port, "POST", "/v1/recall", json.dumps({
+        "entity_id": "ent_emb",
+        "query": "express courier shipping",
+        "top_k": 5,
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 200, (st, raw)
+    r_off = json.loads(raw)
+    assert len(r_off["hits"]) >= 1 and "#DH77889" in r_off["hits"][0]["fact_text"], r_off
+    print("    PASS: Auto-embedding L2 BLOB, Router-gated recall (0 embedder calls for EXACT_CODE_OR_QUOTED), & graceful Offline FTS5 fallback (200 OK)")
+
+    # 6. Multi-Tenant Isolation, Path Traversal 400, Symlink 403, & Bounded LRU Pool 0 FD Leak
+    st, raw = hreq(nepd_port, "GET", "/v1/context/ent_ext", headers={"X-Tenant-Id": "tenant-b"})
+    assert st == 200 and json.loads(raw)["hot_summary"] == "" and len(json.loads(raw)["core_memories"]) == 0, raw
+    st, raw = hreq(nepd_port, "POST", "/v1/recall", json.dumps({
+        "entity_id": "ent_ext", "query": "Phu My Hung", "top_k": 5
+    }), headers={"X-Tenant-Id": "tenant-b"})
+    assert st == 200 and len(json.loads(raw)["hits"]) == 0, raw
+
+    # Header vs JSON mismatch & invalid tenant_id -> 400
+    st, _ = hreq(nepd_port, "POST", "/v1/recall", json.dumps({
+        "tenant_id": "tenant-b", "entity_id": "ent_ext", "query": "test"
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st == 400, f"expected 400 on tenant header/body mismatch, got {st}"
+    for bad_tid in ["../etc/passwd", "a/b", "..", "", "bad space", "x" * 65]:
+        st, _ = hreq(nepd_port, "GET", "/v1/context/ent_ext", headers={"X-Tenant-Id": bad_tid})
+        assert st == 400, f"expected 400 for bad tenant_id={bad_tid!r}, got {st}"
+
+    # Symlink defense on .db and .db-wal -> 403 Forbidden
+    outside_db = os.path.join(tmp_dir, "outside.db")
+    open(outside_db, "wb").close()
+    os.symlink(outside_db, os.path.join(data_dir, "evil-db.db"))
+    st, _ = hreq(nepd_port, "GET", "/v1/context/ent_ext", headers={"X-Tenant-Id": "evil-db"})
+    assert st == 403, f"expected 403 for symlinked .db, got {st}"
+
+    # Pre-create clean evil-wal.db, then symlink evil-wal.db-wal -> outside
+    open(os.path.join(data_dir, "evil-wal.db"), "wb").close()
+    os.symlink(outside_db, os.path.join(data_dir, "evil-wal.db-wal"))
+    st, _ = hreq(nepd_port, "GET", "/v1/context/ent_ext", headers={"X-Tenant-Id": "evil-wal"})
+    assert st == 403, f"expected 403 for symlinked .db-wal, got {st}"
+
+    # LRU pool eviction FD leak check (pool size = 4, exercise 16 tenants x read+write)
+    for t_i in range(4):
+        st, _ = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+            "entity_id": "e1", "facts": [{"action": "ADD", "fact_text": f"tenant {t_i} fact"}]
+        }), headers={"X-Tenant-Id": f"lru-t{t_i}"})
+        assert st == 202
+        st, _ = hreq(nepd_port, "GET", "/v1/context/e1", headers={"X-Tenant-Id": f"lru-t{t_i}"})
+        assert st == 200
+    fd_base = len(os.listdir(f"/proc/{w3_proc.pid}/fd"))
+
+    for t_i in range(4, 16):
+        st, _ = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+            "entity_id": "e1", "facts": [{"action": "ADD", "fact_text": f"tenant {t_i} fact"}]
+        }), headers={"X-Tenant-Id": f"lru-t{t_i}"})
+        assert st == 202
+        st, _ = hreq(nepd_port, "GET", "/v1/context/e1", headers={"X-Tenant-Id": f"lru-t{t_i}"})
+        assert st == 200
+    fd_after = len(os.listdir(f"/proc/{w3_proc.pid}/fd"))
+    assert fd_after <= fd_base + 2, f"LRU FD leak detected: base={fd_base}, after_16_tenants={fd_after}"
+    print(f"    PASS: Multi-tenant isolation, traversal 400, symlink .db/.db-wal 403, & LRU pool 0 FD leak (fds: {fd_base} -> {fd_after} across 16 tenants, cap=4)")
+
+finally:
+    w3_proc.terminate()
+    try:
+        w3_proc.wait(timeout=3)
+    except Exception:
+        w3_proc.kill()
+    llm_srv.shutdown()
+    llm_srv.server_close()
+
+# --- 7c. HTTPS/TLS (self-signed CA --ca-file) + Gemini LLM + OpenAI Embedder (sq8) + Upstream Timeout Non-Blocking ---
+if shutil.which("openssl"):
+    ca_key = os.path.join(tmp_dir, "ca.key")
+    ca_pem = os.path.join(tmp_dir, "ca.pem")
+    srv_key = os.path.join(tmp_dir, "srv.key")
+    srv_csr = os.path.join(tmp_dir, "srv.csr")
+    srv_pem = os.path.join(tmp_dir, "srv.pem")
+    ext_cfg = os.path.join(tmp_dir, "san.ext")
+    with open(ext_cfg, "w") as f:
+        f.write("subjectAltName=IP:127.0.0.1,DNS:localhost\n")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", ca_key, "-out", ca_pem, "-days", "1", "-subj", "/CN=NEP-Test-CA"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", srv_key, "-out", srv_csr, "-subj", "/CN=127.0.0.1"],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_pem, "-CAkey", ca_key,
+                    "-CAcreateserial", "-out", srv_pem, "-days", "1", "-extfile", ext_cfg],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    tls_calls = {"gemini": 0, "openai_emb": 0, "timeout_hits": 0}
+    tls_lock = threading.Lock()
+
+    class MockTLSHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(ln)
+            txt = raw.decode("utf-8", errors="replace")
+            if "TRIGGER_TIMEOUT" in txt:
+                with tls_lock:
+                    tls_calls["timeout_hits"] += 1
+                time.sleep(1.5)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                except Exception:
+                    pass
+                return
+            if ":generateContent" in self.path:
+                assert self.headers.get("x-goog-api-key") == "test-gemini-key-tls", self.headers
+                with tls_lock:
+                    tls_calls["gemini"] += 1
+                out = json.dumps({
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "text": json.dumps({
+                                    "extracted_facts": [
+                                        {"action": "ADD", "tier": "core", "fact_text": "Gemini HTTPS verified fact about silk scarf"}
+                                    ],
+                                    "updated_entity_summary": "Verified over TLS 1.3 with Gemini extractor.",
+                                })
+                            }]
+                        }
+                    }]
+                }).encode("utf-8")
+            elif "/v1/embeddings" in self.path:
+                assert self.headers.get("Authorization") == "Bearer test-oai-emb-tls", self.headers
+                with tls_lock:
+                    tls_calls["openai_emb"] += 1
+                out = json.dumps({
+                    "data": [{"embedding": [0.8, 0.5, 0.2, 0.1, 0.0, 0.0, 0.0, 0.0]}]
+                }).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    tls_port = free_port()
+    tls_nepd_port = free_port()
+    tls_srv = http.server.ThreadingHTTPServer(("127.0.0.1", tls_port), MockTLSHandler)
+    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.load_cert_chain(certfile=srv_pem, keyfile=srv_key)
+    tls_srv.socket = sctx.wrap_socket(tls_srv.socket, server_side=True)
+    threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
+
+    tls_db = os.path.join(tmp_dir, "tls_nep.db")
+    tls_log = os.path.join(tmp_dir, "nepd_tls.log")
+    tls_env = dict(os.environ)
+    tls_env["NEP_LLM_API_KEY"] = "test-gemini-key-tls"
+    tls_env["NEP_EMBED_API_KEY"] = "test-oai-emb-tls"
+
+    tls_proc = subprocess.Popen(
+        [
+            nepd_bin, "serve",
+            "--db", tls_db,
+            "--listen", f"127.0.0.1:{tls_nepd_port}",
+            "--debounce-ms", "200",
+            "--llm-provider", "gemini",
+            "--llm-url", f"https://127.0.0.1:{tls_port}",
+            "--llm-model", "gemini-2.5-flash",
+            "--embed-provider", "openai",
+            "--embed-url", f"https://127.0.0.1:{tls_port}",
+            "--embed-model", "text-embedding-3-small",
+            "--embed-codec", "sq8",
+            "--ca-file", ca_pem,
+            "--connect-timeout-ms", "1000",
+            "--http-timeout-ms", "400",
+        ],
+        stdout=open(tls_log, "wb"),
+        stderr=subprocess.STDOUT,
+        env=tls_env,
+    )
+    try:
+        wait_health(tls_nepd_port, tls_proc, tls_log)
+
+        # Gemini HTTPS extraction + sq8 (tag 0x02) embedding blob
+        st, raw = hreq(tls_nepd_port, "POST", "/v1/ingest", json.dumps({
+            "entity_id": "ent_tls",
+            "session_id": "s_tls",
+            "raw_content": "User bought a silk scarf over HTTPS",
+            "session_end": True,
+        }))
+        assert st == 202, (st, raw)
+        st, raw = hreq(tls_nepd_port, "POST", "/v1/flush", "{}")
+        assert st == 200 and json.loads(raw)["extracted_facts"] == 1, raw
+        st, raw = hreq(tls_nepd_port, "GET", "/v1/context/ent_tls")
+        assert st == 200 and "Gemini extractor" in json.loads(raw)["hot_summary"], raw
+
+        con_t = sqlite3.connect(tls_db)
+        row_t = con_t.execute("SELECT fact_text, embedding, embedding_model FROM memories WHERE entity_id = 'ent_tls'").fetchone()
+        con_t.close()
+        assert row_t is not None and "silk scarf" in row_t[0] and row_t[1] is not None and row_t[1][0] == 2, row_t
+        assert row_t[2] == "text-embedding-3-small", row_t
+        assert tls_calls["gemini"] == 1 and tls_calls["openai_emb"] >= 1, tls_calls
+
+        # Hard upstream timeout test (1.5s mock hang vs 400ms --http-timeout-ms): must fall back to 200 OK within <1.2s
+        t0 = time.perf_counter()
+        st, raw = hreq(tls_nepd_port, "POST", "/v1/recall", json.dumps({
+            "entity_id": "ent_tls",
+            "query": "TRIGGER_TIMEOUT silk scarf",
+            "top_k": 5,
+        }))
+        dt_tmo = time.perf_counter() - t0
+        assert st == 200 and dt_tmo < 1.2, (st, dt_tmo, raw)
+        assert len(json.loads(raw)["hits"]) >= 1, raw
+        assert tls_calls["timeout_hits"] >= 1, tls_calls
+
+        # Verify /health and /v1/ingest stay fast & unblocked after upstream timeout
+        t1 = time.perf_counter()
+        st_h, _ = hreq(tls_nepd_port, "GET", "/health")
+        st_i, _ = hreq(tls_nepd_port, "POST", "/v1/ingest", json.dumps({
+            "entity_id": "ent_tls", "raw_content": "post-timeout check"
+        }))
+        dt_ok = (time.perf_counter() - t1) * 1000.0
+        assert st_h == 200 and st_i == 202 and dt_ok < 50.0, (st_h, st_i, dt_ok)
+        print(f"    PASS: HTTPS/TLS (--ca-file), Gemini LLM + OpenAI sq8 Embedder, & 400ms hard timeout non-blocking fallback ({dt_tmo*1000:.0f} ms -> 200 OK)")
+    finally:
+        tls_proc.terminate()
+        try:
+            tls_proc.wait(timeout=3)
+        except Exception:
+            tls_proc.kill()
+        tls_srv.shutdown()
+        tls_srv.server_close()
+else:
+    print("    SKIP: openssl CLI not installed; skipping HTTPS/TLS CA mock test")
+PYEOF
+
+echo "==> [8/8] All NEP Waves 1–3 E2E integration, concurrency stress, security, TLS, multi-tenant LRU, and benchmark checks PASSED!"

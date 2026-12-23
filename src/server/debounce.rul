@@ -1650,18 +1650,15 @@ Block
 
               %plen = Call nep_ext::extract_and_pack(EXT_BATCH_OFF, %batch_len)
 
-              # Accumulate worker-local kept_facts & pii_blocked from ext.buf[8192..8224)
+              # Always record PII blocks; only count kept_facts after SQLite commit ack (2xx)
               %kept = Call 21(EXT_STATS_OFF)
               $f35_o8 = Add EXT_STATS_OFF 8
               %pii_f = Call 21($f35_o8)
               $f35_o24 = Add EXT_STATS_OFF 24
               %pii_s = Call 21($f35_o24)
-              %acc_k = RegionLoad i64x1 1 0
               %acc_p = RegionLoad i64x1 1 1
-              $f35_nk = Add %acc_k %kept
               $f35_ptmp = Add %acc_p %pii_f
               $f35_np = Add $f35_ptmp %pii_s
-              RegionStore i64x1 1 0 $f35_nk
               RegionStore i64x1 1 1 $f35_np
 
               $f35_has_pl = CmpGt %plen 0
@@ -1671,7 +1668,17 @@ Block
                 %rc = Call writer_worker::send_blocking(%tot_wp)
                 $f35_w0 = CmpEq %rc 0
                 If $f35_w0
-                  Call writer_worker::recv_ext_ack()
+                  $f35_ack = Call writer_worker::recv_ext_ack()
+                  $f35_ast = ShrU $f35_ack 32
+                  $f35_a200 = CmpLt $f35_ast 200
+                  $f35_a300 = CmpGt $f35_ast 299
+                  $f35_abad = MaskOr $f35_a200 $f35_a300
+                  $f35_aok = MaskNot $f35_abad
+                  If $f35_aok
+                    %acc_k = RegionLoad i64x1 1 0
+                    $f35_nk = Add %acc_k %kept
+                    RegionStore i64x1 1 0 $f35_nk
+                  End
                 End
               End
             End

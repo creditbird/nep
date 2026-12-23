@@ -1,21 +1,24 @@
-# NEP Wave 2: Non-Blocking Epoll HTTP/1.1 Event Loop & Async Single-Writer Dispatcher
-# Capability: cap NET|CLOCK|STDIO|TASK|FFI|DIVERGE (4 owned regions)
+# NEP Wave 3: Non-Blocking Epoll HTTP/1.1 Event Loop, Multi-Tenant & Debounce/Extractor Dispatcher
+# Capability: cap NET|CLOCK|STDIO|TASK|FFI|DIVERGE (4 owned regions, 0 new regions)
 #
 # Endpoints served:
 #   - GET  /health
-#   - GET  /v1/context/{entity_id}
-#   - POST /v1/recall      (sync read + fire-and-forget OP_BUMP_ACCESS)
-#   - POST /v1/ingest      (sync JSON/PII/L2-encode + async OP_INGEST -> 202)
-#   - POST /v1/feedback    (sync JSON/EMA parse + async OP_FEEDBACK -> 200)
-#   - POST /v1/invalidate  (sync JSON parse + async OP_INVALIDATE -> 200)
+#   - GET  /v1/context/{entity_id}  (multi-tenant X-Tenant-Id)
+#   - POST /v1/recall               (multi-tenant + router-gated embedder + offline FTS5 fallback)
+#   - POST /v1/ingest               (multi-tenant + session_end + debounce queue + background auto-embed)
+#   - POST /v1/feedback             (multi-tenant async OP_FEEDBACK)
+#   - POST /v1/invalidate           (multi-tenant async OP_INVALIDATE)
+#   - POST /v1/flush                (multi-tenant explicit debounce + extractor barrier -> 200 OK)
 #
 # Regions owned by this module (4 total):
 #   - srv.epoll_ev  (slot 0, i64:plain, 0..512):      epoll_wait pairs [events, token]
 #   - srv.addr      (slot 1, u8:plain,  0..64):       sockaddr_in / eventfd / stderr scratch
-#   - srv.conn_rx   (slot 2, u8:plain,  0..33554432): 64 slots x 524288 B per-fd read buffer
+#   - srv.conn_rx   (slot 2, u8:plain,  0..33554432): 64 slots x 524288 B:
+#       [0..523264)        per-fd HTTP/1.1 receive + keep-alive pipelining buffer (Wave 2 N3)
+#       [523264..524288)   per-slot async tail metadata (1024 B)
 #   - srv.conn_meta (slot 3, i64:plain, 0..512):      64 slots x 8 words:
-#       [0]=fd, [1]=state (0=FREE, 1=READING, 2=WAIT_WRITER), [2]=rx_len,
-#       [3]=ka, [4]=req_id, [5]=last_ns, [6]=op, [7]=req_start_ns (READING) / ent_len (WAIT_WRITER)
+#       [0]=fd, [1]=state (0=FREE, 1=READING, 2=WAIT_WRITER, 3=WAIT_DEB_INGEST, 4=WAIT_DEB_FLUSH),
+#       [2]=rx_len, [3]=ka, [4]=req_id, [5]=last_ns, [6]=op, [7]=req_start_ns (READING) / ent_len (WAIT_*)
 
 cap NET|CLOCK|STDIO|TASK|FFI|DIVERGE
 default fg=1 pol=simd
@@ -26,12 +29,23 @@ const CONN_RX_CAP = 33554432
 const CONN_META_CAP = 512
 const MAX_CONNS = 64
 const CONN_RX_STRIDE = 524288
+const MAX_CONN_DATA = 523264
+const TAIL_OFF = 523264
+const TAIL_ENT = 0
+const TAIL_TID = 256
+const TAIL_TID_LEN = 320
+const TAIL_TOT_REQ = 328
+const TAIL_BODY_OFF = 336
+const TAIL_BODY_LEN = 344
+const TAIL_FLAGS = 352
 const CONN_META_STRIDE = 8
 const IO_EV_OFF = 256
 
 const STATE_FREE = 0
 const STATE_READING = 1
 const STATE_WAIT_WRITER = 2
+const STATE_WAIT_DEB_INGEST = 3
+const STATE_WAIT_DEB_FLUSH = 4
 
 const AF_INET = 2
 const SOCK_STREAM = 1
@@ -52,13 +66,26 @@ const MAX_REQ_LIFETIME_NS = 10000000000
 const IO_TIMEOUT_MS = 500
 const IO_TIMEOUT_NS = 500000000
 
-const MAX_REQ_BYTES = 524288
+const MAX_REQ_BYTES = 523264
 const TX_CAP = 4194304
 const TX_BODY_OFF = 256
 const WRITER_PKT_CAP = 524288
-const REQ_HDR_LEN = 24
+const REQ_HDR_LEN = 96
+const REQ_TID_OFF = 24
 const RESP_HDR_LEN = 40
+const DEB_PKT_CAP = 262144
+const BATCH_HDR_LEN = 744
+const MAX_BATCH_BYTES = 14336
+const EMBED_HDR_LEN = 354
+const MAX_EMBED_TEXT = 65536
+const TP_TID_OFF = 13312
+const TENANT_DST_OFF = 787456
 
+const CFG_LLM_PROV = 0
+const CFG_EMB_PROV = 8
+const CFG_TEN_MODE = 64
+
+const MAX_TID_LEN = 64
 const MAX_ENTITY_LEN = 256
 const MAX_SESSION_LEN = 256
 const MAX_SOURCE_LEN = 64
@@ -88,6 +115,9 @@ const META_TX_LEN = 9
 const META_KEEP_ALIVE = 10
 const META_TX_START = 11
 const META_F64_STATUS = 12
+const META_TENANT_OFF = 13
+const META_TENANT_LEN = 14
+const META_TOTAL_REQ_LEN = 15
 
 const ROUTE_HEALTH = 1
 const ROUTE_CONTEXT = 2
@@ -95,11 +125,16 @@ const ROUTE_RECALL = 3
 const ROUTE_INGEST = 4
 const ROUTE_FEEDBACK = 5
 const ROUTE_INVALIDATE = 6
+const ROUTE_FLUSH = 7
 
 const OP_INGEST = 2
 const OP_FEEDBACK = 3
 const OP_INVALIDATE = 4
 const OP_BUMP_ACCESS = 5
+
+const DEB_OP_INGEST = 2
+const DEB_OP_FLUSH = 3
+const DEB_OP_EMBED_MEM = 4
 
 const KIND_NULL = 1
 const KIND_FALSE = 2
@@ -115,7 +150,7 @@ export region srv.addr 1
 export region srv.conn_rx 2
 export region srv.conn_meta 3
 
-# Imported regions (exact frozen ABI)
+# Imported regions (exact frozen ABI, 0 new regions)
 import region srv.rx 4
 import region srv.tx 5
 import region srv.req_meta 6
@@ -139,8 +174,22 @@ import region nep.top_k 23
 import region nep.xml_out 24
 import region srv.writer_pkt 25
 import region srv.resp_pkt 26
+import region ext.buf 27
+import region nep.tp_meta 28
+import region nep.tp_buf 29
+import region srv.deb_pkt 30
+import region srv.deb_state 31
+import region httpc.tx 32
+import region httpc.rx 33
+import region httpc.body 34
+import region httpc.scratch 35
+import region httpc.meta 36
+import region tls.slots 37
+import region tls.cipher 38
+import region tls.plain 39
+import region tls.str 40
 
-# Imported functions (0..25)
+# Imported functions (0..32)
 import func http_wire::init 0
 import func http_wire::parse_request 1
 import func http_wire::write_error 2
@@ -167,11 +216,20 @@ import func nep_guard::scan_pii 22
 import func nep_vec::encode_blob_f64 23
 import func writer_worker::try_enqueue 24
 import func writer_worker::try_recv_resp 25
+import func nep_vn::normalize 26
+import func nep_router::classify 27
+import func nep_codec::validate_tenant_id 28
+import func tenant_pool::select_reader 29
+import func nep_ext::embed_query 30
+import func debounce::try_enqueue 31
+import func debounce::try_recv_resp 32
 
 # Exported server entrypoint
-export func nep_server::serve 52
+export func nep_server::serve 73
 
 data seg 0 {
+  K_TENANT_ID = "tenant_id"
+  K_SESSION_END = "session_end"
   K_ENTITY_ID = "entity_id"
   K_QUERY = "query"
   K_TOP_K = "top_k"
@@ -254,11 +312,15 @@ data seg 0 {
   J_INV_MID = "\",\"memory_id\":"
   J_INV_VU = ",\"valid_until\":\""
   J_END_Q = "\"}"
+  J_FLUSH_0 = "{\"status\":\"ok\",\"flushed_sessions\":"
+  J_FLUSH_1 = ",\"extracted_facts\":"
+  J_FLUSH_2 = ",\"pii_blocked\":"
+  J_ING_EMPTY = "\",\"episode_id\":0,\"added_count\":0,\"superseded_count\":0,\"memory_ids\":[]}"
   J_COMMA = ","
   J_RBRACE = "}"
 }
 
-# Region declarations (local 0..3 + imported 4..26)
+# Region declarations (local 0..3 + imported 4..40)
 proof auto rule=region_decl target=0 lo=0 hi=EPOLL_EV_CAP witness=i64:plain
 proof auto rule=region_decl target=1 lo=0 hi=ADDR_CAP witness=u8:plain
 proof auto rule=region_decl target=2 lo=0 hi=CONN_RX_CAP witness=u8:plain
@@ -286,8 +348,22 @@ proof auto rule=region_decl target=23 lo=0 hi=1024 witness=i64:plain
 proof auto rule=region_decl target=24 lo=0 hi=2097152 witness=u8:plain
 proof auto rule=region_decl target=25 lo=0 hi=WRITER_PKT_CAP witness=u8:plain
 proof auto rule=region_decl target=26 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=27 lo=0 hi=262144 witness=u8:plain
+proof auto rule=region_decl target=28 lo=0 hi=4096 witness=i64:plain
+proof auto rule=region_decl target=29 lo=0 hi=16384 witness=u8:plain
+proof auto rule=region_decl target=30 lo=0 hi=DEB_PKT_CAP witness=u8:plain
+proof auto rule=region_decl target=31 lo=0 hi=4096 witness=i64:plain
+proof auto rule=region_decl target=32 lo=0 hi=68157440 witness=u8:plain
+proof auto rule=region_decl target=33 lo=0 hi=68157440 witness=u8:plain
+proof auto rule=region_decl target=34 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=35 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=36 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=37 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=38 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=39 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=40 lo=0 hi=8192 witness=u8:plain
 
-# Imported function signatures (0..25)
+# Imported function signatures (0..32)
 proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=1 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=2 lo=2 hi=i64,i64 witness=i64
@@ -314,35 +390,56 @@ proof auto rule=func_sig target=22 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=23 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=24 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=25 lo=0 hi=0 witness=i64
-
-# Local helper signatures (26..51) and exported entrypoint (52)
-proof auto rule=func_sig target=26 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=27 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=28 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=26 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=27 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=28 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=29 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=30 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=31 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=32 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=32 lo=0 hi=0 witness=i64
+
+# Local helper signatures (33..72) and exported entrypoint (73)
 proof auto rule=func_sig target=33 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=34 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=35 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=36 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=37 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=38 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=39 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=40 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=41 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=42 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=43 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=44 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=45 lo=0 hi=0 witness=i64
-proof auto rule=func_sig target=46 lo=0 hi=0 witness=i64
-proof auto rule=func_sig target=47 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=48 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=49 lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=50 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=51 lo=4 hi=i64,i64,i64,i64 witness=i64
-proof auto rule=func_sig target=nep_server::serve lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=34 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=35 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=36 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=37 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=38 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=39 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=40 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=41 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=42 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=43 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=44 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=45 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=46 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=47 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=48 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=49 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=50 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=51 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=52 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=53 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=54 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=55 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=56 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=57 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=58 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=59 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=60 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=61 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=62 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=63 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=64 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=65 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=66 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=67 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=68 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=69 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=70 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=71 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=72 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_server::serve lo=4 hi=i64,i64,i64,i64 witness=i64
 
 # Imported function region effects (exact match)
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -371,38 +468,59 @@ func_region_effect func=22 slot=16 pre=owned post=owned
 func_region_effect func=23 slots=16,19 pre=owned post=owned
 func_region_effect func=24 slot=25 pre=owned post=owned
 func_region_effect func=25 slot=26 pre=owned post=owned
+func_region_effect func=26 slots=16,17 pre=owned post=owned
+func_region_effect func=27 slots=16,17 pre=owned post=owned
+func_region_effect func=28 slot=16 pre=owned post=owned
+func_region_effect func=29 slots=28,29,16,11,12..=15 pre=owned post=owned
+func_region_effect func=30 slots=27,32..=40,7..=10,16,17,19,18 pre=owned post=owned
+func_region_effect func=31 slot=30 pre=owned post=owned
+func_region_effect func=32 slot=30 pre=owned post=owned
 
 # Local function region effects
-func_region_effect func=26 slot=10 pre=owned post=owned
-func_region_effect func=27 slot=10 pre=owned post=owned
-func_region_effect func=28 slot=10 pre=owned post=owned
-func_region_effect func=29 slots=10,16 pre=owned post=owned
-func_region_effect func=30 slot=25 pre=owned post=owned
-func_region_effect func=31 slot=25 pre=owned post=owned
-func_region_effect func=32 slot=25 pre=owned post=owned
-func_region_effect func=33 slot=25 pre=owned post=owned
-func_region_effect func=34 slots=10,25 pre=owned post=owned
-func_region_effect func=35 slots=10,25 pre=owned post=owned
-func_region_effect func=36 slot=25 pre=owned post=owned
-func_region_effect func=37 slot=26 pre=owned post=owned
-func_region_effect func=38 slot=26 pre=owned post=owned
-func_region_effect func=39 slot=5 pre=owned post=owned
-func_region_effect func=40 slots=2,5 pre=owned post=owned
-func_region_effect func=41 slots=5,26 pre=owned post=owned
-func_region_effect func=42 slot=0 pre=owned post=owned
-func_region_effect func=43 slots=0,5,6 pre=owned post=owned
-func_region_effect func=44 slot=3 pre=owned post=owned
-func_region_effect func=45 slots=4..=9 pre=owned post=owned
-func_region_effect func=46 slots=4..=25 pre=owned post=owned
-func_region_effect func=47 slots=2..=10,16,19,25 pre=owned post=owned
-func_region_effect func=48 slots=2..=10,25 pre=owned post=owned
-func_region_effect func=49 slots=2..=10,25 pre=owned post=owned
-func_region_effect func=50 slots=0..=3,5,6,26 pre=owned post=owned
-func_region_effect func=51 slots=0,2..=25 pre=owned post=owned
-func_region_effect func=nep_server::serve slots=0..=26 pre=owned post=owned
+func_region_effect func=33 slot=10 pre=owned post=owned
+func_region_effect func=34 slot=10 pre=owned post=owned
+func_region_effect func=35 slot=10 pre=owned post=owned
+func_region_effect func=36 slots=10,16 pre=owned post=owned
+func_region_effect func=37 slot=25 pre=owned post=owned
+func_region_effect func=38 slot=25 pre=owned post=owned
+func_region_effect func=39 slot=25 pre=owned post=owned
+func_region_effect func=40 slot=25 pre=owned post=owned
+func_region_effect func=41 slots=10,25 pre=owned post=owned
+func_region_effect func=42 slots=10,25 pre=owned post=owned
+func_region_effect func=43 slot=25 pre=owned post=owned
+func_region_effect func=44 slot=26 pre=owned post=owned
+func_region_effect func=45 slot=26 pre=owned post=owned
+func_region_effect func=46 slot=5 pre=owned post=owned
+func_region_effect func=47 slots=2,5 pre=owned post=owned
+func_region_effect func=48 slots=5,26 pre=owned post=owned
+func_region_effect func=49 slot=0 pre=owned post=owned
+func_region_effect func=50 slots=0,5,6 pre=owned post=owned
+func_region_effect func=51 slot=3 pre=owned post=owned
+func_region_effect func=52 slots=4..=9 pre=owned post=owned
+func_region_effect func=53 slots=4..=25,27..=29,32..=40 pre=owned post=owned
+func_region_effect func=54 slots=2..=10,16,19,25,27,29,30 pre=owned post=owned
+func_region_effect func=55 slots=2..=10,16,25,27,29 pre=owned post=owned
+func_region_effect func=56 slots=2..=10,16,25,27,29 pre=owned post=owned
+func_region_effect func=57 slots=0..=40 pre=owned post=owned
+func_region_effect func=58 slots=0,2..=40 pre=owned post=owned
+func_region_effect func=59 slot=27 pre=owned post=owned
+func_region_effect func=60 slot=30 pre=owned post=owned
+func_region_effect func=61 slot=30 pre=owned post=owned
+func_region_effect func=62 slot=30 pre=owned post=owned
+func_region_effect func=63 slot=30 pre=owned post=owned
+func_region_effect func=64 slot=2 pre=owned post=owned
+func_region_effect func=65 slot=2 pre=owned post=owned
+func_region_effect func=66 slots=4..=10,16,27,29 pre=owned post=owned
+func_region_effect func=67 slots=25,29 pre=owned post=owned
+func_region_effect func=68 slots=2..=10,16,27,29,30 pre=owned post=owned
+func_region_effect func=69 slots=2,3,7..=10,26,30 pre=owned post=owned
+func_region_effect func=70 slots=0,2..=30,32..=40 pre=owned post=owned
+func_region_effect func=71 slots=2,3 pre=owned post=owned
+func_region_effect func=72 slots=0..=40 pre=owned post=owned
+func_region_effect func=nep_server::serve slots=0..=40 pre=owned post=owned
 
-# Func 26: put_json_key(seg_off, seg_len) -> seg_len (copies key into json.out[0..seg_len])
-Func 26
+# Func 33: put_json_key(seg_off, seg_len) -> seg_len (copies key into json.out[0..seg_len])
+Func 33
 local %soff = 0
 local %slen = 1
 local %i = 2
@@ -421,8 +539,8 @@ Block
 End
 End %slen
 
-# Func 27: json_out_eq_seg(olen, seg_off, seg_len) -> 1 | 0
-Func 27
+# Func 34: json_out_eq_seg(olen, seg_off, seg_len) -> 1 | 0
+Func 34
 local %olen = 0
 local %soff = 1
 local %slen = 2
@@ -454,8 +572,8 @@ Block
 End
 End 1
 
-# Func 28: json_out_eq_seg_ci(olen, seg_off, seg_len) -> 1 | 0 (ASCII case-insensitive vs lowercase seg)
-Func 28
+# Func 35: json_out_eq_seg_ci(olen, seg_off, seg_len) -> 1 | 0 (ASCII case-insensitive vs lowercase seg)
+Func 35
 local %olen = 0
 local %soff = 1
 local %slen = 2
@@ -496,8 +614,8 @@ Block
 End
 End 1
 
-# Func 29: scan_pii_json_out(olen) -> pii_mask (0=clean, >0=PII detected, <0=err)
-Func 29
+# Func 36: scan_pii_json_out(olen) -> pii_mask (0=clean, >0=PII detected, <0=err)
+Func 36
 local %olen = 0
 local %i = 1
 $f29_z = CmpLt %olen 1
@@ -525,8 +643,8 @@ End
 $f29_m = Call nep_guard::scan_pii(0, %olen)
 End $f29_m
 
-# Func 30: pkt_put_u8(pos, val) -> new_pos | -1
-Func 30
+# Func 37: pkt_put_u8(pos, val) -> new_pos | -1
+Func 37
 local %pos = 0
 local %val = 1
 $f30_b0 = CmpLt %pos 0
@@ -541,8 +659,8 @@ $f30_u = Cast u8x1 $f30_m
 RegionStore u8x1 25 %pos $f30_u
 End $f30_end
 
-# Func 31: pkt_put_u16(pos, val) -> new_pos | -1
-Func 31
+# Func 38: pkt_put_u16(pos, val) -> new_pos | -1
+Func 38
 local %pos = 0
 local %val = 1
 $f31_b0 = CmpLt %pos 0
@@ -562,8 +680,8 @@ $f31_p1 = Add %pos 1
 RegionStore u8x1 25 $f31_p1 $f31_u1
 End $f31_end
 
-# Func 32: pkt_put_u32(pos, val) -> new_pos | -1
-Func 32
+# Func 39: pkt_put_u32(pos, val) -> new_pos | -1
+Func 39
 local %pos = 0
 local %val = 1
 local %i = 2
@@ -592,8 +710,8 @@ Block
 End
 End $f32_end
 
-# Func 33: pkt_put_i64(pos, val) -> new_pos | -1
-Func 33
+# Func 40: pkt_put_i64(pos, val) -> new_pos | -1
+Func 40
 local %pos = 0
 local %val = 1
 local %i = 2
@@ -622,8 +740,8 @@ Block
 End
 End $f33_end
 
-# Func 34: pkt_put_json_out_u16(pos, olen) -> new_pos | -1
-Func 34
+# Func 41: pkt_put_json_out_u16(pos, olen) -> new_pos | -1
+Func 41
 local %pos = 0
 local %olen = 1
 local %i = 2
@@ -641,7 +759,7 @@ $f34_ov = CmpGt $f34_end WRITER_PKT_CAP
 If $f34_ov
   Return -1
 End
-%pos = Call 31(%pos, %olen)
+%pos = Call 38(%pos, %olen)
 %i = 0
 Block
   Loop
@@ -657,8 +775,8 @@ Block
 End
 End $f34_end
 
-# Func 35: pkt_put_json_out_u32(pos, olen) -> new_pos | -1
-Func 35
+# Func 42: pkt_put_json_out_u32(pos, olen) -> new_pos | -1
+Func 42
 local %pos = 0
 local %olen = 1
 local %i = 2
@@ -674,7 +792,7 @@ $f35_ov = CmpGt $f35_end WRITER_PKT_CAP
 If $f35_ov
   Return -1
 End
-%pos = Call 32(%pos, %olen)
+%pos = Call 39(%pos, %olen)
 %i = 0
 Block
   Loop
@@ -690,8 +808,8 @@ Block
 End
 End $f35_end
 
-# Func 36: pkt_put_seg_u16(pos, seg_off, seg_len) -> new_pos | -1
-Func 36
+# Func 43: pkt_put_seg_u16(pos, seg_off, seg_len) -> new_pos | -1
+Func 43
 local %pos = 0
 local %soff = 1
 local %slen = 2
@@ -704,7 +822,7 @@ $f36_bad = MaskOr $f36_b0 $f36_ov
 If $f36_bad
   Return -1
 End
-%pos = Call 31(%pos, %slen)
+%pos = Call 38(%pos, %slen)
 %i = 0
 Block
   Loop
@@ -721,8 +839,8 @@ Block
 End
 End $f36_end
 
-# Func 37: resp_load_u32(off) -> i64 LE u32 from srv.resp_pkt
-Func 37
+# Func 44: resp_load_u32(off) -> i64 LE u32 from srv.resp_pkt
+Func 44
 local %off = 0
 local %i = 1
 local %acc = 2
@@ -745,8 +863,8 @@ Block
 End
 End %acc
 
-# Func 38: resp_load_i64(off) -> i64 LE from srv.resp_pkt
-Func 38
+# Func 45: resp_load_i64(off) -> i64 LE from srv.resp_pkt
+Func 45
 local %off = 0
 local %i = 1
 local %acc = 2
@@ -769,8 +887,8 @@ Block
 End
 End %acc
 
-# Func 39: tx_lit(seg_off, seg_len, pos) -> new_pos | -1
-Func 39
+# Func 46: tx_lit(seg_off, seg_len, pos) -> new_pos | -1
+Func 46
 local %soff = 0
 local %slen = 1
 local %pos = 2
@@ -798,8 +916,8 @@ Block
 End
 End $f39_end
 
-# Func 40: tx_json_esc_conn(conn_off, len, pos) -> new_pos | -1
-Func 40
+# Func 47: tx_json_esc_conn(conn_off, len, pos) -> new_pos | -1
+Func 47
 local %coff = 0
 local %clen = 1
 local %pos = 2
@@ -839,7 +957,7 @@ Block
       Else
         $f40_ic = CmpLt %ch 32
         If $f40_ic
-          %pos = Call 39(S_U00.off, S_U00.len, %pos)
+          %pos = Call 46(S_U00.off, S_U00.len, %pos)
           $f40_sh = ShrU %ch 4
           $f40_hi = BitAnd $f40_sh 15
           $f40_lo = BitAnd %ch 15
@@ -863,8 +981,8 @@ Block
 End
 End %pos
 
-# Func 41: tx_json_esc_resp(resp_off, len, pos) -> new_pos | -1
-Func 41
+# Func 48: tx_json_esc_resp(resp_off, len, pos) -> new_pos | -1
+Func 48
 local %roff = 0
 local %rlen = 1
 local %pos = 2
@@ -904,7 +1022,7 @@ Block
       Else
         $f41_ic = CmpLt %ch 32
         If $f41_ic
-          %pos = Call 39(S_U00.off, S_U00.len, %pos)
+          %pos = Call 46(S_U00.off, S_U00.len, %pos)
           $f41_sh = ShrU %ch 4
           $f41_hi = BitAnd $f41_sh 15
           $f41_lo = BitAnd %ch 15
@@ -928,8 +1046,8 @@ Block
 End
 End %pos
 
-# Func 42: wait_fd_event(io_epfd, cfd, ev_mask) -> 1 if ready, 0 on timeout/error
-Func 42
+# Func 49: wait_fd_event(io_epfd, cfd, ev_mask) -> 1 if ready, 0 on timeout/error
+Func 49
 local %io_ep = 0
 local %cfd = 1
 local %ev_mask = 2
@@ -963,8 +1081,8 @@ If $f42_ok
 End
 End 0
 
-# Func 43: write_all_tx(io_epfd, cfd) -> 0 on complete write, -1 on error
-Func 43
+# Func 50: write_all_tx(io_epfd, cfd) -> 0 on complete write, -1 on error
+Func 50
 local %io_ep = 0
 local %cfd = 1
 local %start = 2
@@ -1005,7 +1123,7 @@ Block
       If $f43_tmo
         Return -1
       End
-      $f43_w = Call 42(%io_ep, %cfd, EPOLLOUT)
+      $f43_w = Call 49(%io_ep, %cfd, EPOLLOUT)
       $f43_wok = CmpEq $f43_w 1
       $f43_wf = MaskNot $f43_wok
       If $f43_wf
@@ -1017,8 +1135,8 @@ Block
 End
 End 0
 
-# Func 44: close_conn_slot(epfd, slot) -> 0
-Func 44
+# Func 51: close_conn_slot(epfd, slot) -> 0
+Func 51
 local %epfd = 0
 local %slot = 1
 local %mbase = 2
@@ -1060,8 +1178,8 @@ RegionStore i64x1 3 $f44_p6 0
 RegionStore i64x1 3 $f44_p7 0
 End 0
 
-# Func 45: parse_json_body() -> 0 if valid JSON object in json.tape, -1 on 400 error
-Func 45
+# Func 52: parse_json_body() -> 0 if valid JSON object in json.tape, -1 on 400 error
+Func 52
 local %boff = 0
 local %blen = 1
 local %i = 2
@@ -1110,8 +1228,8 @@ If $f45_notobj
 End
 End 0
 
-# Func 46: dispatch_recall() -> 0 (response ready in srv.tx; fires async OP_BUMP_ACCESS)
-Func 46
+# Func 53: dispatch_recall() -> 0 (multi-tenant + router-gated embedder + offline FTS5 fallback)
+Func 53
 local %boff = 0
 local %ka = 1
 local %i = 2
@@ -1131,18 +1249,46 @@ local %actual_k = 15
 local %wp = 16
 local %cidx = 17
 local %mid = 18
+local %tid_len = 19
+local %sr_rc = 20
+local %emb_prov = 21
+local %nlen = 22
+local %rmode = 23
 
 %boff = RegionLoad i64x1 6 META_BODY_OFF
 %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
 
-$f46_pok = Call 45()
+$f46_pok = Call 52()
 $f46_pbad = CmpLt $f46_pok 0
 If $f46_pbad
   Return 0
 End
 
+%tid_len = Call 66(1)
+$f46_tbad = CmpLt %tid_len 0
+If $f46_tbad
+  Return 0
+End
+%sr_rc = Call tenant_pool::select_reader(%tid_len)
+$f46_srok = CmpEq %sr_rc 0
+$f46_srbad = MaskNot $f46_srok
+If $f46_srbad
+  $f46_sr400 = CmpEq %sr_rc -400
+  If $f46_sr400
+    Call http_wire::write_error(400, 17)
+  Else
+    $f46_sr403 = CmpEq %sr_rc -403
+    If $f46_sr403
+      Call http_wire::write_error(403, 17)
+    Else
+      Call http_wire::write_error(500, 5)
+    End
+  End
+  Return 0
+End
+
 # 1. Required string field: entity_id
-Call 26(K_ENTITY_ID.off, K_ENTITY_ID.len)
+Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
 $f46_no_e = CmpLt %knode 0
 If $f46_no_e
@@ -1179,7 +1325,7 @@ Block
 End
 
 # 2. Required string field: query
-Call 26(K_QUERY.off, K_QUERY.len)
+Call 33(K_QUERY.off, K_QUERY.len)
 %knode = Call json::obj_find_key(0, 0, K_QUERY.len)
 $f46_no_q = CmpLt %knode 0
 If $f46_no_q
@@ -1217,7 +1363,7 @@ End
 
 # 3. Optional integer field: top_k (default 8, 1..100)
 %top_k = 8
-Call 26(K_TOP_K.off, K_TOP_K.len)
+Call 33(K_TOP_K.off, K_TOP_K.len)
 %knode = Call json::obj_find_key(0, 0, K_TOP_K.len)
 $f46_t1 = CmpLt %knode 0
 $f46_has_tk = MaskNot $f46_t1
@@ -1249,7 +1395,7 @@ End
 
 # 4. Optional float array field: query_embedding (0..4096 dims)
 %q_dim = 0
-Call 26(K_QUERY_EMB.off, K_QUERY_EMB.len)
+Call 33(K_QUERY_EMB.off, K_QUERY_EMB.len)
 %knode = Call json::obj_find_key(0, 0, K_QUERY_EMB.len)
 $f46_t3 = CmpLt %knode 0
 $f46_has_emb = MaskNot $f46_t3
@@ -1313,6 +1459,40 @@ If $f46_has_emb
   End
 End
 
+# Router-gated automatic query embedding when no explicit query_embedding was supplied
+$f46_no_qemb = CmpEq %q_dim 0
+If $f46_no_qemb
+  %emb_prov = Call 59(CFG_EMB_PROV)
+  $f46_has_ep = CmpGt %emb_prov 0
+  If $f46_has_ep
+    %i = 0
+    Block
+      Loop
+        $f46_qlts = CmpLt %i %qlen
+        $f46_qdns = MaskNot $f46_qlts
+        BrIf $f46_qdns 1
+        $f46_qhp = Add OFF_QRY %i
+        $f46_qhb = RegionLoad u8x1 11 $f46_qhp
+        RegionStore u8x1 16 %i $f46_qhb
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %nlen = Call nep_vn::normalize(0, %qlen, 0)
+    %rmode = Call nep_router::classify(0, %qlen, 0, %nlen)
+    # EXACT_CODE_OR_QUOTED (mode 1) MUST skip embedder completely (0 embedder calls)
+    $f46_is_exact = CmpEq %rmode 1
+    $f46_do_emb = MaskNot $f46_is_exact
+    If $f46_do_emb
+      $f46_edim = Call nep_ext::embed_query(0, %qlen)
+      $f46_eok = CmpGt $f46_edim 0
+      If $f46_eok
+        %q_dim = $f46_edim
+      End
+    End
+  End
+End
+
 $f46_ns = SysClockGettime CLOCK_REALTIME
 %now_sec = Div $f46_ns 1000000000
 $f46_sh = Shl %top_k 16
@@ -1334,8 +1514,8 @@ If $f46_has_k
     %actual_k = MAX_FB_IDS
   End
   %wp = REQ_HDR_LEN
-  %wp = Call 33(%wp, %now_sec)
-  %wp = Call 31(%wp, %elen)
+  %wp = Call 40(%wp, %now_sec)
+  %wp = Call 38(%wp, %elen)
   %i = 0
   Block
     Loop
@@ -1350,7 +1530,7 @@ If $f46_has_k
       Br 0
     End
   End
-  %wp = Call 31(%wp, %actual_k)
+  %wp = Call 38(%wp, %actual_k)
   %i = 0
   Block
     Loop
@@ -1360,16 +1540,13 @@ If $f46_has_k
       %cidx = RegionLoad i64x1 23 %i
       $f46_io = Mul %cidx 8
       %mid = RegionLoad i64x1 21 $f46_io
-      %wp = Call 33(%wp, %mid)
+      %wp = Call 40(%wp, %mid)
       %i = Add %i 1
       Br 0
     End
   End
   $f46_plen = Sub %wp REQ_HDR_LEN
-  Call 33(0, 0)
-  Call 30(0, OP_BUMP_ACCESS)
-  Call 33(8, 0)
-  Call 33(16, $f46_plen)
+  Call 67(OP_BUMP_ACCESS, 0, $f46_plen, %tid_len)
   Call writer_worker::try_enqueue(%wp)
 End
 
@@ -1380,57 +1557,128 @@ If $f46_fbad2
 End
 End 0
 
-# Func 47: dispatch_ingest(slot, req_id) -> 1 if queued WAIT_WRITER, 0 if sync error in srv.tx
-Func 47
+# Func 54: dispatch_ingest(slot, req_id, skip_deb) -> 1 if queued WAIT_*, 0 if sync error in srv.tx
+Func 54
 local %slot = 0
 local %req_id = 1
-local %boff = 2
-local %ka = 3
-local %wp = 4
-local %knode = 5
-local %olen = 6
-local %elen = 7
-local %cbase = 8
-local %mbase = 9
-local %i = 10
-local %now_sec = 11
-local %has_sum = 12
-local %sum_node = 13
-local %sum_obj = 14
-local %n_facts = 15
-local %fi = 16
-local %fnode = 17
-local %act = 18
-local %tier = 19
-local %sup_id = 20
-local %dim = 21
-local %enode = 22
-local %blen = 23
-local %n_edges = 24
-local %ei = 25
-local %edgenode = 26
-local %erc = 27
-local %tmp = 28
-local %has_raw = 29
+local %skip_deb = 2
+local %boff = 3
+local %ka = 4
+local %wp = 5
+local %knode = 6
+local %olen = 7
+local %elen = 8
+local %cbase = 9
+local %mbase = 10
+local %i = 11
+local %now_sec = 12
+local %has_sum = 13
+local %sum_node = 14
+local %sum_obj = 15
+local %n_facts = 16
+local %fi = 17
+local %fnode = 18
+local %act = 19
+local %tier = 20
+local %sup_id = 21
+local %dim = 22
+local %enode = 23
+local %blen = 24
+local %n_edges = 25
+local %ei = 26
+local %edgenode = 27
+local %erc = 28
+local %tmp = 29
+local %has_raw = 30
+local %tid_len = 31
+local %sess_end = 32
+local %raw_len = 33
+local %raw_wp = 34
+local %sess_len = 35
+local %sess_wp = 36
+local %src_len = 37
+local %src_wp = 38
+local %ref_len = 39
+local %ref_wp = 40
+local %need_emb = 41
+local %llm_prov = 42
+local %emb_prov = 43
+local %flags = 44
+local %tbase = 45
 
 %boff = RegionLoad i64x1 6 META_BODY_OFF
 %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
 %cbase = Mul %slot CONN_RX_STRIDE
+%tbase = Add %cbase TAIL_OFF
 %mbase = Mul %slot CONN_META_STRIDE
 
-$f47_pok = Call 45()
+$f47_pok = Call 52()
 $f47_pbad = CmpLt $f47_pok 0
 If $f47_pbad
   Return 0
 End
 
+%tid_len = Call 66(1)
+$f47_tbad = CmpLt %tid_len 0
+If $f47_tbad
+  Return 0
+End
+
+# Save tenant_id + request lengths into slot tail (never clobbers srv.conn_rx pipelined bytes)
+%i = 0
+Block
+  Loop
+    $f47_ltt = CmpLt %i %tid_len
+    $f47_dnt = MaskNot $f47_ltt
+    BrIf $f47_dnt 1
+    $f47_tidp = Add TP_TID_OFF %i
+    $f47_tb = RegionLoad u8x1 29 $f47_tidp
+    $f47_td0 = Add %tbase TAIL_TID
+    $f47_td = Add $f47_td0 %i
+    RegionStore u8x1 2 $f47_td $f47_tb
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call 64(%slot, TAIL_TID_LEN, %tid_len)
+$f47_tot_req = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+$f47_bl = RegionLoad i64x1 6 META_BODY_LEN
+Call 64(%slot, TAIL_TOT_REQ, $f47_tot_req)
+Call 64(%slot, TAIL_BODY_OFF, %boff)
+Call 64(%slot, TAIL_BODY_LEN, $f47_bl)
+
+# Optional boolean session_end (default 0)
+%sess_end = 0
+Call 33(K_SESSION_END.off, K_SESSION_END.len)
+%knode = Call json::obj_find_key(0, 0, K_SESSION_END.len)
+$f47_hse0 = CmpLt %knode 0
+$f47_hse1 = MaskNot $f47_hse0
+If $f47_hse1
+  $f47_sek = Call json::node_kind(%knode)
+  $f47_sen = CmpEq $f47_sek KIND_NULL
+  $f47_sene = MaskNot $f47_sen
+  If $f47_sene
+    $f47_set = CmpEq $f47_sek KIND_TRUE
+    If $f47_set
+      %sess_end = 1
+    Else
+      $f47_sef = CmpEq $f47_sek KIND_FALSE
+      $f47_nsef = MaskNot $f47_sef
+      If $f47_nsef
+        Call http_wire::write_error(400, 0)
+        Return 0
+      End
+    End
+  End
+End
+
 $f47_ns = SysClockGettime CLOCK_REALTIME
 %now_sec = Div $f47_ns 1000000000
 %wp = REQ_HDR_LEN
-%wp = Call 33(%wp, %now_sec)
+%wp = Call 40(%wp, %now_sec)
 
 # 1. entity_id (required string 1..=256)
-Call 26(K_ENTITY_ID.off, K_ENTITY_ID.len)
+Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
 $f47_no_e = CmpLt %knode 0
 If $f47_no_e
@@ -1452,7 +1700,7 @@ If $f47_elb
   Call http_wire::write_error(400, 2)
   Return 0
 End
-# Save entity_id in srv.conn_rx[slot*524288..] for 202 response rendering
+# Save entity_id in slot tail srv.conn_rx[cbase + TAIL_OFF ..] for 202 response & auto-embed
 %i = 0
 Block
   Loop
@@ -1460,16 +1708,18 @@ Block
     $f47_dne = MaskNot $f47_lte
     BrIf $f47_dne 1
     $f47_eb = RegionLoad u8x1 10 %i
-    $f47_cp = Add %cbase %i
+    $f47_cp = Add %tbase %i
     RegionStore u8x1 2 $f47_cp $f47_eb
     %i = Add %i 1
     Br 0
   End
 End
-%wp = Call 34(%wp, %elen)
+%wp = Call 41(%wp, %elen)
 
 # 2. session_id (optional string, default "default")
-Call 26(K_SESSION_ID.off, K_SESSION_ID.len)
+%sess_wp = Add %wp 2
+%sess_len = V_DEFAULT.len
+Call 33(K_SESSION_ID.off, K_SESSION_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_SESSION_ID.len)
 $f47_hs0 = CmpLt %knode 0
 $f47_hs1 = MaskNot $f47_hs0
@@ -1493,17 +1743,20 @@ If $f47_hs1
       Call http_wire::write_error(400, 0)
       Return 0
     End
-    %wp = Call 34(%wp, %olen)
+    %sess_len = %olen
+    %wp = Call 41(%wp, %olen)
     %tmp = 1
   End
 End
 $f47_def_s = CmpEq %tmp 0
 If $f47_def_s
-  %wp = Call 36(%wp, V_DEFAULT.off, V_DEFAULT.len)
+  %wp = Call 43(%wp, V_DEFAULT.off, V_DEFAULT.len)
 End
 
 # 3. source_type (optional string, default "chat")
-Call 26(K_SOURCE_TYPE.off, K_SOURCE_TYPE.len)
+%src_wp = Add %wp 2
+%src_len = V_CHAT.len
+Call 33(K_SOURCE_TYPE.off, K_SOURCE_TYPE.len)
 %knode = Call json::obj_find_key(0, 0, K_SOURCE_TYPE.len)
 $f47_ht0 = CmpLt %knode 0
 $f47_ht1 = MaskNot $f47_ht0
@@ -1527,17 +1780,20 @@ If $f47_ht1
       Call http_wire::write_error(400, 0)
       Return 0
     End
-    %wp = Call 34(%wp, %olen)
+    %src_len = %olen
+    %wp = Call 41(%wp, %olen)
     %tmp = 1
   End
 End
 $f47_def_t = CmpEq %tmp 0
 If $f47_def_t
-  %wp = Call 36(%wp, V_CHAT.off, V_CHAT.len)
+  %wp = Call 43(%wp, V_CHAT.off, V_CHAT.len)
 End
 
 # 4. reference_time (optional ISO-8601 string, empty if omitted/null)
-Call 26(K_REF_TIME.off, K_REF_TIME.len)
+%ref_wp = Add %wp 2
+%ref_len = 0
+Call 33(K_REF_TIME.off, K_REF_TIME.len)
 %knode = Call json::obj_find_key(0, 0, K_REF_TIME.len)
 $f47_hr0 = CmpLt %knode 0
 $f47_hr1 = MaskNot $f47_hr0
@@ -1561,18 +1817,21 @@ If $f47_hr1
       Call http_wire::write_error(400, 9)
       Return 0
     End
-    %wp = Call 34(%wp, %olen)
+    %ref_len = %olen
+    %wp = Call 41(%wp, %olen)
     %tmp = 1
   End
 End
 $f47_def_r = CmpEq %tmp 0
 If $f47_def_r
-  %wp = Call 31(%wp, 0)
+  %wp = Call 38(%wp, 0)
 End
 
 # 5. raw_content (optional string, sync PII scan -> 422/7)
 %has_raw = 0
-Call 26(K_RAW_CONTENT.off, K_RAW_CONTENT.len)
+%raw_len = 0
+%raw_wp = Add %wp 4
+Call 33(K_RAW_CONTENT.off, K_RAW_CONTENT.len)
 %knode = Call json::obj_find_key(0, 0, K_RAW_CONTENT.len)
 $f47_hw0 = CmpLt %knode 0
 $f47_hw1 = MaskNot $f47_hw0
@@ -1596,14 +1855,15 @@ If $f47_hw1
       Call http_wire::write_error(413, 0)
       Return 0
     End
-    $f47_pii0 = Call 29(%olen)
+    $f47_pii0 = Call 36(%olen)
     $f47_p0nz = CmpEq $f47_pii0 0
     $f47_p0hit = MaskNot $f47_p0nz
     If $f47_p0hit
       Call http_wire::write_error(422, 7)
       Return 0
     End
-    %wp = Call 35(%wp, %olen)
+    %raw_len = %olen
+    %wp = Call 42(%wp, %olen)
     $f47_wp_r = CmpLt %wp 0
     If $f47_wp_r
       Call http_wire::write_error(413, 0)
@@ -1618,14 +1878,14 @@ If $f47_hw1
 End
 $f47_def_w = CmpEq %tmp 0
 If $f47_def_w
-  %wp = Call 32(%wp, 0)
+  %wp = Call 39(%wp, 0)
 End
 
 # 6. Optional entity summary: hot_summary | summary_text | entity_summary
 %has_sum = 0
 %sum_node = -1
 %sum_obj = 0
-Call 26(K_HOT_SUMMARY.off, K_HOT_SUMMARY.len)
+Call 33(K_HOT_SUMMARY.off, K_HOT_SUMMARY.len)
 %knode = Call json::obj_find_key(0, 0, K_HOT_SUMMARY.len)
 $f47_hs_a = CmpLt %knode 0
 $f47_hs_af = MaskNot $f47_hs_a
@@ -1640,7 +1900,7 @@ If $f47_hs_af
 End
 $f47_no_sa = CmpEq %has_sum 0
 If $f47_no_sa
-  Call 26(K_SUMMARY_TEXT.off, K_SUMMARY_TEXT.len)
+  Call 33(K_SUMMARY_TEXT.off, K_SUMMARY_TEXT.len)
   %knode = Call json::obj_find_key(0, 0, K_SUMMARY_TEXT.len)
   $f47_hs_b = CmpLt %knode 0
   $f47_hs_bf = MaskNot $f47_hs_b
@@ -1656,7 +1916,7 @@ If $f47_no_sa
 End
 $f47_no_sb = CmpEq %has_sum 0
 If $f47_no_sb
-  Call 26(K_ENTITY_SUMMARY.off, K_ENTITY_SUMMARY.len)
+  Call 33(K_ENTITY_SUMMARY.off, K_ENTITY_SUMMARY.len)
   %knode = Call json::obj_find_key(0, 0, K_ENTITY_SUMMARY.len)
   $f47_hs_c = CmpLt %knode 0
   $f47_hs_cf = MaskNot $f47_hs_c
@@ -1669,7 +1929,7 @@ If $f47_no_sb
       $f47_iso = CmpEq $f47_hsk3 KIND_OBJECT
       If $f47_iso
         %sum_obj = %knode
-        Call 26(K_SUMMARY_TEXT.off, K_SUMMARY_TEXT.len)
+        Call 33(K_SUMMARY_TEXT.off, K_SUMMARY_TEXT.len)
         %sum_node = Call json::obj_find_key(%knode, 0, K_SUMMARY_TEXT.len)
       Else
         %sum_node = %knode
@@ -1679,7 +1939,7 @@ If $f47_no_sb
 End
 $f47_no_sc = CmpEq %has_sum 0
 If $f47_no_sc
-  Call 26(K_UPD_SUMMARY.off, K_UPD_SUMMARY.len)
+  Call 33(K_UPD_SUMMARY.off, K_UPD_SUMMARY.len)
   %knode = Call json::obj_find_key(0, 0, K_UPD_SUMMARY.len)
   $f47_hs_d = CmpLt %knode 0
   $f47_hs_df = MaskNot $f47_hs_d
@@ -1694,7 +1954,7 @@ If $f47_no_sc
   End
 End
 
-%wp = Call 30(%wp, %has_sum)
+%wp = Call 37(%wp, %has_sum)
 $f47_do_sum = CmpEq %has_sum 1
 If $f47_do_sum
   $f47_snbad = CmpLt %sum_node 0
@@ -1710,7 +1970,7 @@ If $f47_do_sum
     Return 0
   End
   # entity_type from sum_obj (or root), default "customer"
-  Call 26(K_ENTITY_TYPE.off, K_ENTITY_TYPE.len)
+  Call 33(K_ENTITY_TYPE.off, K_ENTITY_TYPE.len)
   %knode = Call json::obj_find_key(%sum_obj, 0, K_ENTITY_TYPE.len)
   $f47_et_m = CmpLt %knode 0
   $f47_et_f = MaskNot $f47_et_m
@@ -1734,13 +1994,13 @@ If $f47_do_sum
         Call http_wire::write_error(400, 0)
         Return 0
       End
-      %wp = Call 34(%wp, %olen)
+      %wp = Call 41(%wp, %olen)
       %tmp = 1
     End
   End
   $f47_def_et = CmpEq %tmp 0
   If $f47_def_et
-    %wp = Call 36(%wp, V_CUSTOMER.off, V_CUSTOMER.len)
+    %wp = Call 43(%wp, V_CUSTOMER.off, V_CUSTOMER.len)
   End
   # summary_text + sync PII scan
   %olen = Call json::unescape_str(%sum_node, 0)
@@ -1751,14 +2011,14 @@ If $f47_do_sum
     Call http_wire::write_error(413, 0)
     Return 0
   End
-  $f47_pii_s = Call 29(%olen)
+  $f47_pii_s = Call 36(%olen)
   $f47_ps0 = CmpEq $f47_pii_s 0
   $f47_pshit = MaskNot $f47_ps0
   If $f47_pshit
     Call http_wire::write_error(422, 7)
     Return 0
   End
-  %wp = Call 35(%wp, %olen)
+  %wp = Call 42(%wp, %olen)
   $f47_wp_s = CmpLt %wp 0
   If $f47_wp_s
     Call http_wire::write_error(413, 0)
@@ -1769,7 +2029,7 @@ End
 # 7. facts array (optional, 0..=64)
 %n_facts = 0
 %fnode = -1
-Call 26(K_FACTS.off, K_FACTS.len)
+Call 33(K_FACTS.off, K_FACTS.len)
 %knode = Call json::obj_find_key(0, 0, K_FACTS.len)
 $f47_hf0 = CmpLt %knode 0
 $f47_hf1 = MaskNot $f47_hf0
@@ -1796,18 +2056,22 @@ If $f47_hf1
   End
 End
 
-# Fail-closed: require at least one of raw_content, summary, or facts
+# Fail-closed: require at least one of raw_content, summary, facts, or session_end=true
 $f47_emp0 = CmpEq %has_raw 0
 $f47_emp1 = CmpEq %has_sum 0
 $f47_emp2 = CmpEq %n_facts 0
+$f47_emp3 = CmpEq %sess_end 0
 $f47_emp01 = MaskAnd $f47_emp0 $f47_emp1
-$f47_empty_all = MaskAnd $f47_emp01 $f47_emp2
+$f47_emp23 = MaskAnd $f47_emp2 $f47_emp3
+$f47_empty_all = MaskAnd $f47_emp01 $f47_emp23
 If $f47_empty_all
   Call http_wire::write_error(400, 14)
   Return 0
 End
 
-%wp = Call 31(%wp, %n_facts)
+%emb_prov = Call 59(CFG_EMB_PROV)
+%need_emb = 0
+%wp = Call 38(%wp, %n_facts)
 %fi = 0
 Block
   Loop
@@ -1824,7 +2088,7 @@ Block
 
     # 7a. action: 0=ADD (default), 1=SUPERSEDE
     %act = 0
-    Call 26(K_ACTION.off, K_ACTION.len)
+    Call 33(K_ACTION.off, K_ACTION.len)
     %knode = Call json::obj_find_key(%fnode, 0, K_ACTION.len)
     $f47_ha0 = CmpLt %knode 0
     $f47_ha1 = MaskNot $f47_ha0
@@ -1840,12 +2104,12 @@ Block
           Return 0
         End
         %olen = Call json::unescape_str(%knode, 0)
-        $f47_is_add = Call 28(%olen, V_ADD.off, V_ADD.len)
+        $f47_is_add = Call 35(%olen, V_ADD.off, V_ADD.len)
         $f47_eq_add = CmpEq $f47_is_add 1
         If $f47_eq_add
           %act = 0
         Else
-          $f47_is_sup = Call 28(%olen, V_SUPERSEDE.off, V_SUPERSEDE.len)
+          $f47_is_sup = Call 35(%olen, V_SUPERSEDE.off, V_SUPERSEDE.len)
           $f47_eq_sup = CmpEq $f47_is_sup 1
           If $f47_eq_sup
             %act = 1
@@ -1856,11 +2120,11 @@ Block
         End
       End
     End
-    %wp = Call 30(%wp, %act)
+    %wp = Call 37(%wp, %act)
 
     # 7b. tier: 0=core, 1=preference, 2=episodic (default), 3=working
     %tier = 2
-    Call 26(K_TIER.off, K_TIER.len)
+    Call 33(K_TIER.off, K_TIER.len)
     %knode = Call json::obj_find_key(%fnode, 0, K_TIER.len)
     $f47_htr0 = CmpLt %knode 0
     $f47_htr1 = MaskNot $f47_htr0
@@ -1876,10 +2140,10 @@ Block
           Return 0
         End
         %olen = Call json::unescape_str(%knode, 0)
-        $f47_tc = Call 28(%olen, V_CORE.off, V_CORE.len)
-        $f47_tp = Call 28(%olen, V_PREF.off, V_PREF.len)
-        $f47_te = Call 28(%olen, V_EPIS.off, V_EPIS.len)
-        $f47_tw = Call 28(%olen, V_WORK.off, V_WORK.len)
+        $f47_tc = Call 35(%olen, V_CORE.off, V_CORE.len)
+        $f47_tp = Call 35(%olen, V_PREF.off, V_PREF.len)
+        $f47_te = Call 35(%olen, V_EPIS.off, V_EPIS.len)
+        $f47_tw = Call 35(%olen, V_WORK.off, V_WORK.len)
         $f47_eqc = CmpEq $f47_tc 1
         If $f47_eqc
           %tier = 0
@@ -1904,11 +2168,11 @@ Block
         End
       End
     End
-    %wp = Call 30(%wp, %tier)
+    %wp = Call 37(%wp, %tier)
 
     # 7c. superseded_memory_id (required > 0 when action == 1)
     %sup_id = 0
-    Call 26(K_SUP_MEM_ID.off, K_SUP_MEM_ID.len)
+    Call 33(K_SUP_MEM_ID.off, K_SUP_MEM_ID.len)
     %knode = Call json::obj_find_key(%fnode, 0, K_SUP_MEM_ID.len)
     $f47_hsp0 = CmpLt %knode 0
     $f47_hsp1 = MaskNot $f47_hsp0
@@ -1942,10 +2206,10 @@ Block
       Call http_wire::write_error(400, 13)
       Return 0
     End
-    %wp = Call 33(%wp, %sup_id)
+    %wp = Call 40(%wp, %sup_id)
 
     # 7d. fact_text (required non-empty string + sync PII scan -> 422/7)
-    Call 26(K_FACT_TEXT.off, K_FACT_TEXT.len)
+    Call 33(K_FACT_TEXT.off, K_FACT_TEXT.len)
     %knode = Call json::obj_find_key(%fnode, 0, K_FACT_TEXT.len)
     $f47_no_ft = CmpLt %knode 0
     If $f47_no_ft
@@ -1967,14 +2231,14 @@ Block
       Call http_wire::write_error(400, 14)
       Return 0
     End
-    $f47_pii_f = Call 29(%olen)
+    $f47_pii_f = Call 36(%olen)
     $f47_pf0 = CmpEq $f47_pii_f 0
     $f47_pfhit = MaskNot $f47_pf0
     If $f47_pfhit
       Call http_wire::write_error(422, 7)
       Return 0
     End
-    %wp = Call 35(%wp, %olen)
+    %wp = Call 42(%wp, %olen)
     $f47_wp_f = CmpLt %wp 0
     If $f47_wp_f
       Call http_wire::write_error(413, 0)
@@ -1982,7 +2246,7 @@ Block
     End
 
     # 7e. valid_from (optional string)
-    Call 26(K_VALID_FROM.off, K_VALID_FROM.len)
+    Call 33(K_VALID_FROM.off, K_VALID_FROM.len)
     %knode = Call json::obj_find_key(%fnode, 0, K_VALID_FROM.len)
     $f47_hvf0 = CmpLt %knode 0
     $f47_hvf1 = MaskNot $f47_hvf0
@@ -2006,17 +2270,17 @@ Block
           Call http_wire::write_error(400, 9)
           Return 0
         End
-        %wp = Call 34(%wp, %olen)
+        %wp = Call 41(%wp, %olen)
         %tmp = 1
       End
     End
     $f47_def_vf = CmpEq %tmp 0
     If $f47_def_vf
-      %wp = Call 31(%wp, 0)
+      %wp = Call 38(%wp, 0)
     End
 
     # 7f. embedding (optional float array -> L2 encode_blob_f64(dim, 3, 0))
-    Call 26(K_EMBEDDING.off, K_EMBEDDING.len)
+    Call 33(K_EMBEDDING.off, K_EMBEDDING.len)
     %knode = Call json::obj_find_key(%fnode, 0, K_EMBEDDING.len)
     $f47_hem0 = CmpLt %knode 0
     $f47_hem1 = MaskNot $f47_hem0
@@ -2086,7 +2350,7 @@ Block
           Call http_wire::write_error(413, 0)
           Return 0
         End
-        %wp = Call 32(%wp, %blen)
+        %wp = Call 39(%wp, %blen)
         $f47_wp_e = CmpLt %wp 0
         If $f47_wp_e
           Call http_wire::write_error(413, 0)
@@ -2111,11 +2375,15 @@ Block
     End
     $f47_def_em = CmpEq %tmp 0
     If $f47_def_em
-      %wp = Call 32(%wp, 0)
+      %wp = Call 39(%wp, 0)
+      $f47_want_ae = CmpGt %emb_prov 0
+      If $f47_want_ae
+        %need_emb = 1
+      End
     End
 
     # 7g. embedding_model (optional string)
-    Call 26(K_EMB_MODEL.off, K_EMB_MODEL.len)
+    Call 33(K_EMB_MODEL.off, K_EMB_MODEL.len)
     %knode = Call json::obj_find_key(%fnode, 0, K_EMB_MODEL.len)
     $f47_hm0 = CmpLt %knode 0
     $f47_hm1 = MaskNot $f47_hm0
@@ -2139,19 +2407,19 @@ Block
           Call http_wire::write_error(400, 0)
           Return 0
         End
-        %wp = Call 34(%wp, %olen)
+        %wp = Call 41(%wp, %olen)
         %tmp = 1
       End
     End
     $f47_def_m = CmpEq %tmp 0
     If $f47_def_m
-      %wp = Call 31(%wp, 0)
+      %wp = Call 38(%wp, 0)
     End
 
     # 7h. edges array (optional, 0..=16)
     %n_edges = 0
     %edgenode = -1
-    Call 26(K_EDGES.off, K_EDGES.len)
+    Call 33(K_EDGES.off, K_EDGES.len)
     %knode = Call json::obj_find_key(%fnode, 0, K_EDGES.len)
     $f47_hed0 = CmpLt %knode 0
     $f47_hed1 = MaskNot $f47_hed0
@@ -2177,7 +2445,7 @@ Block
         %edgenode = Add %knode 1
       End
     End
-    %wp = Call 31(%wp, %n_edges)
+    %wp = Call 38(%wp, %n_edges)
     %ei = 0
     Block
       Loop
@@ -2193,11 +2461,11 @@ Block
         End
 
         # subject (fallback subject_name)
-        Call 26(K_SUBJECT.off, K_SUBJECT.len)
+        Call 33(K_SUBJECT.off, K_SUBJECT.len)
         %knode = Call json::obj_find_key(%edgenode, 0, K_SUBJECT.len)
         $f47_no_su = CmpLt %knode 0
         If $f47_no_su
-          Call 26(K_SUBJECT_NAME.off, K_SUBJECT_NAME.len)
+          Call 33(K_SUBJECT_NAME.off, K_SUBJECT_NAME.len)
           %knode = Call json::obj_find_key(%edgenode, 0, K_SUBJECT_NAME.len)
         End
         $f47_no_su2 = CmpLt %knode 0
@@ -2220,17 +2488,17 @@ Block
           Call http_wire::write_error(400, 15)
           Return 0
         End
-        $f47_piisu = Call 29(%olen)
+        $f47_piisu = Call 36(%olen)
         $f47_psu0 = CmpEq $f47_piisu 0
         $f47_psuhit = MaskNot $f47_psu0
         If $f47_psuhit
           Call http_wire::write_error(422, 7)
           Return 0
         End
-        %wp = Call 34(%wp, %olen)
+        %wp = Call 41(%wp, %olen)
 
         # predicate
-        Call 26(K_PREDICATE.off, K_PREDICATE.len)
+        Call 33(K_PREDICATE.off, K_PREDICATE.len)
         %knode = Call json::obj_find_key(%edgenode, 0, K_PREDICATE.len)
         $f47_no_pr = CmpLt %knode 0
         If $f47_no_pr
@@ -2252,21 +2520,21 @@ Block
           Call http_wire::write_error(400, 15)
           Return 0
         End
-        $f47_piipr = Call 29(%olen)
+        $f47_piipr = Call 36(%olen)
         $f47_ppr0 = CmpEq $f47_piipr 0
         $f47_pprhit = MaskNot $f47_ppr0
         If $f47_pprhit
           Call http_wire::write_error(422, 7)
           Return 0
         End
-        %wp = Call 34(%wp, %olen)
+        %wp = Call 41(%wp, %olen)
 
         # object (fallback object_name)
-        Call 26(K_OBJECT.off, K_OBJECT.len)
+        Call 33(K_OBJECT.off, K_OBJECT.len)
         %knode = Call json::obj_find_key(%edgenode, 0, K_OBJECT.len)
         $f47_no_ob = CmpLt %knode 0
         If $f47_no_ob
-          Call 26(K_OBJECT_NAME.off, K_OBJECT_NAME.len)
+          Call 33(K_OBJECT_NAME.off, K_OBJECT_NAME.len)
           %knode = Call json::obj_find_key(%edgenode, 0, K_OBJECT_NAME.len)
         End
         $f47_no_ob2 = CmpLt %knode 0
@@ -2289,14 +2557,14 @@ Block
           Call http_wire::write_error(400, 15)
           Return 0
         End
-        $f47_piiob = Call 29(%olen)
+        $f47_piiob = Call 36(%olen)
         $f47_pob0 = CmpEq $f47_piiob 0
         $f47_pobhit = MaskNot $f47_pob0
         If $f47_pobhit
           Call http_wire::write_error(422, 7)
           Return 0
         End
-        %wp = Call 34(%wp, %olen)
+        %wp = Call 41(%wp, %olen)
 
         $f47_eov = CmpLt %wp 0
         If $f47_eov
@@ -2326,23 +2594,196 @@ If $f47_wov
   Return 0
 End
 
+# Compute slot tail flags: bit 0 = need_auto_embed, bit 1 = has_writer_work
+%flags = %need_emb
+$f47_hw_a = CmpGt %has_raw 0
+$f47_hw_b = CmpGt %has_sum 0
+$f47_hw_c = CmpGt %n_facts 0
+$f47_hw_ab = MaskOr $f47_hw_a $f47_hw_b
+$f47_hw_any = MaskOr $f47_hw_ab $f47_hw_c
+If $f47_hw_any
+  %flags = BitOr %flags 2
+End
+Call 64(%slot, TAIL_FLAGS, %flags)
+
+# If LLM extractor is configured and skip_deb == 0 and (has_raw || session_end):
+# stage into background Debounce Queue first (fail-closed 503/413, < 0.05ms RAM ack)
+%llm_prov = Call 59(CFG_LLM_PROV)
+$f47_sd0 = CmpEq %skip_deb 0
+$f47_lp_on = CmpGt %llm_prov 0
+$f47_has_deb0 = CmpGt %has_raw 0
+$f47_has_deb1 = CmpEq %sess_end 1
+$f47_has_deb = MaskOr $f47_has_deb0 $f47_has_deb1
+$f47_do_d0 = MaskAnd $f47_sd0 $f47_lp_on
+$f47_do_deb = MaskAnd $f47_do_d0 $f47_has_deb
+If $f47_do_deb
+  $f47_rbig = CmpGt %raw_len MAX_BATCH_BYTES
+  If $f47_rbig
+    Call http_wire::write_error(413, 19)
+    Return 0
+  End
+  # Zero 744B debounce packet header in srv.deb_pkt[0..744)
+  $f47_dz = Cast u8x1 0
+  %i = 0
+  Block
+    Loop
+      $f47_dlt0 = CmpLt %i BATCH_HDR_LEN
+      $f47_ddn0 = MaskNot $f47_dlt0
+      BrIf $f47_ddn0 1
+      RegionStore u8x1 30 %i $f47_dz
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f47_dop2 = Cast u8x1 DEB_OP_INGEST
+  RegionStore u8x1 30 0 $f47_dop2
+  Call 61(8, %req_id)
+  Call 61(16, %now_sec)
+  $f47_seb = Cast u8x1 %sess_end
+  RegionStore u8x1 30 24 $f47_seb
+  Call 62(26, %tid_len)
+  %i = 0
+  Block
+    Loop
+      $f47_dlt1 = CmpLt %i %tid_len
+      $f47_ddn1 = MaskNot $f47_dlt1
+      BrIf $f47_ddn1 1
+      $f47_tp1 = Add TP_TID_OFF %i
+      $f47_tb1 = RegionLoad u8x1 29 $f47_tp1
+      $f47_dp1 = Add 28 %i
+      RegionStore u8x1 30 $f47_dp1 $f47_tb1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Call 62(92, %elen)
+  %i = 0
+  Block
+    Loop
+      $f47_dlt2 = CmpLt %i %elen
+      $f47_ddn2 = MaskNot $f47_dlt2
+      BrIf $f47_ddn2 1
+      $f47_ep2 = Add %tbase %i
+      $f47_eb2 = RegionLoad u8x1 2 $f47_ep2
+      $f47_dp2 = Add 94 %i
+      RegionStore u8x1 30 $f47_dp2 $f47_eb2
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Call 62(350, %sess_len)
+  %i = 0
+  Block
+    Loop
+      $f47_dlt3 = CmpLt %i %sess_len
+      $f47_ddn3 = MaskNot $f47_dlt3
+      BrIf $f47_ddn3 1
+      $f47_sp3 = Add %sess_wp %i
+      $f47_sb3 = RegionLoad u8x1 25 $f47_sp3
+      $f47_dp3 = Add 352 %i
+      RegionStore u8x1 30 $f47_dp3 $f47_sb3
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Call 62(608, %src_len)
+  %i = 0
+  Block
+    Loop
+      $f47_dlt4 = CmpLt %i %src_len
+      $f47_ddn4 = MaskNot $f47_dlt4
+      BrIf $f47_ddn4 1
+      $f47_sp4 = Add %src_wp %i
+      $f47_sb4 = RegionLoad u8x1 25 $f47_sp4
+      $f47_dp4 = Add 610 %i
+      RegionStore u8x1 30 $f47_dp4 $f47_sb4
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Call 62(674, %ref_len)
+  %i = 0
+  Block
+    Loop
+      $f47_dlt5 = CmpLt %i %ref_len
+      $f47_ddn5 = MaskNot $f47_dlt5
+      BrIf $f47_ddn5 1
+      $f47_sp5 = Add %ref_wp %i
+      $f47_sb5 = RegionLoad u8x1 25 $f47_sp5
+      $f47_dp5 = Add 676 %i
+      RegionStore u8x1 30 $f47_dp5 $f47_sb5
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Call 63(740, %raw_len)
+  %i = 0
+  Block
+    Loop
+      $f47_dlt6 = CmpLt %i %raw_len
+      $f47_ddn6 = MaskNot $f47_dlt6
+      BrIf $f47_ddn6 1
+      $f47_sp6 = Add %raw_wp %i
+      $f47_sb6 = RegionLoad u8x1 25 $f47_sp6
+      $f47_dp6 = Add BATCH_HDR_LEN %i
+      RegionStore u8x1 30 $f47_dp6 $f47_sb6
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f47_dpkt_len = Add BATCH_HDR_LEN %raw_len
+  %erc = Call debounce::try_enqueue($f47_dpkt_len)
+  $f47_dok = CmpEq %erc 0
+  If $f47_dok
+    $f47_dm1 = Add %mbase 1
+    $f47_dm3 = Add %mbase 3
+    $f47_dm4 = Add %mbase 4
+    $f47_dm6 = Add %mbase 6
+    $f47_dm7 = Add %mbase 7
+    RegionStore i64x1 3 $f47_dm1 STATE_WAIT_DEB_INGEST
+    RegionStore i64x1 3 $f47_dm3 %ka
+    RegionStore i64x1 3 $f47_dm4 %req_id
+    RegionStore i64x1 3 $f47_dm6 OP_INGEST
+    RegionStore i64x1 3 $f47_dm7 %elen
+    Return 1
+  End
+  $f47_dfull = CmpEq %erc ERR_EAGAIN
+  If $f47_dfull
+    Call http_wire::write_error(503, 18)
+    Return 0
+  End
+  Call http_wire::write_error(500, 5)
+  Return 0
+End
+
+# Pure session_end=true with no LLM configured and no writer work -> immediate 202
+$f47_no_ww = BitAnd %flags 2
+$f47_is_nww = CmpEq $f47_no_ww 0
+If $f47_is_nww
+  $f47_pos0 = Call 46(J_ING_PRE.off, J_ING_PRE.len, TX_BODY_OFF)
+  $f47_pos1 = Call 47(%tbase, %elen, $f47_pos0)
+  $f47_pos2 = Call 46(J_ING_EMPTY.off, J_ING_EMPTY.len, $f47_pos1)
+  $f47_ebl = Sub $f47_pos2 TX_BODY_OFF
+  $f47_efin = Call http_wire::finalize_json_status(202, $f47_ebl, %ka)
+  $f47_efbad = CmpLt $f47_efin 0
+  If $f47_efbad
+    Call http_wire::write_error(500, 6)
+  End
+  Return 0
+End
+
 $f47_plen = Sub %wp REQ_HDR_LEN
-Call 33(0, 0)
-Call 30(0, OP_INGEST)
-Call 33(8, %req_id)
-Call 33(16, $f47_plen)
+Call 67(OP_INGEST, %req_id, $f47_plen, %tid_len)
 
 %erc = Call writer_worker::try_enqueue(%wp)
 $f47_eok2 = CmpEq %erc 0
 If $f47_eok2
   $f47_m1 = Add %mbase 1
-  $f47_m2 = Add %mbase 2
   $f47_m3 = Add %mbase 3
   $f47_m4 = Add %mbase 4
   $f47_m6 = Add %mbase 6
   $f47_m7 = Add %mbase 7
   RegionStore i64x1 3 $f47_m1 STATE_WAIT_WRITER
-  RegionStore i64x1 3 $f47_m2 0
   RegionStore i64x1 3 $f47_m3 %ka
   RegionStore i64x1 3 $f47_m4 %req_id
   RegionStore i64x1 3 $f47_m6 OP_INGEST
@@ -2357,8 +2798,8 @@ End
 Call http_wire::write_error(500, 5)
 End 0
 
-# Func 48: dispatch_feedback(slot, req_id) -> 1 if queued WAIT_WRITER, 0 if sync error in srv.tx
-Func 48
+# Func 55: dispatch_feedback(slot, req_id) -> 1 if queued WAIT_WRITER, 0 if sync error in srv.tx
+Func 55
 local %slot = 0
 local %req_id = 1
 local %boff = 2
@@ -2377,20 +2818,32 @@ local %n_ids = 14
 local %enode = 15
 local %mid = 16
 local %erc = 17
+local %tid_len = 18
+local %tbase = 19
 
 %boff = RegionLoad i64x1 6 META_BODY_OFF
 %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
 %cbase = Mul %slot CONN_RX_STRIDE
+%tbase = Add %cbase TAIL_OFF
 %mbase = Mul %slot CONN_META_STRIDE
 
-$f48_pok = Call 45()
+$f48_pok = Call 52()
 $f48_pbad = CmpLt $f48_pok 0
 If $f48_pbad
   Return 0
 End
 
+%tid_len = Call 66(1)
+$f48_tbad = CmpLt %tid_len 0
+If $f48_tbad
+  Return 0
+End
+$f48_tot_req = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+Call 64(%slot, TAIL_TOT_REQ, $f48_tot_req)
+Call 64(%slot, TAIL_FLAGS, 0)
+
 # 1. entity_id (required string 1..=256)
-Call 26(K_ENTITY_ID.off, K_ENTITY_ID.len)
+Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
 $f48_no_e = CmpLt %knode 0
 If $f48_no_e
@@ -2419,7 +2872,7 @@ Block
     $f48_dne = MaskNot $f48_lte
     BrIf $f48_dne 1
     $f48_eb = RegionLoad u8x1 10 %i
-    $f48_cp = Add %cbase %i
+    $f48_cp = Add %tbase %i
     RegionStore u8x1 2 $f48_cp $f48_eb
     %i = Add %i 1
     Br 0
@@ -2437,7 +2890,7 @@ $f48_ch = ConstF64 f64x1 const=0.5
 $f48_c1e9 = ConstF64 f64x1 const=1000000000.0
 
 # 2a. Try "reward" (number in [-1.0, 1.0] -> r_norm = (r + 1)/2)
-Call 26(K_REWARD.off, K_REWARD.len)
+Call 33(K_REWARD.off, K_REWARD.len)
 %knode = Call json::obj_find_key(0, 0, K_REWARD.len)
 $f48_hr0 = CmpLt %knode 0
 $f48_hr1 = MaskNot $f48_hr0
@@ -2475,7 +2928,7 @@ End
 # 2b. Else try "signal" (string keyword or number in [-1.0, 1.0])
 $f48_need_s = CmpEq %got_sig 0
 If $f48_need_s
-  Call 26(K_SIGNAL.off, K_SIGNAL.len)
+  Call 33(K_SIGNAL.off, K_SIGNAL.len)
   %knode = Call json::obj_find_key(0, 0, K_SIGNAL.len)
   $f48_hs0 = CmpLt %knode 0
   $f48_hs1 = MaskNot $f48_hs0
@@ -2512,10 +2965,10 @@ If $f48_need_s
         Return 0
       End
       %olen = Call json::unescape_str(%knode, 0)
-      $f48_p1 = Call 28(%olen, V_POS.off, V_POS.len)
-      $f48_p2 = Call 28(%olen, V_TUP.off, V_TUP.len)
-      $f48_p3 = Call 28(%olen, V_HELP.off, V_HELP.len)
-      $f48_p4 = Call 28(%olen, V_EXP_POS.off, V_EXP_POS.len)
+      $f48_p1 = Call 35(%olen, V_POS.off, V_POS.len)
+      $f48_p2 = Call 35(%olen, V_TUP.off, V_TUP.len)
+      $f48_p3 = Call 35(%olen, V_HELP.off, V_HELP.len)
+      $f48_p4 = Call 35(%olen, V_EXP_POS.off, V_EXP_POS.len)
       $f48_po1 = BitOr $f48_p1 $f48_p2
       $f48_po2 = BitOr $f48_p3 $f48_p4
       $f48_po = BitOr $f48_po1 $f48_po2
@@ -2525,10 +2978,10 @@ If $f48_need_s
         %is_exp = 1
         %got_sig = 1
       Else
-        $f48_n1 = Call 28(%olen, V_NEG.off, V_NEG.len)
-        $f48_n2 = Call 28(%olen, V_TDN.off, V_TDN.len)
-        $f48_n3 = Call 28(%olen, V_UNHELP.off, V_UNHELP.len)
-        $f48_n4 = Call 28(%olen, V_EXP_NEG.off, V_EXP_NEG.len)
+        $f48_n1 = Call 35(%olen, V_NEG.off, V_NEG.len)
+        $f48_n2 = Call 35(%olen, V_TDN.off, V_TDN.len)
+        $f48_n3 = Call 35(%olen, V_UNHELP.off, V_UNHELP.len)
+        $f48_n4 = Call 35(%olen, V_EXP_NEG.off, V_EXP_NEG.len)
         $f48_no1 = BitOr $f48_n1 $f48_n2
         $f48_no2 = BitOr $f48_n3 $f48_n4
         $f48_no = BitOr $f48_no1 $f48_no2
@@ -2538,9 +2991,9 @@ If $f48_need_s
           %is_exp = 1
           %got_sig = 1
         Else
-          $f48_ip1 = Call 28(%olen, V_IMP_POS.off, V_IMP_POS.len)
-          $f48_ip2 = Call 28(%olen, V_USED.off, V_USED.len)
-          $f48_ip3 = Call 28(%olen, V_CITED.off, V_CITED.len)
+          $f48_ip1 = Call 35(%olen, V_IMP_POS.off, V_IMP_POS.len)
+          $f48_ip2 = Call 35(%olen, V_USED.off, V_USED.len)
+          $f48_ip3 = Call 35(%olen, V_CITED.off, V_CITED.len)
           $f48_ipo1 = BitOr $f48_ip1 $f48_ip2
           $f48_ipo = BitOr $f48_ipo1 $f48_ip3
           $f48_is_ip = CmpEq $f48_ipo 1
@@ -2549,8 +3002,8 @@ If $f48_need_s
             %is_exp = 0
             %got_sig = 1
           Else
-            $f48_in1 = Call 28(%olen, V_IMP_NEG.off, V_IMP_NEG.len)
-            $f48_in2 = Call 28(%olen, V_IGNORED.off, V_IGNORED.len)
+            $f48_in1 = Call 35(%olen, V_IMP_NEG.off, V_IMP_NEG.len)
+            $f48_in2 = Call 35(%olen, V_IGNORED.off, V_IGNORED.len)
             $f48_ino = BitOr $f48_in1 $f48_in2
             $f48_is_in = CmpEq $f48_ino 1
             If $f48_is_in
@@ -2558,7 +3011,7 @@ If $f48_need_s
               %is_exp = 0
               %got_sig = 1
             Else
-              $f48_nt = Call 28(%olen, V_NEUTRAL.off, V_NEUTRAL.len)
+              $f48_nt = Call 35(%olen, V_NEUTRAL.off, V_NEUTRAL.len)
               $f48_is_nt = CmpEq $f48_nt 1
               If $f48_is_nt
                 %r_nano = 500000000
@@ -2579,11 +3032,11 @@ End
 # 2c. Else try "r_norm" or "score" (number in [0.0, 1.0])
 $f48_need_sc = CmpEq %got_sig 0
 If $f48_need_sc
-  Call 26(K_R_NORM.off, K_R_NORM.len)
+  Call 33(K_R_NORM.off, K_R_NORM.len)
   %knode = Call json::obj_find_key(0, 0, K_R_NORM.len)
   $f48_hrn0 = CmpLt %knode 0
   If $f48_hrn0
-    Call 26(K_SCORE.off, K_SCORE.len)
+    Call 33(K_SCORE.off, K_SCORE.len)
     %knode = Call json::obj_find_key(0, 0, K_SCORE.len)
   End
   $f48_hc0 = CmpLt %knode 0
@@ -2635,11 +3088,11 @@ If $f48_rnhi
 End
 
 # 2d. Optional explicit override: "is_explicit" | "explicit" | "feedback_type" | "signal_type"
-Call 26(K_IS_EXPLICIT.off, K_IS_EXPLICIT.len)
+Call 33(K_IS_EXPLICIT.off, K_IS_EXPLICIT.len)
 %knode = Call json::obj_find_key(0, 0, K_IS_EXPLICIT.len)
 $f48_he0 = CmpLt %knode 0
 If $f48_he0
-  Call 26(K_EXPLICIT.off, K_EXPLICIT.len)
+  Call 33(K_EXPLICIT.off, K_EXPLICIT.len)
   %knode = Call json::obj_find_key(0, 0, K_EXPLICIT.len)
 End
 $f48_he1 = CmpLt %knode 0
@@ -2663,11 +3116,11 @@ If $f48_he2
     End
   End
 Else
-  Call 26(K_FB_TYPE.off, K_FB_TYPE.len)
+  Call 33(K_FB_TYPE.off, K_FB_TYPE.len)
   %knode = Call json::obj_find_key(0, 0, K_FB_TYPE.len)
   $f48_hft0 = CmpLt %knode 0
   If $f48_hft0
-    Call 26(K_SIG_TYPE.off, K_SIG_TYPE.len)
+    Call 33(K_SIG_TYPE.off, K_SIG_TYPE.len)
     %knode = Call json::obj_find_key(0, 0, K_SIG_TYPE.len)
   End
   $f48_hft1 = CmpLt %knode 0
@@ -2684,12 +3137,12 @@ Else
         Return 0
       End
       %olen = Call json::unescape_str(%knode, 0)
-      $f48_ie = Call 28(%olen, V_EXPLICIT.off, V_EXPLICIT.len)
+      $f48_ie = Call 35(%olen, V_EXPLICIT.off, V_EXPLICIT.len)
       $f48_eqe = CmpEq $f48_ie 1
       If $f48_eqe
         %is_exp = 1
       Else
-        $f48_ii = Call 28(%olen, V_IMPLICIT.off, V_IMPLICIT.len)
+        $f48_ii = Call 35(%olen, V_IMPLICIT.off, V_IMPLICIT.len)
         $f48_eqi = CmpEq $f48_ii 1
         If $f48_eqi
           %is_exp = 0
@@ -2704,16 +3157,16 @@ End
 
 # Pack OP_FEEDBACK header fields: r_norm_nano, is_explicit, entity_id(u16+B)
 %wp = REQ_HDR_LEN
-%wp = Call 33(%wp, %r_nano)
-%wp = Call 30(%wp, %is_exp)
-%wp = Call 31(%wp, %elen)
+%wp = Call 40(%wp, %r_nano)
+%wp = Call 37(%wp, %is_exp)
+%wp = Call 38(%wp, %elen)
 %i = 0
 Block
   Loop
     $f48_ltc = CmpLt %i %elen
     $f48_dnc = MaskNot $f48_ltc
     BrIf $f48_dnc 1
-    $f48_cp2 = Add %cbase %i
+    $f48_cp2 = Add %tbase %i
     $f48_cb = RegionLoad u8x1 2 $f48_cp2
     RegionStore u8x1 25 %wp $f48_cb
     %wp = Add %wp 1
@@ -2723,11 +3176,11 @@ Block
 End
 
 # 3. memory_ids array (1..=100 positive i64s; fallback single memory_id)
-Call 26(K_MEMORY_IDS.off, K_MEMORY_IDS.len)
+Call 33(K_MEMORY_IDS.off, K_MEMORY_IDS.len)
 %knode = Call json::obj_find_key(0, 0, K_MEMORY_IDS.len)
 $f48_has_arr = CmpLt %knode 0
 If $f48_has_arr
-  Call 26(K_MEMORY_ID.off, K_MEMORY_ID.len)
+  Call 33(K_MEMORY_ID.off, K_MEMORY_ID.len)
   %knode = Call json::obj_find_key(0, 0, K_MEMORY_ID.len)
   $f48_no_id = CmpLt %knode 0
   If $f48_no_id
@@ -2751,8 +3204,8 @@ If $f48_has_arr
     Call http_wire::write_error(400, 13)
     Return 0
   End
-  %wp = Call 31(%wp, 1)
-  %wp = Call 33(%wp, %mid)
+  %wp = Call 38(%wp, 1)
+  %wp = Call 40(%wp, %mid)
 Else
   $f48_ak = Call json::node_kind(%knode)
   $f48_aa = CmpEq $f48_ak KIND_ARRAY
@@ -2769,7 +3222,7 @@ Else
     Call http_wire::write_error(400, 13)
     Return 0
   End
-  %wp = Call 31(%wp, %n_ids)
+  %wp = Call 38(%wp, %n_ids)
   %enode = Add %knode 1
   %i = 0
   Block
@@ -2794,7 +3247,7 @@ Else
         Call http_wire::write_error(400, 13)
         Return 0
       End
-      %wp = Call 33(%wp, %mid)
+      %wp = Call 40(%wp, %mid)
       %enode = Call json::node_next(%enode)
       %i = Add %i 1
       Br 0
@@ -2803,22 +3256,17 @@ Else
 End
 
 $f48_plen = Sub %wp REQ_HDR_LEN
-Call 33(0, 0)
-Call 30(0, OP_FEEDBACK)
-Call 33(8, %req_id)
-Call 33(16, $f48_plen)
+Call 67(OP_FEEDBACK, %req_id, $f48_plen, %tid_len)
 
 %erc = Call writer_worker::try_enqueue(%wp)
 $f48_qok = CmpEq %erc 0
 If $f48_qok
   $f48_m1 = Add %mbase 1
-  $f48_m2 = Add %mbase 2
   $f48_m3 = Add %mbase 3
   $f48_m4 = Add %mbase 4
   $f48_m6 = Add %mbase 6
   $f48_m7 = Add %mbase 7
   RegionStore i64x1 3 $f48_m1 STATE_WAIT_WRITER
-  RegionStore i64x1 3 $f48_m2 0
   RegionStore i64x1 3 $f48_m3 %ka
   RegionStore i64x1 3 $f48_m4 %req_id
   RegionStore i64x1 3 $f48_m6 OP_FEEDBACK
@@ -2833,8 +3281,8 @@ End
 Call http_wire::write_error(500, 5)
 End 0
 
-# Func 49: dispatch_invalidate(slot, req_id) -> 1 if queued WAIT_WRITER, 0 if sync error in srv.tx
-Func 49
+# Func 56: dispatch_invalidate(slot, req_id) -> 1 if queued WAIT_WRITER, 0 if sync error in srv.tx
+Func 56
 local %slot = 0
 local %req_id = 1
 local %ka = 2
@@ -2849,19 +3297,31 @@ local %now_sec = 10
 local %mid = 11
 local %erc = 12
 local %tmp = 13
+local %tid_len = 14
+local %tbase = 15
 
 %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
 %cbase = Mul %slot CONN_RX_STRIDE
+%tbase = Add %cbase TAIL_OFF
 %mbase = Mul %slot CONN_META_STRIDE
 
-$f49_pok = Call 45()
+$f49_pok = Call 52()
 $f49_pbad = CmpLt $f49_pok 0
 If $f49_pbad
   Return 0
 End
 
+%tid_len = Call 66(1)
+$f49_tbad = CmpLt %tid_len 0
+If $f49_tbad
+  Return 0
+End
+$f49_tot_req = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+Call 64(%slot, TAIL_TOT_REQ, $f49_tot_req)
+Call 64(%slot, TAIL_FLAGS, 0)
+
 # 1. entity_id (required string 1..=256)
-Call 26(K_ENTITY_ID.off, K_ENTITY_ID.len)
+Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
 $f49_no_e = CmpLt %knode 0
 If $f49_no_e
@@ -2890,7 +3350,7 @@ Block
     $f49_dne = MaskNot $f49_lte
     BrIf $f49_dne 1
     $f49_eb = RegionLoad u8x1 10 %i
-    $f49_cp = Add %cbase %i
+    $f49_cp = Add %tbase %i
     RegionStore u8x1 2 $f49_cp $f49_eb
     %i = Add %i 1
     Br 0
@@ -2898,7 +3358,7 @@ Block
 End
 
 # 2. memory_id (required positive i64)
-Call 26(K_MEMORY_ID.off, K_MEMORY_ID.len)
+Call 33(K_MEMORY_ID.off, K_MEMORY_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_MEMORY_ID.len)
 $f49_no_m = CmpLt %knode 0
 If $f49_no_m
@@ -2927,16 +3387,16 @@ $f49_ns = SysClockGettime CLOCK_REALTIME
 %now_sec = Div $f49_ns 1000000000
 
 %wp = REQ_HDR_LEN
-%wp = Call 33(%wp, %now_sec)
-%wp = Call 33(%wp, %mid)
-%wp = Call 31(%wp, %elen)
+%wp = Call 40(%wp, %now_sec)
+%wp = Call 40(%wp, %mid)
+%wp = Call 38(%wp, %elen)
 %i = 0
 Block
   Loop
     $f49_ltc = CmpLt %i %elen
     $f49_dnc = MaskNot $f49_ltc
     BrIf $f49_dnc 1
-    $f49_cp2 = Add %cbase %i
+    $f49_cp2 = Add %tbase %i
     $f49_cb = RegionLoad u8x1 2 $f49_cp2
     RegionStore u8x1 25 %wp $f49_cb
     %wp = Add %wp 1
@@ -2946,7 +3406,7 @@ Block
 End
 
 # 3. valid_until (optional ISO-8601 string)
-Call 26(K_VALID_UNTIL.off, K_VALID_UNTIL.len)
+Call 33(K_VALID_UNTIL.off, K_VALID_UNTIL.len)
 %knode = Call json::obj_find_key(0, 0, K_VALID_UNTIL.len)
 $f49_hvu0 = CmpLt %knode 0
 $f49_hvu1 = MaskNot $f49_hvu0
@@ -2970,32 +3430,27 @@ If $f49_hvu1
       Call http_wire::write_error(400, 9)
       Return 0
     End
-    %wp = Call 34(%wp, %olen)
+    %wp = Call 41(%wp, %olen)
     %tmp = 1
   End
 End
 $f49_def_vu = CmpEq %tmp 0
 If $f49_def_vu
-  %wp = Call 31(%wp, 0)
+  %wp = Call 38(%wp, 0)
 End
 
 $f49_plen = Sub %wp REQ_HDR_LEN
-Call 33(0, 0)
-Call 30(0, OP_INVALIDATE)
-Call 33(8, %req_id)
-Call 33(16, $f49_plen)
+Call 67(OP_INVALIDATE, %req_id, $f49_plen, %tid_len)
 
 %erc = Call writer_worker::try_enqueue(%wp)
 $f49_qok = CmpEq %erc 0
 If $f49_qok
   $f49_m1 = Add %mbase 1
-  $f49_m2 = Add %mbase 2
   $f49_m3 = Add %mbase 3
   $f49_m4 = Add %mbase 4
   $f49_m6 = Add %mbase 6
   $f49_m7 = Add %mbase 7
   RegionStore i64x1 3 $f49_m1 STATE_WAIT_WRITER
-  RegionStore i64x1 3 $f49_m2 0
   RegionStore i64x1 3 $f49_m3 %ka
   RegionStore i64x1 3 $f49_m4 %req_id
   RegionStore i64x1 3 $f49_m6 OP_INVALIDATE
@@ -3010,29 +3465,33 @@ End
 Call http_wire::write_error(500, 5)
 End 0
 
-# Func 50: handle_writer_responses(epfd, io_ep, evfd) -> 0
-Func 50
+# Func 57: handle_writer_responses(epfd, io_ep, evfd, next_req_id) -> updated next_req_id
+Func 57
 local %epfd = 0
 local %io_ep = 1
 local %evfd = 2
-local %rrc = 3
-local %op = 4
-local %req_id = 5
-local %status = 6
-local %err_code = 7
-local %out_len = 8
-local %s = 9
-local %found = 10
-local %mbase = 11
-local %cfd = 12
-local %ka = 13
-local %elen = 14
-local %cbase = 15
-local %pos = 16
-local %i = 17
-local %cnt = 18
-local %wrc = 19
-local %http_st = 20
+local %next_req_id = 3
+local %rrc = 4
+local %op = 5
+local %req_id = 6
+local %status = 7
+local %err_code = 8
+local %out_len = 9
+local %s = 10
+local %found = 11
+local %mbase = 12
+local %cfd = 13
+local %ka = 14
+local %elen = 15
+local %cbase = 16
+local %tbase = 17
+local %pos = 18
+local %i = 19
+local %cnt = 20
+local %wrc = 21
+local %http_st = 22
+local %tflags = 23
+local %has_more = 24
 
 # Drain 8-byte eventfd counter
 SysRead %evfd 1 0 8
@@ -3046,10 +3505,10 @@ Block
 
     $f50_opb = RegionLoad u8x1 26 0
     %op = Cast $f50_opb
-    %req_id = Call 38(8)
-    %status = Call 38(16)
-    %err_code = Call 38(24)
-    %out_len = Call 38(32)
+    %req_id = Call 45(8)
+    %status = Call 45(16)
+    %err_code = Call 45(24)
+    %out_len = Call 45(32)
 
     # Match req_id to active WAIT_WRITER connection slot
     %found = -1
@@ -3088,6 +3547,7 @@ Block
     %ka = RegionLoad i64x1 3 $f50_p3
     %elen = RegionLoad i64x1 3 $f50_p7
     %cbase = Mul %found CONN_RX_STRIDE
+    %tbase = Add %cbase TAIL_OFF
 
     %http_st = %status
     $f50_is_err0 = CmpLt %status 200
@@ -3105,23 +3565,32 @@ Block
           %http_st = 500
           Call http_wire::write_error(500, 5)
         Else
-          $f50_ep_id = Call 38(40)
-          $f50_added = Call 38(48)
-          $f50_sup = Call 38(56)
+          $f50_ep_id = Call 45(40)
+          $f50_added = Call 45(48)
+          $f50_sup = Call 45(56)
           %cnt = Add $f50_added $f50_sup
           $f50_cneg = CmpLt %cnt 0
           If $f50_cneg
             %cnt = 0
           End
-          %pos = Call 39(J_ING_PRE.off, J_ING_PRE.len, %pos)
-          %pos = Call 40(%cbase, %elen, %pos)
-          %pos = Call 39(J_ING_EP.off, J_ING_EP.len, %pos)
+          # Dispatch background auto-embedding for facts without explicit embeddings
+          %tflags = Call 65(%found, TAIL_FLAGS)
+          $f50_ne_bit = BitAnd %tflags 1
+          $f50_do_ae0 = CmpGt $f50_ne_bit 0
+          $f50_do_ae1 = CmpGt %cnt 0
+          $f50_do_ae = MaskAnd $f50_do_ae0 $f50_do_ae1
+          If $f50_do_ae
+            Call 69(%found, %cnt)
+          End
+          %pos = Call 46(J_ING_PRE.off, J_ING_PRE.len, %pos)
+          %pos = Call 47(%tbase, %elen, %pos)
+          %pos = Call 46(J_ING_EP.off, J_ING_EP.len, %pos)
           %pos = Call http_wire::tx_append_i64($f50_ep_id, %pos)
-          %pos = Call 39(J_ING_ADD.off, J_ING_ADD.len, %pos)
+          %pos = Call 46(J_ING_ADD.off, J_ING_ADD.len, %pos)
           %pos = Call http_wire::tx_append_i64($f50_added, %pos)
-          %pos = Call 39(J_ING_SUP.off, J_ING_SUP.len, %pos)
+          %pos = Call 46(J_ING_SUP.off, J_ING_SUP.len, %pos)
           %pos = Call http_wire::tx_append_i64($f50_sup, %pos)
-          %pos = Call 39(J_ING_IDS.off, J_ING_IDS.len, %pos)
+          %pos = Call 46(J_ING_IDS.off, J_ING_IDS.len, %pos)
           %i = 0
           Block
             Loop
@@ -3137,16 +3606,16 @@ Block
               End
               $f50_igt0 = CmpGt %i 0
               If $f50_igt0
-                %pos = Call 39(J_COMMA.off, J_COMMA.len, %pos)
+                %pos = Call 46(J_COMMA.off, J_COMMA.len, %pos)
               End
               $f50_roff = Add 64 $f50_i8
-              $f50_mid = Call 38($f50_roff)
+              $f50_mid = Call 45($f50_roff)
               %pos = Call http_wire::tx_append_i64($f50_mid, %pos)
               %i = Add %i 1
               Br 0
             End
           End
-          %pos = Call 39(J_ING_END.off, J_ING_END.len, %pos)
+          %pos = Call 46(J_ING_END.off, J_ING_END.len, %pos)
           $f50_blen = Sub %pos TX_BODY_OFF
           $f50_fin = Call http_wire::finalize_json_status(202, $f50_blen, %ka)
           $f50_fbad = CmpLt $f50_fin 0
@@ -3164,22 +3633,22 @@ Block
             %http_st = 500
             Call http_wire::write_error(500, 5)
           Else
-            $f50_isexp = Call 38(40)
-            %cnt = Call 38(48)
+            $f50_isexp = Call 45(40)
+            %cnt = Call 45(48)
             $f50_fcneg = CmpLt %cnt 0
             If $f50_fcneg
               %cnt = 0
             End
-            %pos = Call 39(J_FB_PRE.off, J_FB_PRE.len, %pos)
-            %pos = Call 40(%cbase, %elen, %pos)
+            %pos = Call 46(J_FB_PRE.off, J_FB_PRE.len, %pos)
+            %pos = Call 47(%tbase, %elen, %pos)
             $f50_exp1 = CmpEq $f50_isexp 1
             If $f50_exp1
-              %pos = Call 39(J_FB_EXP_T.off, J_FB_EXP_T.len, %pos)
+              %pos = Call 46(J_FB_EXP_T.off, J_FB_EXP_T.len, %pos)
             Else
-              %pos = Call 39(J_FB_EXP_F.off, J_FB_EXP_F.len, %pos)
+              %pos = Call 46(J_FB_EXP_F.off, J_FB_EXP_F.len, %pos)
             End
             %pos = Call http_wire::tx_append_i64(%cnt, %pos)
-            %pos = Call 39(J_FB_UPD.off, J_FB_UPD.len, %pos)
+            %pos = Call 46(J_FB_UPD.off, J_FB_UPD.len, %pos)
             $f50_inv1e9 = ConstF64 f64x1 const=0.000000001
             %i = 0
             Block
@@ -3196,24 +3665,24 @@ Block
                 End
                 $f50_fgt0 = CmpGt %i 0
                 If $f50_fgt0
-                  %pos = Call 39(J_COMMA.off, J_COMMA.len, %pos)
+                  %pos = Call 46(J_COMMA.off, J_COMMA.len, %pos)
                 End
                 $f50_moff = Add 56 $f50_i16
                 $f50_woff = Add $f50_moff 8
-                $f50_fmid = Call 38($f50_moff)
-                $f50_wnano = Call 38($f50_woff)
+                $f50_fmid = Call 45($f50_moff)
+                $f50_wnano = Call 45($f50_woff)
                 $f50_wf = Cast f64x1 $f50_wnano
                 $f50_w = Mul f64x1 $f50_wf $f50_inv1e9
-                %pos = Call 39(J_FB_MID.off, J_FB_MID.len, %pos)
+                %pos = Call 46(J_FB_MID.off, J_FB_MID.len, %pos)
                 %pos = Call http_wire::tx_append_i64($f50_fmid, %pos)
-                %pos = Call 39(J_FB_W.off, J_FB_W.len, %pos)
+                %pos = Call 46(J_FB_W.off, J_FB_W.len, %pos)
                 %pos = Call http_wire::tx_append_f64($f50_w, %pos)
-                %pos = Call 39(J_RBRACE.off, J_RBRACE.len, %pos)
+                %pos = Call 46(J_RBRACE.off, J_RBRACE.len, %pos)
                 %i = Add %i 1
                 Br 0
               End
             End
-            %pos = Call 39(J_ING_END.off, J_ING_END.len, %pos)
+            %pos = Call 46(J_ING_END.off, J_ING_END.len, %pos)
             $f50_fblen = Sub %pos TX_BODY_OFF
             $f50_ffin = Call http_wire::finalize_json_status(200, $f50_fblen, %ka)
             $f50_ffbad = CmpLt $f50_ffin 0
@@ -3231,21 +3700,21 @@ Block
               %http_st = 500
               Call http_wire::write_error(500, 5)
             Else
-              $f50_vmid = Call 38(40)
-              $f50_vulen = Call 37(48)
+              $f50_vmid = Call 45(40)
+              $f50_vulen = Call 44(48)
               $f50_vneed = Add 12 $f50_vulen
               $f50_voob = CmpGt $f50_vneed %out_len
               If $f50_voob
                 %http_st = 500
                 Call http_wire::write_error(500, 5)
               Else
-                %pos = Call 39(J_INV_PRE.off, J_INV_PRE.len, %pos)
-                %pos = Call 40(%cbase, %elen, %pos)
-                %pos = Call 39(J_INV_MID.off, J_INV_MID.len, %pos)
+                %pos = Call 46(J_INV_PRE.off, J_INV_PRE.len, %pos)
+                %pos = Call 47(%tbase, %elen, %pos)
+                %pos = Call 46(J_INV_MID.off, J_INV_MID.len, %pos)
                 %pos = Call http_wire::tx_append_i64($f50_vmid, %pos)
-                %pos = Call 39(J_INV_VU.off, J_INV_VU.len, %pos)
-                %pos = Call 41(52, $f50_vulen, %pos)
-                %pos = Call 39(J_END_Q.off, J_END_Q.len, %pos)
+                %pos = Call 46(J_INV_VU.off, J_INV_VU.len, %pos)
+                %pos = Call 48(52, $f50_vulen, %pos)
+                %pos = Call 46(J_END_Q.off, J_END_Q.len, %pos)
                 $f50_vblen = Sub %pos TX_BODY_OFF
                 $f50_vfin = Call http_wire::finalize_json_status(200, $f50_vblen, %ka)
                 $f50_vfbad = CmpLt $f50_vfin 0
@@ -3263,56 +3732,21 @@ Block
       End
     End
 
-    %wrc = Call 43(%io_ep, %cfd)
-    $f50_wok = CmpEq %wrc 0
-    $f50_ka1 = CmpEq %ka 1
-    $f50_okst = CmpLt %http_st 400
-    $f50_k0 = MaskAnd $f50_wok $f50_ka1
-    $f50_keep = MaskAnd $f50_k0 $f50_okst
-    If $f50_keep
-      $f50_now = SysClockGettime CLOCK_MONOTONIC
-      $f50_m1 = Add %mbase 1
-      $f50_m2 = Add %mbase 2
-      $f50_m4 = Add %mbase 4
-      $f50_m5 = Add %mbase 5
-      $f50_m7 = Add %mbase 7
-      RegionStore i64x1 3 $f50_m1 STATE_READING
-      RegionStore i64x1 3 $f50_m2 0
-      RegionStore i64x1 3 $f50_m4 0
-      RegionStore i64x1 3 $f50_m5 $f50_now
-      RegionStore i64x1 3 $f50_m7 0
-      $f50_aev = ConstI64 EPOLLIN
-      $f50_atok = LocalGet 12
-      $f50_aep = LocalGet 0
-      $f50_aop = ConstI64 EPOLL_CTL_ADD
-      $f50_afd = LocalGet 12
-      CallArg $f50_aev $f50_atok
-      $f50_arc = SysEpollCtl $f50_aep $f50_aop $f50_afd
-      $f50_afail = CmpLt $f50_arc 0
-      If $f50_afail
-        SysClose %cfd
-        RegionStore i64x1 3 %mbase 0
-        RegionStore i64x1 3 $f50_m1 STATE_FREE
-      End
-    Else
-      SysClose %cfd
-      $f50_c1 = Add %mbase 1
-      $f50_c2 = Add %mbase 2
-      $f50_c4 = Add %mbase 4
-      RegionStore i64x1 3 %mbase 0
-      RegionStore i64x1 3 $f50_c1 STATE_FREE
-      RegionStore i64x1 3 $f50_c2 0
-      RegionStore i64x1 3 $f50_c4 0
+    %wrc = Call 50(%io_ep, %cfd)
+    %has_more = Call 71(%epfd, %found, %http_st, %wrc)
+    $f50_hm = CmpEq %has_more 1
+    If $f50_hm
+      %next_req_id = Call 70(%epfd, %io_ep, %found, %next_req_id)
     End
     Br 0
   End
 End
-End 0
+End %next_req_id
 
-# Func 51: handle_conn_readable(epfd, io_ep, slot, next_req_id) -> updated next_req_id
-# Strictly non-blocking per-fd read: accumulates bytes into srv.conn_rx[slot*524288..]
-# and returns to the epoll loop immediately on EAGAIN without stalling other clients.
-Func 51
+# Func 58: handle_conn_readable(epfd, io_ep, slot, next_req_id) -> updated next_req_id
+# Strictly non-blocking per-fd read: accumulates bytes into srv.conn_rx[slot*524288..+523264)
+# and delegates request parsing/pipelining to Func 70.
+Func 58
 local %epfd = 0
 local %io_ep = 1
 local %slot = 2
@@ -3322,16 +3756,7 @@ local %cbase = 5
 local %cfd = 6
 local %rx_len = 7
 local %n = 8
-local %st = 9
-local %i = 10
-local %route = 11
-local %ka = 12
-local %eoff = 13
-local %elen = 14
-local %resp_len = 15
-local %wrc = 16
-local %queued = 17
-local %now = 18
+local %now = 9
 
 %mbase = Mul %slot CONN_META_STRIDE
 %cbase = Mul %slot CONN_RX_STRIDE
@@ -3339,22 +3764,22 @@ local %now = 18
 $f51_p1 = Add %mbase 1
 $f51_p2 = Add %mbase 2
 $f51_p5 = Add %mbase 5
-$f51_state = RegionLoad i64x1 3 $f51_p1
-$f51_is_rd = CmpEq $f51_state STATE_READING
-$f51_not_rd = MaskNot $f51_is_rd
-If $f51_not_rd
-  Return %next_req_id
-End
-%rx_len = RegionLoad i64x1 3 $f51_p2
 
 Block
   Loop
-    $f51_cap = Sub MAX_REQ_BYTES %rx_len
+    $f51_state = RegionLoad i64x1 3 $f51_p1
+    $f51_is_rd = CmpEq $f51_state STATE_READING
+    $f51_not_rd = MaskNot $f51_is_rd
+    If $f51_not_rd
+      Return %next_req_id
+    End
+    %rx_len = RegionLoad i64x1 3 $f51_p2
+    $f51_cap = Sub MAX_CONN_DATA %rx_len
     $f51_full = CmpLt $f51_cap 1
     If $f51_full
       Call http_wire::write_error(413, 0)
-      Call 43(%io_ep, %cfd)
-      Call 44(%epfd, %slot)
+      Call 50(%io_ep, %cfd)
+      Call 51(%epfd, %slot)
       Return %next_req_id
     End
 
@@ -3371,145 +3796,11 @@ Block
       %rx_len = Add %rx_len %n
       RegionStore i64x1 3 $f51_p2 %rx_len
       RegionStore i64x1 3 $f51_p5 %now
-
-      # Copy accumulated bytes into srv.rx[0..rx_len] and parse
-      %i = 0
-      Block
-        Loop
-          $f51_lt = CmpLt %i %rx_len
-          $f51_dn = MaskNot $f51_lt
-          BrIf $f51_dn 1
-          $f51_cp = Add %cbase %i
-          $f51_b = RegionLoad u8x1 2 $f51_cp
-          RegionStore u8x1 4 %i $f51_b
-          %i = Add %i 1
-          Br 0
-        End
-      End
-
-      %st = Call http_wire::parse_request(%rx_len)
-      $f51_inc = CmpEq %st -1
-      If $f51_inc
-        $f51_at_max = CmpEq %rx_len MAX_REQ_BYTES
-        If $f51_at_max
-          Call http_wire::write_error(413, 0)
-          Call 43(%io_ep, %cfd)
-          Call 44(%epfd, %slot)
-          Return %next_req_id
-        End
-        Br 2
-      End
-
-      # Complete request or parse error
-      $f51_pok = CmpEq %st 0
-      $f51_perr = MaskNot $f51_pok
-      If $f51_perr
-        Call http_wire::write_error(%st, 0)
-        Call 43(%io_ep, %cfd)
-        Call 44(%epfd, %slot)
-        Return %next_req_id
-      End
-
-      %route = RegionLoad i64x1 6 META_ROUTE
-      %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
-      %queued = 0
-
-      $f51_r1 = CmpEq %route ROUTE_HEALTH
-      If $f51_r1
-        Call http_wire::write_health(%ka)
-      Else
-        $f51_r2 = CmpEq %route ROUTE_CONTEXT
-        If $f51_r2
-          %eoff = RegionLoad i64x1 6 META_ENTITY_OFF
-          %elen = RegionLoad i64x1 6 META_ENTITY_LEN
-          %i = 0
-          Block
-            Loop
-              $f51_ltc = CmpLt %i %elen
-              $f51_dnc = MaskNot $f51_ltc
-              BrIf $f51_dnc 1
-              $f51_rp = Add %eoff %i
-              $f51_bc = RegionLoad u8x1 4 $f51_rp
-              $f51_dp = Add OFF_ENT %i
-              RegionStore u8x1 11 $f51_dp $f51_bc
-              %i = Add %i 1
-              Br 0
-            End
-          End
-          %resp_len = Call nep_repo::get_context_bundle(%elen)
-          $f51_dberr = CmpLt %resp_len 0
-          If $f51_dberr
-            Call http_wire::write_error(500, 5)
-          Else
-            $f51_fin = Call http_wire::finalize_json_ok(%resp_len, %ka)
-            $f51_fbad = CmpLt $f51_fin 0
-            If $f51_fbad
-              Call http_wire::write_error(500, 6)
-            End
-          End
-        Else
-          $f51_r3 = CmpEq %route ROUTE_RECALL
-          If $f51_r3
-            Call 46()
-          Else
-            $f51_r4 = CmpEq %route ROUTE_INGEST
-            If $f51_r4
-              %next_req_id = Add %next_req_id 1
-              %queued = Call 47(%slot, %next_req_id)
-            Else
-              $f51_r5 = CmpEq %route ROUTE_FEEDBACK
-              If $f51_r5
-                %next_req_id = Add %next_req_id 1
-                %queued = Call 48(%slot, %next_req_id)
-              Else
-                $f51_r6 = CmpEq %route ROUTE_INVALIDATE
-                If $f51_r6
-                  %next_req_id = Add %next_req_id 1
-                  %queued = Call 49(%slot, %next_req_id)
-                Else
-                  Call http_wire::write_error(404, 0)
-                End
-              End
-            End
-          End
-        End
-      End
-
-      # Async write enqueued: detach cfd from epoll until writer responds
-      $f51_is_q = CmpEq %queued 1
-      If $f51_is_q
-        $f51_z0 = ConstI64 0
-        $f51_dep = LocalGet 0
-        $f51_dop = ConstI64 EPOLL_CTL_DEL
-        $f51_dfd = LocalGet 6
-        CallArg $f51_z0 $f51_z0
-        SysEpollCtl $f51_dep $f51_dop $f51_dfd
-        Return %next_req_id
-      End
-
-      # Synchronous response ready in srv.tx
-      %wrc = Call 43(%io_ep, %cfd)
-      $f51_wbad = CmpLt %wrc 0
-      If $f51_wbad
-        Call 44(%epfd, %slot)
-        Return %next_req_id
-      End
-      $f51_ka_now = RegionLoad i64x1 6 META_KEEP_ALIVE
-      $f51_keep = CmpEq $f51_ka_now 1
-      If $f51_keep
-        %now = SysClockGettime CLOCK_MONOTONIC
-        $f51_p7_r = Add %mbase 7
-        RegionStore i64x1 3 $f51_p2 0
-        RegionStore i64x1 3 $f51_p5 %now
-        RegionStore i64x1 3 $f51_p7_r 0
-        Return %next_req_id
-      End
-      Call 44(%epfd, %slot)
-      Return %next_req_id
+      %next_req_id = Call 70(%epfd, %io_ep, %slot, %next_req_id)
     Else
       $f51_eof = CmpEq %n 0
       If $f51_eof
-        Call 44(%epfd, %slot)
+        Call 51(%epfd, %slot)
         Return %next_req_id
       End
       $f51_ei = CmpEq %n ERR_EINTR
@@ -3518,10 +3809,9 @@ Block
       End
       $f51_eag = CmpEq %n ERR_EAGAIN
       If $f51_eag
-        # Return immediately to main epoll loop without stalling other fds
         Return %next_req_id
       End
-      Call 44(%epfd, %slot)
+      Call 51(%epfd, %slot)
       Return %next_req_id
     End
     Br 0
@@ -3529,27 +3819,1344 @@ Block
 End
 End %next_req_id
 
-# Func 52: nep_server::serve(ipv4_packed, port, writer_evfd) -> negative errno on setup failure
+# Func 59: load_i64_ext(off) -> i64 LE from ext.buf (slot 27)
+Func 59
+local %off = 0
+local %i = 1
+local %acc = 2
+%acc = 0
+%i = 0
+Block
+  Loop
+    $f59_lt = CmpLt %i 8
+    $f59_dn = MaskNot $f59_lt
+    BrIf $f59_dn 1
+    $f59_p = Add %off %i
+    $f59_b = RegionLoad u8x1 27 $f59_p
+    $f59_v = Cast $f59_b
+    $f59_sh = Mul %i 8
+    $f59_sv = Shl $f59_v $f59_sh
+    %acc = BitOr %acc $f59_sv
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %acc
+
+# Func 60: deb_load_i64(off) -> i64 LE from srv.deb_pkt (slot 30)
+Func 60
+local %off = 0
+local %i = 1
+local %acc = 2
+%acc = 0
+%i = 0
+Block
+  Loop
+    $f60_lt = CmpLt %i 8
+    $f60_dn = MaskNot $f60_lt
+    BrIf $f60_dn 1
+    $f60_p = Add %off %i
+    $f60_b = RegionLoad u8x1 30 $f60_p
+    $f60_v = Cast $f60_b
+    $f60_sh = Mul %i 8
+    $f60_sv = Shl $f60_v $f60_sh
+    %acc = BitOr %acc $f60_sv
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %acc
+
+# Func 61: deb_put_i64(off, val) -> 0 into srv.deb_pkt (slot 30)
+Func 61
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f61_lt = CmpLt %i 8
+    $f61_dn = MaskNot $f61_lt
+    BrIf $f61_dn 1
+    $f61_sh = Mul %i 8
+    $f61_v = ShrU %val $f61_sh
+    $f61_b = BitAnd $f61_v 255
+    $f61_bu = Cast u8x1 $f61_b
+    $f61_p = Add %off %i
+    RegionStore u8x1 30 $f61_p $f61_bu
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 62: deb_put_u16(off, val) -> 0 into srv.deb_pkt (slot 30)
+Func 62
+local %off = 0
+local %val = 1
+$f62_lo = BitAnd %val 255
+$f62_hi0 = ShrU %val 8
+$f62_hi = BitAnd $f62_hi0 255
+$f62_b0 = Cast u8x1 $f62_lo
+$f62_b1 = Cast u8x1 $f62_hi
+$f62_p1 = Add %off 1
+RegionStore u8x1 30 %off $f62_b0
+RegionStore u8x1 30 $f62_p1 $f62_b1
+End 0
+
+# Func 63: deb_put_u32(off, val) -> 0 into srv.deb_pkt (slot 30)
+Func 63
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f63_lt = CmpLt %i 4
+    $f63_dn = MaskNot $f63_lt
+    BrIf $f63_dn 1
+    $f63_sh = Mul %i 8
+    $f63_v = ShrU %val $f63_sh
+    $f63_b = BitAnd $f63_v 255
+    $f63_bu = Cast u8x1 $f63_b
+    $f63_p = Add %off %i
+    RegionStore u8x1 30 $f63_p $f63_bu
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 64: slot_tail_put_i64(slot, rel_off, val) -> 0 in srv.conn_rx[slot*524288 + TAIL_OFF + rel_off]
+Func 64
+local %slot = 0
+local %rel = 1
+local %val = 2
+local %base = 3
+local %i = 4
+$f64_cb = Mul %slot CONN_RX_STRIDE
+$f64_tb = Add $f64_cb TAIL_OFF
+%base = Add $f64_tb %rel
+%i = 0
+Block
+  Loop
+    $f64_lt = CmpLt %i 8
+    $f64_dn = MaskNot $f64_lt
+    BrIf $f64_dn 1
+    $f64_sh = Mul %i 8
+    $f64_v = ShrU %val $f64_sh
+    $f64_b = BitAnd $f64_v 255
+    $f64_bu = Cast u8x1 $f64_b
+    $f64_p = Add %base %i
+    RegionStore u8x1 2 $f64_p $f64_bu
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 65: slot_tail_get_i64(slot, rel_off) -> i64 LE from srv.conn_rx[slot*524288 + TAIL_OFF + rel_off]
+Func 65
+local %slot = 0
+local %rel = 1
+local %base = 2
+local %i = 3
+local %acc = 4
+$f65_cb = Mul %slot CONN_RX_STRIDE
+$f65_tb = Add $f65_cb TAIL_OFF
+%base = Add $f65_tb %rel
+%acc = 0
+%i = 0
+Block
+  Loop
+    $f65_lt = CmpLt %i 8
+    $f65_dn = MaskNot $f65_lt
+    BrIf $f65_dn 1
+    $f65_p = Add %base %i
+    $f65_b = RegionLoad u8x1 2 $f65_p
+    $f65_v = Cast $f65_b
+    $f65_sh = Mul %i 8
+    $f65_sv = Shl $f65_v $f65_sh
+    %acc = BitOr %acc $f65_sv
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %acc
+
+# Func 66: resolve_tenant_id(has_json) -> tid_len (0..64) in nep.tp_buf[TP_TID_OFF..] | -1 on 400 error
+Func 66
+local %has_json = 0
+local %hlen = 1
+local %tid_len = 2
+local %jlen = 3
+local %knode = 4
+local %i = 5
+local %tmode = 6
+
+%hlen = RegionLoad i64x1 6 META_TENANT_LEN
+%tid_len = 0
+
+$f66_heq0 = CmpEq %hlen 0
+$f66_hgt = CmpGt %hlen MAX_TID_LEN
+$f66_hbad = MaskOr $f66_heq0 $f66_hgt
+If $f66_hbad
+  Call http_wire::write_error(400, 17)
+  Return -1
+End
+
+$f66_has_h = CmpGt %hlen 0
+If $f66_has_h
+  %i = 0
+  Block
+    Loop
+      $f66_lt1 = CmpLt %i %hlen
+      $f66_dn1 = MaskNot $f66_lt1
+      BrIf $f66_dn1 1
+      $f66_sp1 = Add TENANT_DST_OFF %i
+      $f66_b1 = RegionLoad u8x1 4 $f66_sp1
+      RegionStore u8x1 16 %i $f66_b1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f66_v1 = Call nep_codec::validate_tenant_id(0, %hlen)
+  $f66_ok1 = CmpEq $f66_v1 1
+  $f66_bad1 = MaskNot $f66_ok1
+  If $f66_bad1
+    Call http_wire::write_error(400, 17)
+    Return -1
+  End
+  %i = 0
+  Block
+    Loop
+      $f66_lt2 = CmpLt %i %hlen
+      $f66_dn2 = MaskNot $f66_lt2
+      BrIf $f66_dn2 1
+      $f66_b2 = RegionLoad u8x1 16 %i
+      $f66_dp2 = Add TP_TID_OFF %i
+      RegionStore u8x1 29 $f66_dp2 $f66_b2
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %tid_len = %hlen
+End
+
+$f66_chk_j = CmpEq %has_json 1
+If $f66_chk_j
+  Call 33(K_TENANT_ID.off, K_TENANT_ID.len)
+  %knode = Call json::obj_find_key(0, 0, K_TENANT_ID.len)
+  $f66_no_k = CmpLt %knode 0
+  $f66_has_k = MaskNot $f66_no_k
+  If $f66_has_k
+    $f66_kk = Call json::node_kind(%knode)
+    $f66_kn = CmpEq $f66_kk KIND_NULL
+    $f66_kne = MaskNot $f66_kn
+    If $f66_kne
+      $f66_ks = CmpEq $f66_kk KIND_STRING
+      $f66_nks = MaskNot $f66_ks
+      If $f66_nks
+        Call http_wire::write_error(400, 17)
+        Return -1
+      End
+      %jlen = Call json::unescape_str(%knode, 0)
+      $f66_jl0 = CmpLt %jlen 1
+      $f66_jl1 = CmpGt %jlen MAX_TID_LEN
+      $f66_jlb = MaskOr $f66_jl0 $f66_jl1
+      If $f66_jlb
+        Call http_wire::write_error(400, 17)
+        Return -1
+      End
+      %i = 0
+      Block
+        Loop
+          $f66_lt3 = CmpLt %i %jlen
+          $f66_dn3 = MaskNot $f66_lt3
+          BrIf $f66_dn3 1
+          $f66_b3 = RegionLoad u8x1 10 %i
+          RegionStore u8x1 16 %i $f66_b3
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      $f66_v2 = Call nep_codec::validate_tenant_id(0, %jlen)
+      $f66_ok2 = CmpEq $f66_v2 1
+      $f66_bad2 = MaskNot $f66_ok2
+      If $f66_bad2
+        Call http_wire::write_error(400, 17)
+        Return -1
+      End
+      $f66_had_h = CmpGt %tid_len 0
+      If $f66_had_h
+        $f66_leq = CmpEq %jlen %tid_len
+        $f66_lne = MaskNot $f66_leq
+        If $f66_lne
+          Call http_wire::write_error(400, 17)
+          Return -1
+        End
+        %i = 0
+        Block
+          Loop
+            $f66_lt4 = CmpLt %i %jlen
+            $f66_dn4 = MaskNot $f66_lt4
+            BrIf $f66_dn4 1
+            $f66_ba = RegionLoad u8x1 16 %i
+            $f66_tp4 = Add TP_TID_OFF %i
+            $f66_bb = RegionLoad u8x1 29 $f66_tp4
+            $f66_ia = Cast $f66_ba
+            $f66_ib = Cast $f66_bb
+            $f66_beq = CmpEq $f66_ia $f66_ib
+            $f66_bne = MaskNot $f66_beq
+            If $f66_bne
+              Call http_wire::write_error(400, 17)
+              Return -1
+            End
+            %i = Add %i 1
+            Br 0
+          End
+        End
+      Else
+        %i = 0
+        Block
+          Loop
+            $f66_lt5 = CmpLt %i %jlen
+            $f66_dn5 = MaskNot $f66_lt5
+            BrIf $f66_dn5 1
+            $f66_b5 = RegionLoad u8x1 16 %i
+            $f66_dp5 = Add TP_TID_OFF %i
+            RegionStore u8x1 29 $f66_dp5 $f66_b5
+            %i = Add %i 1
+            Br 0
+          End
+        End
+        %tid_len = %jlen
+      End
+    End
+  End
+End
+
+$f66_is0 = CmpEq %tid_len 0
+If $f66_is0
+  %tmode = Call 59(CFG_TEN_MODE)
+  $f66_mt = CmpEq %tmode 1
+  If $f66_mt
+    %i = 0
+    Block
+      Loop
+        $f66_lt6 = CmpLt %i V_DEFAULT.len
+        $f66_dn6 = MaskNot $f66_lt6
+        BrIf $f66_dn6 1
+        $f66_sp6 = Add V_DEFAULT.off %i
+        $f66_b6 = ConstDataLoad u8x1 0 $f66_sp6
+        $f66_dp6 = Add TP_TID_OFF %i
+        RegionStore u8x1 29 $f66_dp6 $f66_b6
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %tid_len = V_DEFAULT.len
+  End
+End
+End %tid_len
+
+# Func 67: write_writer_hdr(op, req_id, plen, tid_len) -> 0
+# Writes 96B header into srv.writer_pkt[0..96) with tenant_id from nep.tp_buf[TP_TID_OFF..].
+Func 67
+local %op = 0
+local %req_id = 1
+local %plen = 2
+local %tid_len = 3
+local %i = 4
+$f67_z = Cast u8x1 0
+%i = 0
+Block
+  Loop
+    $f67_lt0 = CmpLt %i REQ_HDR_LEN
+    $f67_dn0 = MaskNot $f67_lt0
+    BrIf $f67_dn0 1
+    RegionStore u8x1 25 %i $f67_z
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f67_opb = Cast u8x1 %op
+RegionStore u8x1 25 0 $f67_opb
+Call 38(2, %tid_len)
+Call 40(8, %req_id)
+Call 40(16, %plen)
+%i = 0
+Block
+  Loop
+    $f67_lt1 = CmpLt %i %tid_len
+    $f67_dn1 = MaskNot $f67_lt1
+    BrIf $f67_dn1 1
+    $f67_sp = Add TP_TID_OFF %i
+    $f67_b = RegionLoad u8x1 29 $f67_sp
+    $f67_dp = Add REQ_TID_OFF %i
+    RegionStore u8x1 25 $f67_dp $f67_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 68: dispatch_flush(slot, req_id) -> 1 if queued WAIT_DEB_FLUSH, 0 if sync error in srv.tx
+Func 68
+local %slot = 0
+local %req_id = 1
+local %ka = 2
+local %mbase = 3
+local %blen = 4
+local %has_json = 5
+local %tid_len = 6
+local %knode = 7
+local %olen = 8
+local %i = 9
+local %erc = 10
+
+%ka = RegionLoad i64x1 6 META_KEEP_ALIVE
+%mbase = Mul %slot CONN_META_STRIDE
+%blen = RegionLoad i64x1 6 META_BODY_LEN
+%has_json = 0
+$f68_hb = CmpGt %blen 0
+If $f68_hb
+  $f68_pok = Call 52()
+  $f68_pbad = CmpLt $f68_pok 0
+  If $f68_pbad
+    Return 0
+  End
+  %has_json = 1
+End
+
+%tid_len = Call 66(%has_json)
+$f68_tbad = CmpLt %tid_len 0
+If $f68_tbad
+  Return 0
+End
+
+$f68_tot_req = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+Call 64(%slot, TAIL_TOT_REQ, $f68_tot_req)
+Call 64(%slot, TAIL_FLAGS, 0)
+
+# Zero 608B DEB_OP_FLUSH packet in srv.deb_pkt[0..608)
+$f68_z = Cast u8x1 0
+%i = 0
+Block
+  Loop
+    $f68_lt0 = CmpLt %i 608
+    $f68_dn0 = MaskNot $f68_lt0
+    BrIf $f68_dn0 1
+    RegionStore u8x1 30 %i $f68_z
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f68_op3 = Cast u8x1 DEB_OP_FLUSH
+RegionStore u8x1 30 0 $f68_op3
+Call 61(8, %req_id)
+Call 62(26, %tid_len)
+%i = 0
+Block
+  Loop
+    $f68_lt1 = CmpLt %i %tid_len
+    $f68_dn1 = MaskNot $f68_lt1
+    BrIf $f68_dn1 1
+    $f68_sp1 = Add TP_TID_OFF %i
+    $f68_b1 = RegionLoad u8x1 29 $f68_sp1
+    $f68_dp1 = Add 28 %i
+    RegionStore u8x1 30 $f68_dp1 $f68_b1
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f68_isj = CmpEq %has_json 1
+If $f68_isj
+  # Optional entity_id filter
+  Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
+  %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
+  $f68_he0 = CmpLt %knode 0
+  $f68_he1 = MaskNot $f68_he0
+  If $f68_he1
+    $f68_ek = Call json::node_kind(%knode)
+    $f68_en = CmpEq $f68_ek KIND_NULL
+    $f68_ene = MaskNot $f68_en
+    If $f68_ene
+      $f68_es = CmpEq $f68_ek KIND_STRING
+      $f68_nes = MaskNot $f68_es
+      If $f68_nes
+        Call http_wire::write_error(400, 2)
+        Return 0
+      End
+      %olen = Call json::unescape_str(%knode, 0)
+      $f68_el0 = CmpLt %olen 1
+      $f68_el1 = CmpGt %olen MAX_ENTITY_LEN
+      $f68_elb = MaskOr $f68_el0 $f68_el1
+      If $f68_elb
+        Call http_wire::write_error(400, 2)
+        Return 0
+      End
+      Call 62(92, %olen)
+      %i = 0
+      Block
+        Loop
+          $f68_lt2 = CmpLt %i %olen
+          $f68_dn2 = MaskNot $f68_lt2
+          BrIf $f68_dn2 1
+          $f68_b2 = RegionLoad u8x1 10 %i
+          $f68_dp2 = Add 94 %i
+          RegionStore u8x1 30 $f68_dp2 $f68_b2
+          %i = Add %i 1
+          Br 0
+        End
+      End
+    End
+  End
+
+  # Optional session_id filter
+  Call 33(K_SESSION_ID.off, K_SESSION_ID.len)
+  %knode = Call json::obj_find_key(0, 0, K_SESSION_ID.len)
+  $f68_hs0 = CmpLt %knode 0
+  $f68_hs1 = MaskNot $f68_hs0
+  If $f68_hs1
+    $f68_sk = Call json::node_kind(%knode)
+    $f68_sn = CmpEq $f68_sk KIND_NULL
+    $f68_sne = MaskNot $f68_sn
+    If $f68_sne
+      $f68_ss = CmpEq $f68_sk KIND_STRING
+      $f68_nss = MaskNot $f68_ss
+      If $f68_nss
+        Call http_wire::write_error(400, 0)
+        Return 0
+      End
+      %olen = Call json::unescape_str(%knode, 0)
+      $f68_sl0 = CmpLt %olen 1
+      $f68_sl1 = CmpGt %olen MAX_SESSION_LEN
+      $f68_slb = MaskOr $f68_sl0 $f68_sl1
+      If $f68_slb
+        Call http_wire::write_error(400, 0)
+        Return 0
+      End
+      Call 62(350, %olen)
+      %i = 0
+      Block
+        Loop
+          $f68_lt3 = CmpLt %i %olen
+          $f68_dn3 = MaskNot $f68_lt3
+          BrIf $f68_dn3 1
+          $f68_b3 = RegionLoad u8x1 10 %i
+          $f68_dp3 = Add 352 %i
+          RegionStore u8x1 30 $f68_dp3 $f68_b3
+          %i = Add %i 1
+          Br 0
+        End
+      End
+    End
+  End
+End
+
+%erc = Call debounce::try_enqueue(608)
+$f68_ok = CmpEq %erc 0
+If $f68_ok
+  $f68_m1 = Add %mbase 1
+  $f68_m3 = Add %mbase 3
+  $f68_m4 = Add %mbase 4
+  $f68_m6 = Add %mbase 6
+  $f68_m7 = Add %mbase 7
+  RegionStore i64x1 3 $f68_m1 STATE_WAIT_DEB_FLUSH
+  RegionStore i64x1 3 $f68_m3 %ka
+  RegionStore i64x1 3 $f68_m4 %req_id
+  RegionStore i64x1 3 $f68_m6 0
+  RegionStore i64x1 3 $f68_m7 0
+  Return 1
+End
+$f68_full = CmpEq %erc ERR_EAGAIN
+If $f68_full
+  Call http_wire::write_error(503, 18)
+  Return 0
+End
+Call http_wire::write_error(500, 5)
+End 0
+
+# Func 69: enqueue_auto_embed_facts(slot, cnt) -> 0
+# Best-effort dispatches DEB_OP_EMBED_MEM for each newly ingested fact without explicit embedding.
+Func 69
+local %slot = 0
+local %cnt = 1
+local %cbase = 2
+local %tbase = 3
+local %mbase = 4
+local %elen = 5
+local %tid_len = 6
+local %boff = 7
+local %blen = 8
+local %i = 9
+local %n = 10
+local %knode = 11
+local %n_facts = 12
+local %fi = 13
+local %fnode = 14
+local %enode = 15
+local %skip = 16
+local %olen = 17
+local %mid = 18
+
+%cbase = Mul %slot CONN_RX_STRIDE
+%tbase = Add %cbase TAIL_OFF
+%mbase = Mul %slot CONN_META_STRIDE
+$f69_m7 = Add %mbase 7
+%elen = RegionLoad i64x1 3 $f69_m7
+%tid_len = Call 65(%slot, TAIL_TID_LEN)
+%boff = Call 65(%slot, TAIL_BODY_OFF)
+%blen = Call 65(%slot, TAIL_BODY_LEN)
+
+$f69_b0 = CmpLt %blen 2
+$f69_b1 = CmpLt %elen 1
+$f69_b2 = CmpGt %elen MAX_ENTITY_LEN
+$f69_b3 = CmpLt %tid_len 0
+$f69_b4 = CmpGt %tid_len MAX_TID_LEN
+$f69_ba = MaskOr $f69_b0 $f69_b1
+$f69_bb = MaskOr $f69_b2 $f69_b3
+$f69_bc = MaskOr $f69_ba $f69_bb
+$f69_bd = MaskOr $f69_bc $f69_b4
+If $f69_bd
+  Return 0
+End
+$f69_bend = Add %boff %blen
+$f69_boob = CmpGt $f69_bend MAX_CONN_DATA
+If $f69_boob
+  Return 0
+End
+
+$f69_jlen = RegionLen 7
+$f69_jsm = CmpLt $f69_jlen %blen
+If $f69_jsm
+  $f69_jd = Sub %blen $f69_jlen
+  RegionGrow 7 $f69_jd
+End
+%i = 0
+Block
+  Loop
+    $f69_lt0 = CmpLt %i %blen
+    $f69_dn0 = MaskNot $f69_lt0
+    BrIf $f69_dn0 1
+    $f69_sp0 = Add %cbase %boff
+    $f69_sp1 = Add $f69_sp0 %i
+    $f69_b0x = RegionLoad u8x1 2 $f69_sp1
+    RegionStore u8x1 7 %i $f69_b0x
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%n = Call json::parse(%blen)
+$f69_pbad = CmpLt %n 1
+If $f69_pbad
+  Return 0
+End
+Call 33(K_FACTS.off, K_FACTS.len)
+%knode = Call json::obj_find_key(0, 0, K_FACTS.len)
+$f69_nof = CmpLt %knode 0
+If $f69_nof
+  Return 0
+End
+$f69_fk = Call json::node_kind(%knode)
+$f69_fa = CmpEq $f69_fk KIND_ARRAY
+$f69_nfa = MaskNot $f69_fa
+If $f69_nfa
+  Return 0
+End
+%n_facts = Call json::node_size(%knode)
+$f69_gt = CmpGt %n_facts %cnt
+If $f69_gt
+  %n_facts = %cnt
+End
+
+%fnode = Add %knode 1
+%fi = 0
+Block
+  Loop
+    $f69_flt = CmpLt %fi %n_facts
+    $f69_fdn = MaskNot $f69_flt
+    BrIf $f69_fdn 1
+
+    # Skip fact if explicit non-empty embedding array was provided
+    %skip = 0
+    Call 33(K_EMBEDDING.off, K_EMBEDDING.len)
+    %enode = Call json::obj_find_key(%fnode, 0, K_EMBEDDING.len)
+    $f69_he0 = CmpLt %enode 0
+    $f69_he1 = MaskNot $f69_he0
+    If $f69_he1
+      $f69_ek = Call json::node_kind(%enode)
+      $f69_ea = CmpEq $f69_ek KIND_ARRAY
+      If $f69_ea
+        $f69_esz = Call json::node_size(%enode)
+        $f69_ege1 = CmpGt $f69_esz 0
+        If $f69_ege1
+          %skip = 1
+        End
+      End
+    End
+
+    $f69_do = CmpEq %skip 0
+    If $f69_do
+      Call 33(K_FACT_TEXT.off, K_FACT_TEXT.len)
+      %enode = Call json::obj_find_key(%fnode, 0, K_FACT_TEXT.len)
+      $f69_ht0 = CmpLt %enode 0
+      $f69_ht1 = MaskNot $f69_ht0
+      If $f69_ht1
+        %olen = Call json::unescape_str(%enode, 0)
+        $f69_ol0 = CmpGt %olen 0
+        $f69_ol1 = CmpGt %olen MAX_EMBED_TEXT
+        $f69_ol1n = MaskNot $f69_ol1
+        $f69_olok = MaskAnd $f69_ol0 $f69_ol1n
+        If $f69_olok
+          $f69_fi8 = Mul %fi 8
+          $f69_moff = Add 64 $f69_fi8
+          %mid = Call 45($f69_moff)
+          $f69_mok = CmpGt %mid 0
+          If $f69_mok
+            # Zero 354B DEB_OP_EMBED_MEM header
+            $f69_z = Cast u8x1 0
+            %i = 0
+            Block
+              Loop
+                $f69_zlt = CmpLt %i EMBED_HDR_LEN
+                $f69_zdn = MaskNot $f69_zlt
+                BrIf $f69_zdn 1
+                RegionStore u8x1 30 %i $f69_z
+                %i = Add %i 1
+                Br 0
+              End
+            End
+            $f69_op4 = Cast u8x1 DEB_OP_EMBED_MEM
+            RegionStore u8x1 30 0 $f69_op4
+            Call 61(8, %mid)
+            Call 62(26, %tid_len)
+            %i = 0
+            Block
+              Loop
+                $f69_tlt = CmpLt %i %tid_len
+                $f69_tdn = MaskNot $f69_tlt
+                BrIf $f69_tdn 1
+                $f69_tp0 = Add %tbase TAIL_TID
+                $f69_tp1 = Add $f69_tp0 %i
+                $f69_tb = RegionLoad u8x1 2 $f69_tp1
+                $f69_tdp = Add 28 %i
+                RegionStore u8x1 30 $f69_tdp $f69_tb
+                %i = Add %i 1
+                Br 0
+              End
+            End
+            Call 62(92, %elen)
+            %i = 0
+            Block
+              Loop
+                $f69_elt = CmpLt %i %elen
+                $f69_edn = MaskNot $f69_elt
+                BrIf $f69_edn 1
+                $f69_ep1 = Add %tbase %i
+                $f69_eb = RegionLoad u8x1 2 $f69_ep1
+                $f69_edp = Add 94 %i
+                RegionStore u8x1 30 $f69_edp $f69_eb
+                %i = Add %i 1
+                Br 0
+              End
+            End
+            Call 63(350, %olen)
+            %i = 0
+            Block
+              Loop
+                $f69_xlt = CmpLt %i %olen
+                $f69_xdn = MaskNot $f69_xlt
+                BrIf $f69_xdn 1
+                $f69_xb = RegionLoad u8x1 10 %i
+                $f69_xdp = Add EMBED_HDR_LEN %i
+                RegionStore u8x1 30 $f69_xdp $f69_xb
+                %i = Add %i 1
+                Br 0
+              End
+            End
+            $f69_pktl = Add EMBED_HDR_LEN %olen
+            Call debounce::try_enqueue($f69_pktl)
+          End
+        End
+      End
+    End
+
+    %fnode = Call json::node_next(%fnode)
+    %fi = Add %fi 1
+    Br 0
+  End
+End
+End 0
+
+# Func 70: process_conn_buf(epfd, io_ep, slot, next_req_id) -> updated next_req_id
+# Parses and dispatches all complete HTTP/1.1 requests buffered in srv.conn_rx[slot*524288..]
+# preserving keep-alive pipelined tail bytes (Wave 2 N3).
+Func 70
+local %epfd = 0
+local %io_ep = 1
+local %slot = 2
+local %next_req_id = 3
+local %mbase = 4
+local %cbase = 5
+local %cfd = 6
+local %rx_len = 7
+local %st = 8
+local %i = 9
+local %route = 10
+local %ka = 11
+local %tot_req = 12
+local %eoff = 13
+local %elen = 14
+local %resp_len = 15
+local %wrc = 16
+local %queued = 17
+local %now = 18
+local %rem = 19
+local %tid_len = 20
+local %sr_rc = 21
+
+%mbase = Mul %slot CONN_META_STRIDE
+%cbase = Mul %slot CONN_RX_STRIDE
+%cfd = RegionLoad i64x1 3 %mbase
+$f70_p1 = Add %mbase 1
+$f70_p2 = Add %mbase 2
+$f70_p5 = Add %mbase 5
+$f70_p7 = Add %mbase 7
+
+Block
+  Loop
+    $f70_st_rd = RegionLoad i64x1 3 $f70_p1
+    $f70_is_rd = CmpEq $f70_st_rd STATE_READING
+    $f70_not_rd = MaskNot $f70_is_rd
+    If $f70_not_rd
+      Return %next_req_id
+    End
+
+    %rx_len = RegionLoad i64x1 3 $f70_p2
+    $f70_zlen = CmpLt %rx_len 1
+    If $f70_zlen
+      Return %next_req_id
+    End
+
+    # Copy buffered bytes into srv.rx[0..rx_len) and parse
+    %i = 0
+    Block
+      Loop
+        $f70_lt = CmpLt %i %rx_len
+        $f70_dn = MaskNot $f70_lt
+        BrIf $f70_dn 1
+        $f70_cp = Add %cbase %i
+        $f70_b = RegionLoad u8x1 2 $f70_cp
+        RegionStore u8x1 4 %i $f70_b
+        %i = Add %i 1
+        Br 0
+      End
+    End
+
+    %st = Call http_wire::parse_request(%rx_len)
+    $f70_inc = CmpEq %st -1
+    If $f70_inc
+      $f70_at_max = CmpEq %rx_len MAX_CONN_DATA
+      If $f70_at_max
+        Call http_wire::write_error(413, 0)
+        Call 50(%io_ep, %cfd)
+        Call 51(%epfd, %slot)
+      End
+      Return %next_req_id
+    End
+
+    $f70_pok = CmpEq %st 0
+    $f70_perr = MaskNot $f70_pok
+    If $f70_perr
+      Call http_wire::write_error(%st, 0)
+      Call 50(%io_ep, %cfd)
+      Call 51(%epfd, %slot)
+      Return %next_req_id
+    End
+
+    %route = RegionLoad i64x1 6 META_ROUTE
+    %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
+    %tot_req = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+    %queued = 0
+
+    $f70_r1 = CmpEq %route ROUTE_HEALTH
+    If $f70_r1
+      Call http_wire::write_health(%ka)
+    Else
+      $f70_r2 = CmpEq %route ROUTE_CONTEXT
+      If $f70_r2
+        %tid_len = Call 66(0)
+        $f70_tok = CmpLt %tid_len 0
+        $f70_tv = MaskNot $f70_tok
+        If $f70_tv
+          %sr_rc = Call tenant_pool::select_reader(%tid_len)
+          $f70_srok = CmpEq %sr_rc 0
+          If $f70_srok
+            %eoff = RegionLoad i64x1 6 META_ENTITY_OFF
+            %elen = RegionLoad i64x1 6 META_ENTITY_LEN
+            %i = 0
+            Block
+              Loop
+                $f70_ltc = CmpLt %i %elen
+                $f70_dnc = MaskNot $f70_ltc
+                BrIf $f70_dnc 1
+                $f70_rp = Add %eoff %i
+                $f70_bc = RegionLoad u8x1 4 $f70_rp
+                $f70_dp = Add OFF_ENT %i
+                RegionStore u8x1 11 $f70_dp $f70_bc
+                %i = Add %i 1
+                Br 0
+              End
+            End
+            %resp_len = Call nep_repo::get_context_bundle(%elen)
+            $f70_dberr = CmpLt %resp_len 0
+            If $f70_dberr
+              Call http_wire::write_error(500, 5)
+            Else
+              $f70_fin = Call http_wire::finalize_json_ok(%resp_len, %ka)
+              $f70_fbad = CmpLt $f70_fin 0
+              If $f70_fbad
+                Call http_wire::write_error(500, 6)
+              End
+            End
+          Else
+            $f70_sr400 = CmpEq %sr_rc -400
+            If $f70_sr400
+              Call http_wire::write_error(400, 17)
+            Else
+              $f70_sr403 = CmpEq %sr_rc -403
+              If $f70_sr403
+                Call http_wire::write_error(403, 17)
+              Else
+                Call http_wire::write_error(500, 5)
+              End
+            End
+          End
+        End
+      Else
+        $f70_r3 = CmpEq %route ROUTE_RECALL
+        If $f70_r3
+          Call 53()
+        Else
+          $f70_r4 = CmpEq %route ROUTE_INGEST
+          If $f70_r4
+            %next_req_id = Add %next_req_id 1
+            %queued = Call 54(%slot, %next_req_id, 0)
+          Else
+            $f70_r5 = CmpEq %route ROUTE_FEEDBACK
+            If $f70_r5
+              %next_req_id = Add %next_req_id 1
+              %queued = Call 55(%slot, %next_req_id)
+            Else
+              $f70_r6 = CmpEq %route ROUTE_INVALIDATE
+              If $f70_r6
+                %next_req_id = Add %next_req_id 1
+                %queued = Call 56(%slot, %next_req_id)
+              Else
+                $f70_r7 = CmpEq %route ROUTE_FLUSH
+                If $f70_r7
+                  %next_req_id = Add %next_req_id 1
+                  %queued = Call 68(%slot, %next_req_id)
+                Else
+                  Call http_wire::write_error(404, 0)
+                End
+              End
+            End
+          End
+        End
+      End
+    End
+
+    # Async request enqueued: detach cfd from epoll until worker responds
+    $f70_is_q = CmpEq %queued 1
+    If $f70_is_q
+      $f70_z0 = ConstI64 0
+      $f70_dep = LocalGet 0
+      $f70_dop = ConstI64 EPOLL_CTL_DEL
+      $f70_dfd = LocalGet 6
+      CallArg $f70_z0 $f70_z0
+      SysEpollCtl $f70_dep $f70_dop $f70_dfd
+      Return %next_req_id
+    End
+
+    # Synchronous response ready in srv.tx
+    %wrc = Call 50(%io_ep, %cfd)
+    $f70_wbad = CmpLt %wrc 0
+    If $f70_wbad
+      Call 51(%epfd, %slot)
+      Return %next_req_id
+    End
+    $f70_ka_now = RegionLoad i64x1 6 META_KEEP_ALIVE
+    $f70_keep = CmpEq $f70_ka_now 1
+    If $f70_keep
+      %rem = Sub %rx_len %tot_req
+      $f70_rneg = CmpLt %rem 0
+      If $f70_rneg
+        %rem = 0
+      End
+      $f70_has_rem = CmpGt %rem 0
+      If $f70_has_rem
+        %i = 0
+        Block
+          Loop
+            $f70_slt = CmpLt %i %rem
+            $f70_sdn = MaskNot $f70_slt
+            BrIf $f70_sdn 1
+            $f70_sp = Add %cbase %tot_req
+            $f70_sp2 = Add $f70_sp %i
+            $f70_sb = RegionLoad u8x1 2 $f70_sp2
+            $f70_dp2 = Add %cbase %i
+            RegionStore u8x1 2 $f70_dp2 $f70_sb
+            %i = Add %i 1
+            Br 0
+          End
+        End
+      End
+      %now = SysClockGettime CLOCK_MONOTONIC
+      RegionStore i64x1 3 $f70_p2 %rem
+      RegionStore i64x1 3 $f70_p5 %now
+      If $f70_has_rem
+        RegionStore i64x1 3 $f70_p7 %now
+      Else
+        RegionStore i64x1 3 $f70_p7 0
+        Return %next_req_id
+      End
+    Else
+      Call 51(%epfd, %slot)
+      Return %next_req_id
+    End
+    Br 0
+  End
+End
+End %next_req_id
+
+# Func 71: finish_async_keepalive(epfd, slot, http_st, wrc) -> 1 if pipelined tail bytes remain, else 0
+Func 71
+local %epfd = 0
+local %slot = 1
+local %http_st = 2
+local %wrc = 3
+local %mbase = 4
+local %cbase = 5
+local %cfd = 6
+local %ka = 7
+local %rx_len = 8
+local %tot_req = 9
+local %rem = 10
+local %i = 11
+local %now = 12
+
+%mbase = Mul %slot CONN_META_STRIDE
+%cbase = Mul %slot CONN_RX_STRIDE
+%cfd = RegionLoad i64x1 3 %mbase
+$f71_p1 = Add %mbase 1
+$f71_p2 = Add %mbase 2
+$f71_p3 = Add %mbase 3
+$f71_p4 = Add %mbase 4
+$f71_p5 = Add %mbase 5
+$f71_p6 = Add %mbase 6
+$f71_p7 = Add %mbase 7
+%rx_len = RegionLoad i64x1 3 $f71_p2
+%ka = RegionLoad i64x1 3 $f71_p3
+
+$f71_wok = CmpEq %wrc 0
+$f71_ka1 = CmpEq %ka 1
+$f71_okst = CmpLt %http_st 400
+$f71_k0 = MaskAnd $f71_wok $f71_ka1
+$f71_keep = MaskAnd $f71_k0 $f71_okst
+If $f71_keep
+  %tot_req = Call 65(%slot, TAIL_TOT_REQ)
+  %rem = Sub %rx_len %tot_req
+  $f71_rneg = CmpLt %rem 0
+  If $f71_rneg
+    %rem = 0
+  End
+  $f71_has_rem = CmpGt %rem 0
+  If $f71_has_rem
+    %i = 0
+    Block
+      Loop
+        $f71_lt = CmpLt %i %rem
+        $f71_dn = MaskNot $f71_lt
+        BrIf $f71_dn 1
+        $f71_sp = Add %cbase %tot_req
+        $f71_sp2 = Add $f71_sp %i
+        $f71_sb = RegionLoad u8x1 2 $f71_sp2
+        $f71_dp = Add %cbase %i
+        RegionStore u8x1 2 $f71_dp $f71_sb
+        %i = Add %i 1
+        Br 0
+      End
+    End
+  End
+
+  %now = SysClockGettime CLOCK_MONOTONIC
+  RegionStore i64x1 3 $f71_p1 STATE_READING
+  RegionStore i64x1 3 $f71_p2 %rem
+  RegionStore i64x1 3 $f71_p4 0
+  RegionStore i64x1 3 $f71_p5 %now
+  RegionStore i64x1 3 $f71_p6 0
+  If $f71_has_rem
+    RegionStore i64x1 3 $f71_p7 %now
+  Else
+    RegionStore i64x1 3 $f71_p7 0
+  End
+
+  $f71_aev = ConstI64 EPOLLIN
+  $f71_atok = LocalGet 6
+  $f71_aep = LocalGet 0
+  $f71_aop = ConstI64 EPOLL_CTL_ADD
+  $f71_afd = LocalGet 6
+  CallArg $f71_aev $f71_atok
+  $f71_arc = SysEpollCtl $f71_aep $f71_aop $f71_afd
+  $f71_afail = CmpLt $f71_arc 0
+  If $f71_afail
+    SysClose %cfd
+    RegionStore i64x1 3 %mbase 0
+    RegionStore i64x1 3 $f71_p1 STATE_FREE
+    RegionStore i64x1 3 $f71_p2 0
+    RegionStore i64x1 3 $f71_p4 0
+    Return 0
+  End
+  If $f71_has_rem
+    Return 1
+  End
+  Return 0
+End
+
+SysClose %cfd
+RegionStore i64x1 3 %mbase 0
+RegionStore i64x1 3 $f71_p1 STATE_FREE
+RegionStore i64x1 3 $f71_p2 0
+RegionStore i64x1 3 $f71_p3 0
+RegionStore i64x1 3 $f71_p4 0
+RegionStore i64x1 3 $f71_p5 0
+RegionStore i64x1 3 $f71_p6 0
+RegionStore i64x1 3 $f71_p7 0
+End 0
+
+# Func 72: handle_debounce_responses(epfd, io_ep, deb_evfd, next_req_id) -> updated next_req_id
+Func 72
+local %epfd = 0
+local %io_ep = 1
+local %deb_evfd = 2
+local %next_req_id = 3
+local %rrc = 4
+local %op = 5
+local %req_id = 6
+local %status = 7
+local %err_or_fl = 8
+local %ext_facts = 9
+local %pii_blk = 10
+local %s = 11
+local %found = 12
+local %mbase = 13
+local %cfd = 14
+local %ka = 15
+local %elen = 16
+local %cbase = 17
+local %tbase = 18
+local %tflags = 19
+local %tot_req = 20
+local %i = 21
+local %pos = 22
+local %wrc = 23
+local %http_st = 24
+local %has_more = 25
+local %queued = 26
+
+# Drain 8-byte eventfd counter
+SysRead %deb_evfd 1 0 8
+
+Block
+  Loop
+    %rrc = Call debounce::try_recv_resp()
+    $f72_got = CmpEq %rrc 1
+    $f72_done = MaskNot $f72_got
+    BrIf $f72_done 1
+
+    $f72_opb = RegionLoad u8x1 30 0
+    %op = Cast $f72_opb
+    %req_id = Call 60(8)
+    %status = Call 60(16)
+    %err_or_fl = Call 60(24)
+    %ext_facts = Call 60(32)
+    %pii_blk = Call 60(40)
+
+    # Match req_id to active STATE_WAIT_DEB_INGEST or STATE_WAIT_DEB_FLUSH slot
+    %found = -1
+    %s = 0
+    Block
+      Loop
+        $f72_slt = CmpLt %s MAX_CONNS
+        $f72_sdn = MaskNot $f72_slt
+        BrIf $f72_sdn 1
+        %mbase = Mul %s CONN_META_STRIDE
+        $f72_p1 = Add %mbase 1
+        $f72_p4 = Add %mbase 4
+        $f72_sst = RegionLoad i64x1 3 $f72_p1
+        $f72_srid = RegionLoad i64x1 3 $f72_p4
+        $f72_isd1 = CmpEq $f72_sst STATE_WAIT_DEB_INGEST
+        $f72_isd2 = CmpEq $f72_sst STATE_WAIT_DEB_FLUSH
+        $f72_isd = MaskOr $f72_isd1 $f72_isd2
+        $f72_eqr = CmpEq $f72_srid %req_id
+        $f72_hit = MaskAnd $f72_isd $f72_eqr
+        If $f72_hit
+          %found = %s
+          Br 2
+        End
+        %s = Add %s 1
+        Br 0
+      End
+    End
+
+    $f72_no_s = CmpLt %found 0
+    If $f72_no_s
+      Br 1
+    End
+
+    %mbase = Mul %found CONN_META_STRIDE
+    %cfd = RegionLoad i64x1 3 %mbase
+    $f72_p3 = Add %mbase 3
+    $f72_p7 = Add %mbase 7
+    %ka = RegionLoad i64x1 3 $f72_p3
+    %elen = RegionLoad i64x1 3 $f72_p7
+    %cbase = Mul %found CONN_RX_STRIDE
+    %tbase = Add %cbase TAIL_OFF
+
+    $f72_is_ing = CmpEq %op DEB_OP_INGEST
+    If $f72_is_ing
+      $f72_ok202 = CmpEq %status 202
+      $f72_not202 = MaskNot $f72_ok202
+      If $f72_not202
+        %http_st = %status
+        Call http_wire::write_error(%status, %err_or_fl)
+        %wrc = Call 50(%io_ep, %cfd)
+        %has_more = Call 71(%epfd, %found, %http_st, %wrc)
+        $f72_hm0 = CmpEq %has_more 1
+        If $f72_hm0
+          %next_req_id = Call 70(%epfd, %io_ep, %found, %next_req_id)
+        End
+      Else
+        %tflags = Call 65(%found, TAIL_FLAGS)
+        $f72_ww = BitAnd %tflags 2
+        $f72_noww = CmpEq $f72_ww 0
+        If $f72_noww
+          # Pure session_end=true without raw_content/summary/facts -> immediate 202
+          %http_st = 202
+          %pos = Call 46(J_ING_PRE.off, J_ING_PRE.len, TX_BODY_OFF)
+          %pos = Call 47(%tbase, %elen, %pos)
+          %pos = Call 46(J_ING_EMPTY.off, J_ING_EMPTY.len, %pos)
+          $f72_ebl = Sub %pos TX_BODY_OFF
+          $f72_efin = Call http_wire::finalize_json_status(202, $f72_ebl, %ka)
+          $f72_efbad = CmpLt $f72_efin 0
+          If $f72_efbad
+            %http_st = 500
+            Call http_wire::write_error(500, 6)
+          End
+          %wrc = Call 50(%io_ep, %cfd)
+          %has_more = Call 71(%epfd, %found, %http_st, %wrc)
+          $f72_hm1 = CmpEq %has_more 1
+          If $f72_hm1
+            %next_req_id = Call 70(%epfd, %io_ep, %found, %next_req_id)
+          End
+        Else
+          # Continue raw/facts/summary persistence via writer_worker (skip_deb=1)
+          %tot_req = Call 65(%found, TAIL_TOT_REQ)
+          %i = 0
+          Block
+            Loop
+              $f72_clt = CmpLt %i %tot_req
+              $f72_cdn = MaskNot $f72_clt
+              BrIf $f72_cdn 1
+              $f72_cp = Add %cbase %i
+              $f72_cb = RegionLoad u8x1 2 $f72_cp
+              RegionStore u8x1 4 %i $f72_cb
+              %i = Add %i 1
+              Br 0
+            End
+          End
+          $f72_pst = Call http_wire::parse_request(%tot_req)
+          $f72_pok = CmpEq $f72_pst 0
+          If $f72_pok
+            %queued = Call 54(%found, %req_id, 1)
+          Else
+            Call http_wire::write_error(500, 5)
+            %queued = 0
+          End
+          $f72_notq = CmpEq %queued 0
+          If $f72_notq
+            %wrc = Call 50(%io_ep, %cfd)
+            Call 71(%epfd, %found, 500, %wrc)
+          End
+        End
+      End
+    Else
+      $f72_is_fl = CmpEq %op DEB_OP_FLUSH
+      If $f72_is_fl
+        %http_st = %status
+        $f72_fl_err0 = CmpLt %status 200
+        $f72_fl_err1 = CmpGt %status 399
+        $f72_fl_err = MaskOr $f72_fl_err0 $f72_fl_err1
+        If $f72_fl_err
+          Call http_wire::write_error(%status, 0)
+        Else
+          %http_st = 200
+          %pos = Call 46(J_FLUSH_0.off, J_FLUSH_0.len, TX_BODY_OFF)
+          %pos = Call http_wire::tx_append_i64(%err_or_fl, %pos)
+          %pos = Call 46(J_FLUSH_1.off, J_FLUSH_1.len, %pos)
+          %pos = Call http_wire::tx_append_i64(%ext_facts, %pos)
+          %pos = Call 46(J_FLUSH_2.off, J_FLUSH_2.len, %pos)
+          %pos = Call http_wire::tx_append_i64(%pii_blk, %pos)
+          %pos = Call 46(J_RBRACE.off, J_RBRACE.len, %pos)
+          $f72_fbl = Sub %pos TX_BODY_OFF
+          $f72_ffin = Call http_wire::finalize_json_status(200, $f72_fbl, %ka)
+          $f72_ffbad = CmpLt $f72_ffin 0
+          If $f72_ffbad
+            %http_st = 500
+            Call http_wire::write_error(500, 6)
+          End
+        End
+        %wrc = Call 50(%io_ep, %cfd)
+        %has_more = Call 71(%epfd, %found, %http_st, %wrc)
+        $f72_hm2 = CmpEq %has_more 1
+        If $f72_hm2
+          %next_req_id = Call 70(%epfd, %io_ep, %found, %next_req_id)
+        End
+      End
+    End
+    Br 0
+  End
+End
+End %next_req_id
+
+# Func 73: nep_server::serve(ipv4_packed, port, writer_evfd, deb_evfd) -> negative errno on setup failure
 Func nep_server::serve
 local %ip = 0
 local %port = 1
 local %evfd = 2
-local %lfd = 3
-local %epfd = 4
-local %io_ep = 5
-local %rc = 6
-local %nev = 7
-local %i = 8
-local %ev = 9
-local %tok = 10
-local %cfd = 11
-local %s = 12
-local %slot = 13
-local %mbase = 14
-local %next_req_id = 15
-local %now = 16
-local %evict_slot = 17
-local %evict_ns = 18
+local %deb_evfd = 3
+local %lfd = 4
+local %epfd = 5
+local %io_ep = 6
+local %rc = 7
+local %nev = 8
+local %i = 9
+local %ev = 10
+local %tok = 11
+local %cfd = 12
+local %s = 13
+local %slot = 14
+local %mbase = 15
+local %next_req_id = 16
+local %now = 17
+local %evict_slot = 18
+local %evict_ns = 19
 
 RegionNew i64x1 0 EPOLL_EV_CAP
 RegionNew u8x1 1 ADDR_CAP
@@ -3626,9 +5233,9 @@ End
 # Register listen_fd on epfd with tok = 0
 $f52_ev_in = ConstI64 EPOLLIN
 $f52_tok0 = ConstI64 0
-$f52_ep1 = LocalGet 4
+$f52_ep1 = LocalGet 5
 $f52_op_add = ConstI64 EPOLL_CTL_ADD
-$f52_lf1 = LocalGet 3
+$f52_lf1 = LocalGet 4
 CallArg $f52_ev_in $f52_tok0
 %rc = SysEpollCtl $f52_ep1 $f52_op_add $f52_lf1
 $f52_cbad = CmpLt %rc 0
@@ -3642,13 +5249,29 @@ End
 # Register writer_evfd on epfd with tok = 1
 $f52_ev_in2 = ConstI64 EPOLLIN
 $f52_tok1 = ConstI64 1
-$f52_ep2 = LocalGet 4
+$f52_ep2 = LocalGet 5
 $f52_op_add2 = ConstI64 EPOLL_CTL_ADD
 $f52_wf1 = LocalGet 2
 CallArg $f52_ev_in2 $f52_tok1
 %rc = SysEpollCtl $f52_ep2 $f52_op_add2 $f52_wf1
 $f52_wbad = CmpLt %rc 0
 If $f52_wbad
+  SysClose %io_ep
+  SysClose %epfd
+  SysClose %lfd
+  Return %rc
+End
+
+# Register deb_evfd on epfd with tok = 2
+$f52_ev_in3 = ConstI64 EPOLLIN
+$f52_tok2 = ConstI64 2
+$f52_ep3 = LocalGet 5
+$f52_op_add3 = ConstI64 EPOLL_CTL_ADD
+$f52_df1 = LocalGet 3
+CallArg $f52_ev_in3 $f52_tok2
+%rc = SysEpollCtl $f52_ep3 $f52_op_add3 $f52_df1
+$f52_dbad = CmpLt %rc 0
+If $f52_dbad
   SysClose %io_ep
   SysClose %epfd
   SysClose %lfd
@@ -3673,12 +5296,12 @@ SysWrite 2 1 0 LOG_LISTEN.len
 
 %next_req_id = 0
 
-# Main non-blocking epoll accept/read/writer-wake loop (100ms timeout for idle sweep)
+# Main non-blocking epoll accept/read/writer-wake/debounce-wake loop (100ms timeout)
 Block
   Loop
     $f52_maxev = ConstI64 64
     $f52_tmo = ConstI64 MAIN_EPOLL_TMO_MS
-    $f52_epw = LocalGet 4
+    $f52_epw = LocalGet 5
     $f52_off0 = ConstI64 0
     CallArg $f52_maxev $f52_tmo
     %nev = SysEpollWait $f52_epw 0 $f52_off0
@@ -3770,7 +5393,7 @@ Block
                 $f52_ehave = CmpLt %evict_slot 0
                 $f52_ecan = MaskNot $f52_ehave
                 If $f52_ecan
-                  Call 44(%epfd, %evict_slot)
+                  Call 51(%epfd, %evict_slot)
                   %slot = %evict_slot
                 End
               End
@@ -3780,10 +5403,10 @@ Block
                 SysClose %cfd
               Else
                 $f52_aev = ConstI64 EPOLLIN
-                $f52_atok = LocalGet 11
-                $f52_aep = LocalGet 4
+                $f52_atok = LocalGet 12
+                $f52_aep = LocalGet 5
                 $f52_aop = ConstI64 EPOLL_CTL_ADD
-                $f52_afd = LocalGet 11
+                $f52_afd = LocalGet 12
                 CallArg $f52_aev $f52_atok
                 $f52_arc = SysEpollCtl $f52_aep $f52_aop $f52_afd
                 $f52_afail = CmpLt $f52_arc 0
@@ -3815,51 +5438,56 @@ Block
         Else
           $f52_is_ev = CmpEq %tok 1
           If $f52_is_ev
-            Call 50(%epfd, %io_ep, %evfd)
+            %next_req_id = Call 57(%epfd, %io_ep, %evfd, %next_req_id)
           Else
-            # Client socket readiness event (tok == cfd >= 3)
-            %slot = -1
-            %s = 0
-            Block
-              Loop
-                $f52_flt = CmpLt %s MAX_CONNS
-                $f52_fdn = MaskNot $f52_flt
-                BrIf $f52_fdn 1
-                %mbase = Mul %s CONN_META_STRIDE
-                $f52_sfd = RegionLoad i64x1 3 %mbase
-                $f52_sp1_2 = Add %mbase 1
-                $f52_sst_2 = RegionLoad i64x1 3 $f52_sp1_2
-                $f52_eqfd = CmpEq $f52_sfd %tok
-                $f52_act = CmpGt $f52_sst_2 STATE_FREE
-                $f52_m = MaskAnd $f52_eqfd $f52_act
-                If $f52_m
-                  %slot = %s
-                  Br 2
-                End
-                %s = Add %s 1
-                Br 0
-              End
-            End
-
-            $f52_no_sl = CmpLt %slot 0
-            If $f52_no_sl
-              $f52_z1 = ConstI64 0
-              $f52_dep = LocalGet 4
-              $f52_dop = ConstI64 EPOLL_CTL_DEL
-              $f52_dfd = LocalGet 10
-              CallArg $f52_z1 $f52_z1
-              SysEpollCtl $f52_dep $f52_dop $f52_dfd
-              SysClose %tok
+            $f52_is_deb = CmpEq %tok 2
+            If $f52_is_deb
+              %next_req_id = Call 72(%epfd, %io_ep, %deb_evfd, %next_req_id)
             Else
-              $f52_has_in = BitAnd %ev EPOLLIN
-              $f52_is_in = CmpGt $f52_has_in 0
-              If $f52_is_in
-                %next_req_id = Call 51(%epfd, %io_ep, %slot, %next_req_id)
+              # Client socket readiness event (tok == cfd >= 3)
+              %slot = -1
+              %s = 0
+              Block
+                Loop
+                  $f52_flt = CmpLt %s MAX_CONNS
+                  $f52_fdn = MaskNot $f52_flt
+                  BrIf $f52_fdn 1
+                  %mbase = Mul %s CONN_META_STRIDE
+                  $f52_sfd = RegionLoad i64x1 3 %mbase
+                  $f52_sp1_2 = Add %mbase 1
+                  $f52_sst_2 = RegionLoad i64x1 3 $f52_sp1_2
+                  $f52_eqfd = CmpEq $f52_sfd %tok
+                  $f52_act = CmpGt $f52_sst_2 STATE_FREE
+                  $f52_m = MaskAnd $f52_eqfd $f52_act
+                  If $f52_m
+                    %slot = %s
+                    Br 2
+                  End
+                  %s = Add %s 1
+                  Br 0
+                End
+              End
+
+              $f52_no_sl = CmpLt %slot 0
+              If $f52_no_sl
+                $f52_z1 = ConstI64 0
+                $f52_dep = LocalGet 5
+                $f52_dop = ConstI64 EPOLL_CTL_DEL
+                $f52_dfd = LocalGet 11
+                CallArg $f52_z1 $f52_z1
+                SysEpollCtl $f52_dep $f52_dop $f52_dfd
+                SysClose %tok
               Else
-                $f52_errhup = BitAnd %ev 24
-                $f52_badev = CmpGt $f52_errhup 0
-                If $f52_badev
-                  Call 44(%epfd, %slot)
+                $f52_has_in = BitAnd %ev EPOLLIN
+                $f52_is_in = CmpGt $f52_has_in 0
+                If $f52_is_in
+                  %next_req_id = Call 58(%epfd, %io_ep, %slot, %next_req_id)
+                Else
+                  $f52_errhup = BitAnd %ev 24
+                  $f52_badev = CmpGt $f52_errhup 0
+                  If $f52_badev
+                    Call 51(%epfd, %slot)
+                  End
                 End
               End
             End
@@ -3893,7 +5521,7 @@ Block
           $f52_el = Sub %now $f52_lns
           $f52_exp = CmpGt $f52_el IDLE_REQ_TIMEOUT_NS
           If $f52_exp
-            Call 44(%epfd, %s)
+            Call 51(%epfd, %s)
           Else
             $f52_hasb = CmpGt $f52_rxl 0
             $f52_hass = CmpGt $f52_sns 0
@@ -3902,7 +5530,7 @@ Block
               $f52_tot_el = Sub %now $f52_sns
               $f52_drip = CmpGt $f52_tot_el MAX_REQ_LIFETIME_NS
               If $f52_drip
-                Call 44(%epfd, %s)
+                Call 51(%epfd, %s)
               End
             End
           End
