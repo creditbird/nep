@@ -8,6 +8,7 @@ RUL_BIN="${RUL_BIN:-rul}"
 RUL_STDLIB="${RUL_STDLIB:-}"
 RUL_EXT="${RUL_EXT:-}"
 MAX_REGIONS=64
+REGION_BUDGET="${REGION_BUDGET:-42}"
 
 CORE_MODULES=(
   "src/core/vietnamese.rul"
@@ -42,7 +43,33 @@ resolve_stdlib() {
   done
 
   echo "error: RUL_STDLIB is not set and no relative ../rul/stdlib directory was found." >&2
-  echo "hint: export RUL_STDLIB=/path/to/rul/stdlib before running ./scripts/build.sh build" >&2
+  echo "hint: export RUL_STDLIB=/path/to/rul/stdlib before running ./scripts/build.sh" >&2
+  exit 1
+}
+
+resolve_rul_ext() {
+  if [[ -n "$RUL_EXT" ]]; then
+    if [[ ! -d "$RUL_EXT" ]]; then
+      echo "error: RUL_EXT directory does not exist: ${RUL_EXT}" >&2
+      exit 1
+    fi
+    if [[ ! -f "${RUL_EXT}/time_iso/time_iso.rul" ]]; then
+      echo "error: required rul-ext module not found: ${RUL_EXT}/time_iso/time_iso.rul" >&2
+      exit 1
+    fi
+    return 0
+  fi
+
+  local candidate
+  for candidate in "$ROOT_DIR/../rul-ext" "$ROOT_DIR/../../rul-ext"; do
+    if [[ -f "${candidate}/time_iso/time_iso.rul" ]]; then
+      RUL_EXT="$(cd "$candidate" && pwd)"
+      return 0
+    fi
+  done
+
+  echo "error: RUL_EXT is not set and no relative ../rul-ext or ../../rul-ext directory was found." >&2
+  echo "hint: export RUL_EXT=/path/to/rul-ext before running ./scripts/build.sh" >&2
   exit 1
 }
 
@@ -77,10 +104,19 @@ cmd_check() {
 
 cmd_test_core() {
   require_rul
+  resolve_stdlib
+  resolve_rul_ext
   mkdir -p build
 
-  echo "==> Linking core differential test harness..."
+  if [[ ! -f "$RUL_STDLIB/sha256.rul" ]]; then
+    echo "error: required stdlib module not found: $RUL_STDLIB/sha256.rul" >&2
+    exit 1
+  fi
+
+  echo "==> Linking core differential test harness (RUL_STDLIB=${RUL_STDLIB}, RUL_EXT=${RUL_EXT})..."
   "$RUL_BIN" link --optimize \
+    "$RUL_STDLIB/sha256.rul" \
+    "$RUL_EXT/time_iso/time_iso.rul" \
     "${CORE_MODULES[@]}" \
     tests/core_diff_test.rul \
     -o build/core_diff_test.rl
@@ -101,12 +137,13 @@ cmd_test_core() {
 cmd_build() {
   require_rul
   resolve_stdlib
+  resolve_rul_ext
   mkdir -p build
 
   local stdlib_files=(
     "$RUL_STDLIB/sqlite_stmt.rul"
     "$RUL_STDLIB/json_tape.rul"
-    "$RUL_STDLIB/str_buf.rul"
+    "$RUL_STDLIB/sha256.rul"
   )
   local f
   for f in "${stdlib_files[@]}"; do
@@ -116,13 +153,17 @@ cmd_build() {
     fi
   done
 
-  echo "==> Linking build/nepd.rl (RUL_STDLIB=${RUL_STDLIB})..."
+  echo "==> Linking build/nepd.rl (RUL_STDLIB=${RUL_STDLIB}, RUL_EXT=${RUL_EXT})..."
   local link_json
   if ! link_json="$("$RUL_BIN" link --json --optimize \
     "${stdlib_files[@]}" \
+    "$RUL_EXT/time_iso/time_iso.rul" \
     "${CORE_MODULES[@]}" \
+    src/core/bitemporal.rul \
     src/core/sqlite_repo.rul \
+    src/core/canonical.rul \
     src/server/http_wire.rul \
+    src/server/writer_worker.rul \
     src/server/http_mcp_loop.rul \
     src/bin/nepd.rul \
     -o build/nepd.rl 2>&1)"; then
@@ -138,9 +179,13 @@ cmd_build() {
     exit 1
   fi
 
-  echo "==> Linked build/nepd.rl | Regions: ${region_count} / ${MAX_REGIONS}"
+  echo "==> Linked build/nepd.rl | Regions: ${region_count} / ${MAX_REGIONS} (budget: <= ${REGION_BUDGET})"
   if (( region_count > MAX_REGIONS )); then
-    echo "error: static region budget exceeded (${region_count} > ${MAX_REGIONS})." >&2
+    echo "error: static region limit exceeded (${region_count} > ${MAX_REGIONS})." >&2
+    exit 1
+  fi
+  if (( region_count > REGION_BUDGET )); then
+    echo "error: wave region budget exceeded (${region_count} > ${REGION_BUDGET}; hard limit ${MAX_REGIONS})." >&2
     exit 1
   fi
 
@@ -169,14 +214,15 @@ Usage: ./scripts/build.sh [check|test-core|build|e2e|all]
 Commands:
   check      Run static O(N) verification on all core, server, binary, and test modules
   test-core  Link and run core differential tests (Tier 0 == Native AOT)
-  build      Link build/nepd.rl, enforce <= 64 static regions, and AOT-compile build/nepd
+  build      Link build/nepd.rl, enforce static region budget (<= 42 / 64), and AOT-compile build/nepd
   e2e        Run ./tests/integration_e2e.sh
   all        Run check -> test-core -> build (default when no command is specified)
 
 Environment variables:
-  RUL_BIN     Path to rul compiler binary (default: rul)
-  RUL_STDLIB  Path to rul stdlib directory (auto-detects ../rul/stdlib if unset)
-  RUL_EXT     Optional path to rul-ext modules (reserved for Waves 2-4)
+  RUL_BIN        Path to rul compiler binary (default: rul)
+  RUL_STDLIB     Path to rul stdlib directory (auto-detects ../rul/stdlib or ../../rul/stdlib if unset)
+  RUL_EXT        Path to rul-ext repository (auto-detects ../rul-ext or ../../rul-ext if unset)
+  REGION_BUDGET  Wave static region budget ceiling (default: 42; hard limit: 64)
 EOF
 }
 

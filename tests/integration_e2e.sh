@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NEP Wave 1: End-to-End Integration, Security & Latency Benchmark Suite
+# NEP Waves 1–2: End-to-End Integration, Concurrency Stress, Security & Latency Benchmark Suite
 # Portable: resolves repository root relative to this script (no hardcoded user paths).
 set -euo pipefail
 
@@ -45,9 +45,10 @@ echo "==> Binary inspection"
 BIN_BYTES="$(stat -c '%s' "${NEPD_BIN}" 2>/dev/null || stat -f '%z' "${NEPD_BIN}")"
 echo "    nepd binary: ${NEPD_BIN} (${BIN_BYTES} bytes)"
 
-echo "==> [1/6] CLI flags & fail-closed exit codes"
+echo "==> [1/7] CLI flags, sync-canonical & fail-closed exit codes"
 "${NEPD_BIN}" --version | grep -q "nepd 0.1.0"
 "${NEPD_BIN}" --help | grep -q "nepd serve"
+"${NEPD_BIN}" --help | grep -q "sync-canonical"
 if "${NEPD_BIN}" unknown-subcmd >/dev/null 2>&1; then
   echo "FAIL: unknown subcommand must exit non-zero" >&2
   exit 1
@@ -56,9 +57,105 @@ if "${NEPD_BIN}" serve --listen not-an-address >/dev/null 2>&1; then
   echo "FAIL: invalid --listen must exit non-zero" >&2
   exit 1
 fi
+if "${NEPD_BIN}" sync-canonical --db "${DB_PATH}" >/dev/null 2>&1; then
+  echo "FAIL: sync-canonical without --dir must exit non-zero" >&2
+  exit 1
+fi
 echo "    PASS: CLI flags and argument validation"
 
-echo "==> [2/6] Seeding SQLite database (500 memories + Vietnamese diacritics/d-stroke + codecs 0x01/0x02/0x03/0x00 + superseded + canonical + injection payloads)"
+echo "==> [2/7] Canonical Markdown sync (idempotent, update, prune, symlink-escape reject)"
+CANON_DIR="${TMP_DIR}/canonical_docs"
+OUTSIDE_DIR="${TMP_DIR}/outside_secret"
+mkdir -p "${CANON_DIR}/sop" "${CANON_DIR}/policy" "${OUTSIDE_DIR}"
+cat > "${CANON_DIR}/sop/return-policy.md" <<'EOF'
+# Return & Exchange Policy <SOP-01>
+Size exchange is supported within 7 days with original tags intact. No cash refunds on clearance items.
+EOF
+cat > "${CANON_DIR}/policy/shipping-hcmc.md" <<'EOF'
+# HCMC Delivery Policy
+Same-day courier delivery is available for Quận 7 & District 1 orders placed before 14:00 (đơn hàng nội thành).
+EOF
+cat > "${CANON_DIR}/sop/obsolete.md" <<'EOF'
+# Obsolete Policy
+This document will be deleted to verify prune behavior.
+EOF
+printf 'ignored plain text file\n' > "${CANON_DIR}/sop/notes.txt"
+cat > "${OUTSIDE_DIR}/secret.md" <<'EOF'
+# External Secret Policy
+Must never be indexed via symlink escape.
+EOF
+
+SYNC1_OUT="$("${NEPD_BIN}" sync-canonical --dir "${CANON_DIR}" --db "${DB_PATH}")"
+python3 - "${SYNC1_OUT}" <<'PYEOF'
+import json, sys
+j = json.loads(sys.argv[1])
+assert j["status"] == "ok" and j["scanned"] == 3 and j["inserted"] == 3 and j["updated"] == 0 and j["unchanged"] == 0 and j["pruned"] == 0, j
+PYEOF
+
+# Idempotent re-run (flag order reversed)
+SYNC2_OUT="$("${NEPD_BIN}" sync-canonical --db "${DB_PATH}" --dir "${CANON_DIR}")"
+python3 - "${SYNC2_OUT}" <<'PYEOF'
+import json, sys
+j = json.loads(sys.argv[1])
+assert j["status"] == "ok" and j["scanned"] == 3 and j["inserted"] == 0 and j["updated"] == 0 and j["unchanged"] == 3 and j["pruned"] == 0, j
+PYEOF
+
+# Modify one file + delete one file -> verify update + prune on both canonical_docs & canonical_docs_fts
+cat > "${CANON_DIR}/policy/shipping-hcmc.md" <<'EOF'
+# HCMC Delivery Policy
+Same-day courier delivery is available for District 7 & District 1 orders placed before 14:00 (đơn hàng Quận 7).
+EOF
+rm -f "${CANON_DIR}/sop/obsolete.md"
+SYNC3_OUT="$("${NEPD_BIN}" sync-canonical --dir "${CANON_DIR}" --db "${DB_PATH}")"
+python3 - "${SYNC3_OUT}" "${DB_PATH}" <<'PYEOF'
+import json, sqlite3, sys
+j = json.loads(sys.argv[1])
+assert j["status"] == "ok" and j["scanned"] == 2 and j["inserted"] == 0 and j["updated"] == 1 and j["unchanged"] == 1 and j["pruned"] == 1, j
+con = sqlite3.connect(sys.argv[2])
+rows = con.execute("SELECT doc_id, category, title FROM canonical_docs ORDER BY doc_id").fetchall()
+assert len(rows) == 2, rows
+assert ("sop/obsolete.md",) not in [(r[0],) for r in rows]
+fts_obs = con.execute("SELECT COUNT(*) FROM canonical_docs_fts WHERE canonical_docs_fts MATCH '\"obsolete\"'").fetchone()[0]
+assert fts_obs == 0, f"pruned doc still in FTS5: {fts_obs}"
+fts_vn = con.execute("SELECT COUNT(*) FROM canonical_docs_fts WHERE canonical_docs_fts MATCH '\"don\" AND \"hang\"'").fetchone()[0]
+assert fts_vn >= 1, "Vietnamese d-stroke normalization missing in canonical_docs_fts"
+con.close()
+PYEOF
+
+# Symlink file escape outside --dir MUST fail-closed and leave DB unchanged
+ln -s "${OUTSIDE_DIR}/secret.md" "${CANON_DIR}/sop/escape.md"
+if "${NEPD_BIN}" sync-canonical --dir "${CANON_DIR}" --db "${DB_PATH}" >/dev/null 2>&1; then
+  echo "FAIL: symlink file escape outside --dir must be rejected" >&2
+  exit 1
+fi
+rm -f "${CANON_DIR}/sop/escape.md"
+
+# Symlink directory escape outside --dir MUST fail-closed
+ln -s "${OUTSIDE_DIR}" "${CANON_DIR}/escape_dir"
+if "${NEPD_BIN}" sync-canonical --dir "${CANON_DIR}" --db "${DB_PATH}" >/dev/null 2>&1; then
+  echo "FAIL: symlink directory escape outside --dir must be rejected" >&2
+  exit 1
+fi
+rm -f "${CANON_DIR}/escape_dir"
+
+# Dangling symlink MUST fail-closed
+ln -s "${OUTSIDE_DIR}/does_not_exist.md" "${CANON_DIR}/sop/dangling.md"
+if "${NEPD_BIN}" sync-canonical --dir "${CANON_DIR}" --db "${DB_PATH}" >/dev/null 2>&1; then
+  echo "FAIL: dangling symlink must be rejected" >&2
+  exit 1
+fi
+rm -f "${CANON_DIR}/sop/dangling.md"
+
+python3 - "${DB_PATH}" <<'PYEOF'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+rows = con.execute("SELECT doc_id FROM canonical_docs ORDER BY doc_id").fetchall()
+assert [r[0] for r in rows] == ["policy/shipping-hcmc.md", "sop/return-policy.md"], rows
+con.close()
+PYEOF
+echo "    PASS: sync-canonical (initial, idempotent, update, prune, symlink-escape & dangling reject)"
+
+echo "==> [3/7] Seeding SQLite database (500 memories + Vietnamese diacritics/d-stroke + codecs 0x01/0x02/0x03/0x00 + superseded + injection payloads)"
 sqlite3 "${DB_PATH}" < "${SCHEMA_SQL}"
 python3 - "${DB_PATH}" <<'PYEOF'
 import math, sqlite3, struct, sys, time, unicodedata
@@ -110,31 +207,10 @@ con.execute(
     ),
 )
 
-# Canonical policies (Tier 1 Read-Only SOPs)
-canon_rows = [
-    (
-        "sop/return-policy.md",
-        "sop",
-        "Return & Exchange Policy <SOP-01>",
-        "Size exchange is supported within 7 days with original tags intact. No cash refunds on clearance items.",
-        "size exchange is supported within 7 days with original tags intact. no cash refunds on clearance items.",
-        "sha256_return_v1",
-        now,
-    ),
-    (
-        "policy/shipping-hcmc.md",
-        "policy",
-        "HCMC Delivery Policy",
-        "Same-day courier delivery is available for District 7 & District 1 orders placed before 14:00.",
-        "same-day courier delivery is available for district 7 & district 1 orders placed before 14:00.",
-        "sha256_ship_v1",
-        now,
-    ),
-]
-con.executemany(
-    "INSERT INTO canonical_docs(doc_id, category, title, content, content_normalized, file_hash, updated_at) VALUES (?,?,?,?,?,?,?)",
-    canon_rows,
-)
+# Canonical policies were already synced via `nepd sync-canonical` in step [2/7]
+# Verify they are intact before seeding memories
+canon_cnt = con.execute("SELECT COUNT(*) FROM canonical_docs").fetchone()[0]
+assert canon_cnt == 2, f"expected 2 synced canonical docs, got {canon_cnt}"
 
 # Query vector anchor for semantic tests: unit vector along axes 0..3
 q_anchor = [1.0, 0.5, 0.25, 0.1] + [0.0] * (DIM - 4)
@@ -272,7 +348,7 @@ con.close()
 print(f"    Seeded {cnt} memories for cust_vn_01")
 PYEOF
 
-echo "==> [3/6] Starting nepd daemon on ${HOST}:${PORT}"
+echo "==> [4/7] Starting nepd daemon on ${HOST}:${PORT}"
 "${NEPD_BIN}" serve --db "${DB_PATH}" --listen "${HOST}:${PORT}" >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
 
@@ -297,11 +373,11 @@ if [[ "${READY}" -ne 1 ]]; then
   exit 1
 fi
 
-echo "==> [4/6] Running functional, routing, Vietnamese d-stroke, bi-temporal, security & error tests"
-python3 - "${HOST}" "${PORT}" "${SERVER_PID}" <<'PYEOF'
-import http.client, json, socket, sys, time
+echo "==> [5/7] Running Wave 1 & Wave 2 functional, bi-temporal, 1-hop graph, EMA, security, concurrency & latency tests"
+python3 - "${HOST}" "${PORT}" "${SERVER_PID}" "${DB_PATH}" <<'PYEOF'
+import http.client, json, socket, sqlite3, sys, threading, time
 
-host, port, pid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+host, port, pid, db_path = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 
 def req(method, path, body=None, headers=None, conn=None):
     close_after = conn is None
@@ -618,9 +694,374 @@ print(f"    BENCH GET /v1/context: p50={ctx_p50:.3f} ms, p95={ctx_p95:.3f} ms (t
 print(f"    BENCH POST /v1/recall (500 memories): p50={rec_p50:.3f} ms, p95={rec_p95:.3f} ms (target < 10.0 ms)")
 assert ctx_p95 < 1.0, f"GET /v1/context p95 {ctx_p95:.3f}ms >= 1.0ms"
 assert rec_p95 < 10.0, f"POST /v1/recall p95 {rec_p95:.3f}ms >= 10.0ms"
+
+# ============================================================================
+# Wave 2 Tests: Bi-Temporal Write Pipeline, 1-Hop Graph, EMA Feedback,
+#               Invalidate, Guardrails (422), Concurrent Stress (0% SQLITE_BUSY),
+#               Async access_count Bump, Slow-Client Multiplexing & Tier-1 RO
+# ============================================================================
+
+# Snapshot Tier 1 canonical_docs before all HTTP write operations
+con_ro = sqlite3.connect(db_path)
+canon_before = con_ro.execute(
+    "SELECT doc_id, file_hash, content FROM canonical_docs ORDER BY doc_id"
+).fetchall()
+con_ro.close()
+
+# 12. POST /v1/ingest — ADD with Vietnamese d-stroke, embedding, 1-hop edge, episode & summary
+w2_emb = [0.8, 0.6, 0.0, 0.0] + [0.0] * 12
+st, raw = req("POST", "/v1/ingest", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "session_id": "sess_w2_1",
+    "source_type": "chat",
+    "raw_content": "Khách hàng tên Lan ở Quận 1, đặt đơn hàng mới",
+    "reference_time": "2026-01-10T08:00:00Z",
+    "updated_entity_summary": "Lan currently lives in District 1, HCMC.",
+    "facts": [{
+        "action": "ADD",
+        "fact_text": "Địa chỉ giao hàng của Lan ở Quận 1, TP.HCM",
+        "tier": "core",
+        "valid_from": "2026-01-10",
+        "embedding": w2_emb,
+        "edges": [{"subject": "Lan", "predicate": "LIVES_IN", "object": "Quận 1, TP.HCM"}],
+    }],
+}))
+assert st == 202, (st, raw)
+ing_add = json.loads(raw)
+assert ing_add["status"] == "accepted" and ing_add["episode_id"] > 0
+assert ing_add["added_count"] == 1 and ing_add["superseded_count"] == 0
+m_old = ing_add["memory_ids"][0]
+
+st, raw = req("GET", "/v1/context/cust_w2_bt")
+assert st == 200 and "District 1" in json.loads(raw)["hot_summary"], raw
+
+# 13. POST /v1/ingest — SUPERSEDE closes old memory + old edge, inserts new memory + new edge, updates summary
+st, raw = req("POST", "/v1/ingest", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "updated_entity_summary": "Lan moved to District 7, HCMC.",
+    "facts": [{
+        "action": "SUPERSEDE",
+        "superseded_memory_id": m_old,
+        "fact_text": "Địa chỉ giao hàng mới của Lan ở Phường Tân Phong, Quận 7, TP.HCM",
+        "tier": "core",
+        "valid_from": "2026-10-25T10:00:00+07:00",
+        "embedding": w2_emb,
+        "edges": [{"subject": "Lan", "predicate": "LIVES_IN", "object": "Quận 7, TP.HCM"}],
+    }],
+}))
+assert st == 202, (st, raw)
+ing_sup = json.loads(raw)
+assert ing_sup["added_count"] == 0 and ing_sup["superseded_count"] == 1
+m_new = ing_sup["memory_ids"][0]
+assert m_new > m_old
+
+# Verify active recall returns ONLY m_new & active 1-hop edge, plus Tier-1 canonical policies
+st, raw = req("POST", "/v1/recall", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "query": "dia chi giao hang quan 7 return exchange",
+    "query_embedding": w2_emb,
+    "top_k": 5,
+}))
+assert st == 200, (st, raw)
+r_w2_act = json.loads(raw)
+assert len(r_w2_act["hits"]) == 1 and r_w2_act["hits"][0]["id"] == m_new, r_w2_act["hits"]
+assert len(r_w2_act["hits"][0]["edges"]) == 1
+assert r_w2_act["hits"][0]["edges"][0]["object"] == "Quận 7, TP.HCM"
+assert r_w2_act["hits"][0]["edges"][0]["valid_until"] is None
+assert len(r_w2_act["edges"]) == 1
+assert len(r_w2_act["canonical_hits"]) >= 1 and "<canonical_policies>" in r_w2_act["xml_context"]
+
+# Verify historical recall (Route 2) returns BOTH active & superseded memories + 1-hop historical edges
+st, raw = req("POST", "/v1/recall", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "query": "truoc day dia chi giao hang o dau",
+    "query_embedding": w2_emb,
+    "top_k": 5,
+}))
+assert st == 200, (st, raw)
+r_w2_hist = json.loads(raw)
+assert r_w2_hist["route_mode"] == 2 and len(r_w2_hist["hits"]) == 2, r_w2_hist["hits"]
+by_id = {h["id"]: h for h in r_w2_hist["hits"]}
+assert by_id[m_old]["is_superseded"] is True and by_id[m_old]["valid_until"] == "2026-10-25T03:00:00Z"
+assert len(by_id[m_old]["edges"]) == 1 and by_id[m_old]["edges"][0]["valid_until"] == "2026-10-25T03:00:00Z"
+assert by_id[m_new]["is_superseded"] is False and by_id[m_new]["edges"][0]["valid_until"] is None
+print("    PASS: Wave 2 Bi-Temporal ADD/SUPERSEDE + current/history 1-hop memory_edges")
+
+# 14. Cross-tenant SUPERSEDE reject (404 + atomic rollback) & PII guardrail reject (422)
+st, raw = req("POST", "/v1/ingest", json.dumps({
+    "entity_id": "cust_attacker",
+    "facts": [{
+        "action": "SUPERSEDE",
+        "superseded_memory_id": m_new,
+        "fact_text": "Hijacked tenant fact",
+        "tier": "core",
+    }],
+}))
+assert st == 404, (st, raw)
+
+con_chk = sqlite3.connect(db_path)
+assert con_chk.execute("SELECT COUNT(*) FROM memories WHERE entity_id='cust_attacker'").fetchone()[0] == 0
+assert con_chk.execute("SELECT valid_until FROM memories WHERE id=?", (m_new,)).fetchone()[0] is None
+con_chk.close()
+
+pii_cases = [
+    ("fact API key", {"entity_id": "cust_pii", "facts": [{"action": "ADD", "fact_text": "Use key sk-proj1234567890"}]}),
+    ("fact Luhn CC", {"entity_id": "cust_pii", "facts": [{"action": "ADD", "fact_text": "Card 4111-1111-1111-1111"}]}),
+    ("raw OTP", {"entity_id": "cust_pii", "raw_content": "Your OTP is 492811"}),
+    ("summary password", {"entity_id": "cust_pii", "updated_entity_summary": "User password=hunter2"}),
+    ("edge secret", {"entity_id": "cust_pii", "facts": [{"action": "ADD", "fact_text": "Clean fact", "edges": [{"subject": "User", "predicate": "HAS", "object": "AIzaSyAbcdef12345"}]}]}),
+]
+for label, payload in pii_cases:
+    st, raw = req("POST", "/v1/ingest", json.dumps(payload))
+    assert st == 422, (label, st, raw)
+con_chk = sqlite3.connect(db_path)
+assert con_chk.execute("SELECT COUNT(*) FROM memories WHERE entity_id='cust_pii'").fetchone()[0] == 0
+assert con_chk.execute("SELECT COUNT(*) FROM episodes WHERE entity_id='cust_pii'").fetchone()[0] == 0
+assert con_chk.execute("SELECT COUNT(*) FROM entity_summaries WHERE entity_id='cust_pii'").fetchone()[0] == 0
+con_chk.close()
+
+# Fail-closed 400/405 checks on write endpoints
+for bad_payload in [
+    {"entity_id": "cust_w2_bt"},  # empty ingest
+    {"entity_id": "cust_w2_bt", "facts": [{"action": "ADD", "fact_text": "bad date", "valid_from": "2026-02-29"}]},
+    {"entity_id": "cust_w2_bt", "facts": [{"action": "DELETE", "fact_text": "bad action"}]},
+    {"entity_id": "cust_w2_bt", "facts": [{"action": "ADD", "fact_text": "bad tier", "tier": "invalid"}]},
+]:
+    st, raw = req("POST", "/v1/ingest", json.dumps(bad_payload))
+    assert st == 400, (bad_payload, st, raw)
+for path in ("/v1/ingest", "/v1/feedback", "/v1/invalidate"):
+    st, _ = req("GET", path)
+    assert st == 405, (path, st)
+print("    PASS: Cross-tenant SUPERSEDE rollback (404), PII/Secret guardrails (422), write validation (400/405)")
+
+# 15. POST /v1/feedback — EMA formula verification (explicit alpha=0.30, implicit alpha=0.15, isolation & rollback)
+st, raw = req("POST", "/v1/feedback", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "memory_ids": [m_new],
+    "r_norm": 1.0,
+    "signal_type": "explicit",
+}))
+assert st == 200, (st, raw)
+fb1 = json.loads(raw)
+assert fb1["alpha"] == 0.3 and abs(fb1["updated"][0]["feedback_weight"] - 0.65) < 1e-5, fb1
+
+st, raw = req("POST", "/v1/feedback", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "memory_ids": [m_new],
+    "r_norm": 1.0,
+    "signal_type": "explicit",
+}))
+assert st == 200, (st, raw)
+fb2 = json.loads(raw)
+assert abs(fb2["updated"][0]["feedback_weight"] - 0.755) < 1e-5, fb2
+
+st, raw = req("POST", "/v1/feedback", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "memory_ids": [m_new],
+    "r_norm": 0.0,
+    "signal_type": "implicit",
+}))
+assert st == 200, (st, raw)
+fb3 = json.loads(raw)
+expected_w3 = 0.755 + 0.15 * (0.0 - 0.755)
+assert fb3["alpha"] == 0.15 and abs(fb3["updated"][0]["feedback_weight"] - expected_w3) < 1e-4, fb3
+
+# Atomic rollback when batch contains a cross-tenant/missing id
+st, _ = req("POST", "/v1/feedback", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "memory_ids": [m_new, 999999],
+    "r_norm": 0.0,
+}))
+assert st == 404
+con_chk = sqlite3.connect(db_path)
+w_after_rb = con_chk.execute("SELECT feedback_weight FROM memories WHERE id=?", (m_new,)).fetchone()[0]
+con_chk.close()
+assert abs(w_after_rb - expected_w3) < 1e-4, f"feedback rollback failed: {w_after_rb} vs {expected_w3}"
+
+# Out-of-range r_norm rejected with 400
+for bad_r in (-0.1, 1.5):
+    st, _ = req("POST", "/v1/feedback", json.dumps({"entity_id": "cust_w2_bt", "memory_ids": [m_new], "r_norm": bad_r}))
+    assert st == 400
+print("    PASS: POST /v1/feedback EMA convergence, entity isolation & atomic rollback")
+
+# 16. POST /v1/invalidate — cross-tenant 404, N1 inverted timestamp 400, valid 200 + edges closed + history preserved, double-invalidate 404
+st, _ = req("POST", "/v1/invalidate", json.dumps({"entity_id": "cust_attacker", "memory_id": m_new}))
+assert st == 404
+# N1 regression: valid_until earlier than memory's valid_from MUST fail-closed with 400
+st, raw = req("POST", "/v1/invalidate", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "memory_id": m_new,
+    "valid_until": "2025-01-01T00:00:00Z",
+}))
+assert st == 400, f"N1 invalidate inverted window must return 400, got {st}: {raw}"
+st, raw = req("POST", "/v1/ingest", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "facts": [{
+        "action": "SUPERSEDE",
+        "superseded_memory_id": m_new,
+        "fact_text": "Inverted supersede timestamp must fail",
+        "tier": "core",
+        "valid_from": "2025-01-01T00:00:00Z",
+    }],
+}))
+assert st == 400, f"N1 SUPERSEDE inverted window must return 400, got {st}: {raw}"
+st, raw = req("POST", "/v1/invalidate", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "memory_id": m_new,
+    "valid_until": "2026-12-01T00:00:00Z",
+}))
+assert st == 200, (st, raw)
+inv = json.loads(raw)
+assert inv["status"] == "invalidated" and inv["memory_id"] == m_new and inv["valid_until"] == "2026-12-01T00:00:00Z", inv
+# Second invalidate -> 404
+st, _ = req("POST", "/v1/invalidate", json.dumps({"entity_id": "cust_w2_bt", "memory_id": m_new}))
+assert st == 404
+# Active recall now returns 0 hits for cust_w2_bt; historical recall still sees m_old & m_new
+st, raw = req("POST", "/v1/recall", json.dumps({"entity_id": "cust_w2_bt", "query": "quan 7", "top_k": 5}))
+assert st == 200 and len(json.loads(raw)["hits"]) == 0
+st, raw = req("POST", "/v1/recall", json.dumps({"entity_id": "cust_w2_bt", "query": "truoc day quan 7", "top_k": 5}))
+assert st == 200 and len(json.loads(raw)["hits"]) >= 1
+print("    PASS: POST /v1/invalidate Bi-Temporal history, entity isolation & N1 valid_until>=valid_from")
+
+# 17. Async access_count bump check from POST /v1/recall
+time.sleep(0.05)
+con_chk = sqlite3.connect(db_path)
+ac_mnew = con_chk.execute("SELECT access_count FROM memories WHERE id=?", (m_new,)).fetchone()[0]
+con_chk.close()
+assert ac_mnew >= 3, f"expected async access_count >= 3 after recalls, got {ac_mnew}"
+print(f"    PASS: Async recall access_count bump verified (m_new access_count={ac_mnew})")
+
+# 18. Latency benchmark: POST /v1/ingest (50 requests on keep-alive -> target p95 < 2.0 ms)
+ing_conn = http.client.HTTPConnection(host, port, timeout=5)
+ing_times = []
+for idx in range(50):
+    payload = json.dumps({
+        "entity_id": "cust_ing_bench",
+        "raw_content": f"Ingest benchmark turn {idx}",
+        "facts": [{"action": "ADD", "fact_text": f"Benchmark ingest fact #{idx}", "tier": "episodic"}],
+    }).encode("utf-8")
+    t0 = time.perf_counter()
+    st, _ = req("POST", "/v1/ingest", payload, {"Content-Type": "application/json"}, conn=ing_conn)
+    t1 = time.perf_counter()
+    assert st == 202, st
+    ing_times.append((t1 - t0) * 1000.0)
+ing_conn.close()
+ing_p50 = percentile(ing_times, 0.50)
+ing_p95 = percentile(ing_times, 0.95)
+print(f"    BENCH POST /v1/ingest (50): p50={ing_p50:.3f} ms, p95={ing_p95:.3f} ms (target < 2.0 ms)")
+assert ing_p95 < 2.0, f"POST /v1/ingest p95 {ing_p95:.3f}ms >= 2.0ms"
+
+# 19. Concurrent 12-thread Read + Write Stress Test (360 requests -> 0% SQLITE_BUSY, 100% durable)
+stress_errs = []
+def stress_writer(tid):
+    c = http.client.HTTPConnection(host, port, timeout=10)
+    for k in range(30):
+        st_w, raw_w = req("POST", "/v1/ingest", json.dumps({
+            "entity_id": f"stress_ent_{tid}",
+            "raw_content": f"Concurrent write thread={tid} iter={k}",
+            "facts": [{"action": "ADD", "fact_text": f"Concurrent fact t{tid} k{k} quan 7", "tier": "episodic"}],
+        }), conn=c)
+        if st_w != 202:
+            stress_errs.append(("W", tid, k, st_w, raw_w[:120]))
+    c.close()
+
+def stress_reader(tid):
+    c = http.client.HTTPConnection(host, port, timeout=10)
+    for k in range(30):
+        st_r, raw_r = req("POST", "/v1/recall", json.dumps({
+            "entity_id": f"stress_ent_{tid % 6}",
+            "query": "concurrent fact quan 7",
+            "top_k": 5,
+        }), conn=c)
+        if st_r != 200:
+            stress_errs.append(("R", tid, k, st_r, raw_r[:120]))
+    c.close()
+
+threads = [threading.Thread(target=stress_writer, args=(i,)) for i in range(6)] + \
+          [threading.Thread(target=stress_reader, args=(i,)) for i in range(6)]
+t_s0 = time.perf_counter()
+for th in threads:
+    th.start()
+for th in threads:
+    th.join()
+t_s1 = time.perf_counter()
+assert len(stress_errs) == 0, f"Concurrent stress errors (0% SQLITE_BUSY required): {stress_errs[:5]}"
+con_chk = sqlite3.connect(db_path)
+durable_cnt = con_chk.execute("SELECT COUNT(*) FROM memories WHERE entity_id LIKE 'stress_ent_%'").fetchone()[0]
+canon_after = con_chk.execute("SELECT doc_id, file_hash, content FROM canonical_docs ORDER BY doc_id").fetchall()
+con_chk.close()
+assert durable_cnt == 180, f"expected 180 durable stress rows, got {durable_cnt}"
+assert canon_after == canon_before, "Tier 1 canonical_docs MUST remain strictly read-only across all HTTP ops!"
+print(f"    PASS: 12-thread concurrent Read+Write stress (360 reqs in {(t_s1-t_s0)*1000:.1f} ms, 0 errors, 0% SQLITE_BUSY, 180/180 durable, Tier-1 RO intact)")
+
+# 20. Per-FD non-blocking slow-client test (stalled partial client must NOT block concurrent clients)
+slow_sk = socket.create_connection((host, port), timeout=5)
+slow_sk.sendall(b"POST /v1/recall HTTP/1.1\r\nHost: localhost\r\nContent-Length: 60\r\n\r\n{\"entity_id\":\"slow")
+t0 = time.perf_counter()
+st_h, _ = req("GET", "/health")
+st_c, _ = req("GET", "/v1/context/cust_vn_01")
+dt_slow_ms = (time.perf_counter() - t0) * 1000.0
+slow_sk.close()
+assert st_h == 200 and st_c == 200 and dt_slow_ms < 50.0, (st_h, st_c, dt_slow_ms)
+print(f"    PASS: Per-FD non-blocking multiplexing (concurrent /health + /v1/context in {dt_slow_ms:.3f} ms while slow client stalled)")
+
+# 21. Wave 2 QA R1 Security Regressions: B1 (writer_pkt >512 KiB overflow -> 413, zero crash)
+#     & B2 (64 idle keep-alive / 0-byte sockets must NOT lock out client #65)
+big_vec = [1.0] + [0.0] * 4095
+b1_facts = [
+    {"action": "ADD", "fact_text": f"pad fact {idx}", "tier": "episodic", "embedding": big_vec}
+    for idx in range(15)
+]
+b1_facts.append({
+    "action": "ADD",
+    "fact_text": "x" * 3500,
+    "tier": "episodic",
+    "embedding": [1.0, 0.0],
+})
+b1_payload = json.dumps({
+    "entity_id": "cust_b1_ovf",
+    "raw_content": "r" * 30000,
+    "facts": b1_facts,
+})
+st_b1, raw_b1 = req("POST", "/v1/ingest", b1_payload)
+assert st_b1 == 413, f"Wave 2 B1 regression: expected 413 on writer_pkt overflow, got {st_b1}: {raw_b1[:160]}"
+st_alive, _ = req("GET", "/health")
+assert st_alive == 200, "nepd must stay alive after B1 writer_pkt overflow 413"
+
+# B2a: 64 idle HTTP/1.1 keep-alive connections must NOT block client #65 (idle-slot eviction)
+ka_conns = []
+try:
+    for _ in range(64):
+        c = http.client.HTTPConnection(host, port, timeout=5)
+        st_k, _ = req("GET", "/health", conn=c)
+        assert st_k == 200
+        ka_conns.append(c)
+    st_65, _ = req("GET", "/health")
+    assert st_65 == 200, f"Wave 2 B2a: client #65 blocked by 64 idle keep-alive conns: {st_65}"
+finally:
+    for c in ka_conns:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+# B2b: 64 raw 0-byte TCP connections must NOT block client #65
+raw_socks = []
+try:
+    for _ in range(64):
+        raw_socks.append(socket.create_connection((host, port), timeout=5))
+    st_65b, _ = req("GET", "/health")
+    assert st_65b == 200, f"Wave 2 B2b: client #65 blocked by 64 0-byte sockets: {st_65b}"
+finally:
+    for sk in raw_socks:
+        try:
+            sk.close()
+        except Exception:
+            pass
+print("    PASS: Wave 2 B1 (writer_pkt overflow -> 413, 0 crash) & B2 (64 idle keep-alive / 0-byte eviction -> client #65 200 OK)")
 PYEOF
 
-echo "==> [5/6] Checking process memory (VmRSS) & FD leak count"
+echo "==> [6/7] Checking process memory (VmRSS) & FD leak count"
 if [[ -r "/proc/${SERVER_PID}/status" ]]; then
   VMRSS="$(grep '^VmRSS:' "/proc/${SERVER_PID}/status" | awk '{print $2, $3}')"
   echo "    nepd VmRSS: ${VMRSS}"
@@ -628,10 +1069,16 @@ fi
 if [[ -d "/proc/${SERVER_PID}/fd" ]]; then
   FD_COUNT="$(ls -1 "/proc/${SERVER_PID}/fd" | wc -l)"
   echo "    nepd open FDs: ${FD_COUNT}"
-  if [[ "${FD_COUNT}" -gt 20 ]]; then
+  if [[ "${FD_COUNT}" -gt 24 ]]; then
     echo "FAIL: unexpected FD leak (${FD_COUNT} open FDs)" >&2
     exit 1
   fi
 fi
 
-echo "==> [6/6] All NEP Wave 1 E2E integration, security, and benchmark checks PASSED!"
+if grep -iq "SQLITE_BUSY" "${SERVER_LOG}"; then
+  echo "FAIL: SQLITE_BUSY detected in server log" >&2
+  cat "${SERVER_LOG}" >&2
+  exit 1
+fi
+
+echo "==> [7/7] All NEP Waves 1–2 E2E integration, concurrency stress, security, and benchmark checks PASSED!"

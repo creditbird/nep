@@ -1,4 +1,4 @@
-# NEP Wave 1: Minimal HTTP/1.1 Wire Parser & JSON/Response Formatter
+# NEP Wave 1-2: Minimal HTTP/1.1 Wire Parser & JSON/Response Formatter
 # Capability: cap 0x0 (pure compute, LoopBound-verified, exactly 3 regions)
 #
 # Regions (3 total):
@@ -6,9 +6,10 @@
 #                                                   + URL-decoded entity_id [786432..787456)
 #   - srv.tx       (slot 1, u8:plain,  0..4194304): HTTP response buffer (JSON body at [256..))
 #   - srv.req_meta (slot 2, i64:plain, 0..64):      parsed request & tx metadata:
-#       [0]  status_code     (200=ok, -1=incomplete, 400/404/405/413/500)
+#       [0]  status_code     (200=ok, -1=incomplete, 400/404/405/413/422/500/503)
 #       [1]  method_code     (1=GET, 2=POST, 9=other)
-#       [2]  route_code      (1=/health, 2=/v1/context/{entity_id}, 3=/v1/recall)
+#       [2]  route_code      (1=/health, 2=/v1/context/{entity_id}, 3=/v1/recall,
+#                             4=/v1/ingest, 5=/v1/feedback, 6=/v1/invalidate)
 #       [3]  hdr_end_off     (offset right after \r\n\r\n)
 #       [4]  content_length  (parsed Content-Length, 0 if absent)
 #       [5]  body_off        (= hdr_end_off)
@@ -55,6 +56,9 @@ const ROUTE_NONE = 0
 const ROUTE_HEALTH = 1
 const ROUTE_CONTEXT = 2
 const ROUTE_RECALL = 3
+const ROUTE_INGEST = 4
+const ROUTE_FEEDBACK = 5
+const ROUTE_INVALIDATE = 6
 
 export region srv.rx 0
 export region srv.tx 1
@@ -69,6 +73,7 @@ export func http_wire::parse_request 10
 export func http_wire::write_error 11
 export func http_wire::write_health 12
 export func http_wire::finalize_json_ok 13
+export func http_wire::finalize_json_status 14
 
 # Node-referenced loop_bound proofs precede data seg
 proof 1 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
@@ -87,12 +92,18 @@ data seg 0 {
   S_HEALTH_PATH = "/health"
   S_CTX_PREFIX = "/v1/context/"
   S_RECALL_PATH = "/v1/recall"
+  S_INGEST_PATH = "/v1/ingest"
+  S_FEEDBACK_PATH = "/v1/feedback"
+  S_INVALIDATE_PATH = "/v1/invalidate"
   S_HDR_200 = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+  S_HDR_202 = "HTTP/1.1 202 Accepted\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
   S_HDR_400 = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
   S_HDR_404 = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
   S_HDR_405 = "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
   S_HDR_413 = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+  S_HDR_422 = "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
   S_HDR_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+  S_HDR_503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
   S_CONN_KA = "\r\nConnection: keep-alive\r\n\r\n"
   S_CONN_CL = "\r\nConnection: close\r\n\r\n"
   S_CRLF2 = "\r\n\r\n"
@@ -104,13 +115,25 @@ data seg 0 {
   S_MSG_404 = "not_found"
   S_MSG_405 = "method_not_allowed"
   S_MSG_413 = "payload_too_large"
+  S_MSG_422 = "unprocessable_entity"
   S_MSG_500 = "internal_server_error"
+  S_MSG_503 = "service_unavailable"
   S_MSG_JSON = "invalid_json"
   S_MSG_ENT = "invalid_entity_id"
   S_MSG_QRY = "invalid_query"
   S_MSG_EMB = "invalid_query_embedding"
   S_MSG_DB = "database_error"
   S_MSG_OVF = "response_too_large"
+  S_MSG_PII = "pii_rejected"
+  S_MSG_QFULL = "writer_queue_full"
+  S_MSG_TS = "invalid_timestamp"
+  S_MSG_TIER = "invalid_tier"
+  S_MSG_ACT = "invalid_action"
+  S_MSG_FB = "invalid_feedback"
+  S_MSG_MID = "invalid_memory_id"
+  S_MSG_FACTS = "invalid_facts"
+  S_MSG_EDGES = "invalid_edges"
+  S_MSG_NF_INV = "not_found_or_already_invalidated"
   S_HEX = "0123456789abcdef"
   S_ESC_U00 = "\\u00"
   S_ZERO_F = "0.0"
@@ -135,6 +158,7 @@ proof auto rule=func_sig target=http_wire::parse_request lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=http_wire::write_error lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=http_wire::write_health lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=http_wire::finalize_json_ok lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=http_wire::finalize_json_status lo=3 hi=i64,i64,i64 witness=i64
 
 func_region_effect func=0 slot=none pre=owned post=owned
 func_region_effect func=1 slot=0 pre=owned post=owned
@@ -150,6 +174,7 @@ func_region_effect func=http_wire::parse_request slots=0,2 pre=owned post=owned
 func_region_effect func=http_wire::write_error slots=1,2 pre=owned post=owned
 func_region_effect func=http_wire::write_health slots=1,2 pre=owned post=owned
 func_region_effect func=http_wire::finalize_json_ok slots=1,2 pre=owned post=owned
+func_region_effect func=http_wire::finalize_json_status slots=1,2 pre=owned post=owned
 
 # Func 0: hex_val(byte_i64) -> 0..15 or -1
 Func 0
@@ -1498,26 +1523,62 @@ Else
     End
     %route = ROUTE_RECALL
   Else
-    $f6_gt_pre = CmpGt %path_len S_CTX_PREFIX.len
-    If $f6_gt_pre
-      $f6_m_ctx = Call 1(%vstart, S_CTX_PREFIX.len, S_CTX_PREFIX.off, S_CTX_PREFIX.len)
-      $f6_eq_c = CmpEq $f6_m_ctx 1
-      If $f6_eq_c
-        $f6_is_g_2 = CmpEq %method METHOD_GET
-        $f6_not_g_2 = MaskNot $f6_is_g_2
-        If $f6_not_g_2
+    $f6_m_ingest = Call 1(%vstart, %path_len, S_INGEST_PATH.off, S_INGEST_PATH.len)
+    $f6_eq_ing = CmpEq $f6_m_ingest 1
+    If $f6_eq_ing
+      $f6_is_p_ing = CmpEq %method METHOD_POST
+      $f6_not_p_ing = MaskNot $f6_is_p_ing
+      If $f6_not_p_ing
+        RegionStore i64x1 2 META_STATUS 405
+        Return 405
+      End
+      %route = ROUTE_INGEST
+    Else
+      $f6_m_fb = Call 1(%vstart, %path_len, S_FEEDBACK_PATH.off, S_FEEDBACK_PATH.len)
+      $f6_eq_fb = CmpEq $f6_m_fb 1
+      If $f6_eq_fb
+        $f6_is_p_fb = CmpEq %method METHOD_POST
+        $f6_not_p_fb = MaskNot $f6_is_p_fb
+        If $f6_not_p_fb
           RegionStore i64x1 2 META_STATUS 405
           Return 405
         End
-        $f6_e_off = Add %vstart S_CTX_PREFIX.len
-        $f6_e_raw_len = Sub %path_len S_CTX_PREFIX.len
-        %ent_len = Call 4($f6_e_off, $f6_e_raw_len)
-        $f6_bad_ent = CmpLt %ent_len 1
-        If $f6_bad_ent
-          RegionStore i64x1 2 META_STATUS 400
-          Return 400
+        %route = ROUTE_FEEDBACK
+      Else
+        $f6_m_inv = Call 1(%vstart, %path_len, S_INVALIDATE_PATH.off, S_INVALIDATE_PATH.len)
+        $f6_eq_inv = CmpEq $f6_m_inv 1
+        If $f6_eq_inv
+          $f6_is_p_inv = CmpEq %method METHOD_POST
+          $f6_not_p_inv = MaskNot $f6_is_p_inv
+          If $f6_not_p_inv
+            RegionStore i64x1 2 META_STATUS 405
+            Return 405
+          End
+          %route = ROUTE_INVALIDATE
+        Else
+          $f6_gt_pre = CmpGt %path_len S_CTX_PREFIX.len
+          If $f6_gt_pre
+            $f6_m_ctx = Call 1(%vstart, S_CTX_PREFIX.len, S_CTX_PREFIX.off, S_CTX_PREFIX.len)
+            $f6_eq_c = CmpEq $f6_m_ctx 1
+            If $f6_eq_c
+              $f6_is_g_2 = CmpEq %method METHOD_GET
+              $f6_not_g_2 = MaskNot $f6_is_g_2
+              If $f6_not_g_2
+                RegionStore i64x1 2 META_STATUS 405
+                Return 405
+              End
+              $f6_e_off = Add %vstart S_CTX_PREFIX.len
+              $f6_e_raw_len = Sub %path_len S_CTX_PREFIX.len
+              %ent_len = Call 4($f6_e_off, $f6_e_raw_len)
+              $f6_bad_ent = CmpLt %ent_len 1
+              If $f6_bad_ent
+                RegionStore i64x1 2 META_STATUS 400
+                Return 400
+              End
+              %route = ROUTE_CONTEXT
+            End
+          End
         End
-        %route = ROUTE_CONTEXT
       End
     End
   End
@@ -1586,6 +1647,20 @@ If $f7_s413
   %msg_off = S_MSG_413.off
   %msg_len = S_MSG_413.len
 End
+$f7_s422 = CmpEq %status 422
+If $f7_s422
+  %hdr_off = S_HDR_422.off
+  %hdr_len = S_HDR_422.len
+  %msg_off = S_MSG_422.off
+  %msg_len = S_MSG_422.len
+End
+$f7_s503 = CmpEq %status 503
+If $f7_s503
+  %hdr_off = S_HDR_503.off
+  %hdr_len = S_HDR_503.len
+  %msg_off = S_MSG_503.off
+  %msg_len = S_MSG_503.len
+End
 
 $f7_c1 = CmpEq %code_id 1
 If $f7_c1
@@ -1616,6 +1691,56 @@ $f7_c6 = CmpEq %code_id 6
 If $f7_c6
   %msg_off = S_MSG_OVF.off
   %msg_len = S_MSG_OVF.len
+End
+$f7_c7 = CmpEq %code_id 7
+If $f7_c7
+  %msg_off = S_MSG_PII.off
+  %msg_len = S_MSG_PII.len
+End
+$f7_c8 = CmpEq %code_id 8
+If $f7_c8
+  %msg_off = S_MSG_QFULL.off
+  %msg_len = S_MSG_QFULL.len
+End
+$f7_c9 = CmpEq %code_id 9
+If $f7_c9
+  %msg_off = S_MSG_TS.off
+  %msg_len = S_MSG_TS.len
+End
+$f7_c10 = CmpEq %code_id 10
+If $f7_c10
+  %msg_off = S_MSG_TIER.off
+  %msg_len = S_MSG_TIER.len
+End
+$f7_c11 = CmpEq %code_id 11
+If $f7_c11
+  %msg_off = S_MSG_ACT.off
+  %msg_len = S_MSG_ACT.len
+End
+$f7_c12 = CmpEq %code_id 12
+If $f7_c12
+  %msg_off = S_MSG_FB.off
+  %msg_len = S_MSG_FB.len
+End
+$f7_c13 = CmpEq %code_id 13
+If $f7_c13
+  %msg_off = S_MSG_MID.off
+  %msg_len = S_MSG_MID.len
+End
+$f7_c14 = CmpEq %code_id 14
+If $f7_c14
+  %msg_off = S_MSG_FACTS.off
+  %msg_len = S_MSG_FACTS.len
+End
+$f7_c15 = CmpEq %code_id 15
+If $f7_c15
+  %msg_off = S_MSG_EDGES.off
+  %msg_len = S_MSG_EDGES.len
+End
+$f7_c16 = CmpEq %code_id 16
+If $f7_c16
+  %msg_off = S_MSG_NF_INV.off
+  %msg_len = S_MSG_NF_INV.len
 End
 
 %pos = Call 3(S_ERR_PRE.off, S_ERR_PRE.len, TX_BODY_HEADROOM)
@@ -1712,3 +1837,56 @@ $f9_total = Add %pos %body_len
 RegionStore i64x1 2 META_TX_START %tx_start
 RegionStore i64x1 2 META_TX_LEN $f9_total
 End $f9_total
+
+# Func http_wire::finalize_json_status: http_wire::finalize_json_status(status, body_len, keep_alive) -> total tx_len or -1
+Func http_wire::finalize_json_status
+local %status = 0
+local %body_len = 1
+local %ka = 2
+local %pos = 3
+local %tx_start = 4
+local %k = 5
+
+$f14_neg_b = CmpLt %body_len 0
+$f14_end_b = Add TX_BODY_HEADROOM %body_len
+$f14_ovf_b = CmpGt $f14_end_b TX_CAP
+$f14_bad_b = MaskOr $f14_neg_b $f14_ovf_b
+If $f14_bad_b
+  Return -1
+End
+$f14_is_202 = CmpEq %status 202
+If $f14_is_202
+  %pos = Call 3(S_HDR_202.off, S_HDR_202.len, 0)
+Else
+  %pos = Call 3(S_HDR_200.off, S_HDR_200.len, 0)
+End
+%pos = Call http_wire::tx_append_i64(%body_len, %pos)
+$f14_is_ka = CmpEq %ka 1
+If $f14_is_ka
+  %pos = Call 3(S_CONN_KA.off, S_CONN_KA.len, %pos)
+Else
+  %pos = Call 3(S_CONN_CL.off, S_CONN_CL.len, %pos)
+End
+$f14_bad_p0 = CmpLt %pos 0
+$f14_bad_p1 = CmpGt %pos TX_BODY_HEADROOM
+$f14_bad_p = MaskOr $f14_bad_p0 $f14_bad_p1
+If $f14_bad_p
+  Return -1
+End
+%tx_start = Sub TX_BODY_HEADROOM %pos
+%k = Sub %pos 1
+Block
+  Loop proof=3
+    $f14_done = CmpLt %k 0
+    BrIf $f14_done 1
+    $f14_hb = RegionLoad u8x1 1 %k
+    $f14_dp = Add %tx_start %k
+    RegionStore u8x1 1 $f14_dp $f14_hb
+    %k = Sub %k 1
+    Br 0
+  End
+End
+$f14_total = Add %pos %body_len
+RegionStore i64x1 2 META_TX_START %tx_start
+RegionStore i64x1 2 META_TX_LEN $f14_total
+End $f14_total
