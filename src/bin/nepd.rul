@@ -1117,7 +1117,7 @@ End 0
 # --- END WAVE4: CR/LF KEY CHECK ---
 
 # --- WAVE4: QDRANT COLLECTION NAME CHECK ---
-# Func 33: qd_col_ok() -> 1 if ext.buf[CFG_QD_COL] holds 1..62 chars of [A-Za-z0-9_.-], else 0
+# Func 33: qd_col_ok() -> 1 if ext.buf[CFG_QD_COL] holds 1..62 chars of [A-Za-z0-9_.-] (excluding "." and ".."), else 0
 Func 33
 local %clen = 0
 local %i = 1
@@ -1134,6 +1134,26 @@ $f33_b = CmpGt %clen 62
 $f33_bad = MaskOr $f33_s $f33_b
 If $f33_bad
   Return 0
+End
+$f33_p0 = ConstI64 7730
+$f33_b0 = RegionLoad u8x1 34 $f33_p0
+$f33_c0 = Cast $f33_b0
+$f33_isdot0 = CmpEq $f33_c0 46
+$f33_len1 = CmpEq %clen 1
+$f33_dot1 = MaskAnd $f33_len1 $f33_isdot0
+If $f33_dot1
+  Return 0
+End
+$f33_len2 = CmpEq %clen 2
+$f33_chk2 = MaskAnd $f33_len2 $f33_isdot0
+If $f33_chk2
+  $f33_p2 = ConstI64 7731
+  $f33_b1 = RegionLoad u8x1 34 $f33_p2
+  $f33_c1 = Cast $f33_b1
+  $f33_dot2 = CmpEq $f33_c1 46
+  If $f33_dot2
+    Return 0
+  End
 End
 %i = 0
 Block

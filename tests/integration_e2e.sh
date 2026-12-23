@@ -2357,6 +2357,11 @@ assert p.returncode == 2, ("qdrant-url without collection", p.returncode, p.stde
 p = subprocess.run([nepd_bin, "serve", "--db", os.path.join(tmp_dir, "w4_q.db"), "--qdrant-url", "http://169.254.169.254",
                     "--qdrant-collection", "mem"], env=env, capture_output=True, timeout=10)
 assert p.returncode == 2, ("qdrant SSRF", p.returncode, p.stderr)
+for bad_col in (".", ".."):
+    p = subprocess.run([nepd_bin, "serve", "--db", os.path.join(tmp_dir, "w4_q.db"),
+                        "--qdrant-url", "http://127.0.0.1:1", "--qdrant-collection", bad_col],
+                       env=env, capture_output=True, timeout=10)
+    assert p.returncode == 2, (f"qdrant-collection {bad_col!r}", p.returncode, p.stderr)
 p = subprocess.run([nepd_bin, "serve", "--db", os.path.join(tmp_dir, "w4_q.db"), "--recall-embed-deadline-ms", "5"],
                    env=env, capture_output=True, timeout=10)
 assert p.returncode == 2, ("deadline range", p.returncode, p.stderr)
@@ -2819,6 +2824,91 @@ finally:
     emb_srv.shutdown()
     qd_srv.shutdown()
     llm_srv.shutdown()
+
+# ---- (f) sync keep-alive eviction priority when all 64 slots are occupied ----
+db_f = os.path.join(tmp_dir, "w4_evict.db")
+seed_db(db_f)
+port_f = free_port()
+log_f = os.path.join(tmp_dir, "nepd_w4_f.log")
+proc_f = subprocess.Popen([
+    nepd_bin, "serve", "--db", db_f, "--listen", f"127.0.0.1:{port_f}",
+], stdout=open(log_f, "wb"), stderr=subprocess.STDOUT)
+try:
+    wait_health(port_f, proc_f, log_f)
+    time.sleep(0.05)
+
+    def _read_http_resp(sock, timeout=3.0):
+        sock.settimeout(timeout)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("eof")
+            buf += chunk
+        hdr, _, body = buf.partition(b"\r\n\r\n")
+        cl = int([l for l in hdr.split(b"\r\n") if l.lower().startswith(b"content-length:")][0].split(b":")[1])
+        while len(body) < cl:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("eof-body")
+            body += chunk
+        return hdr.split(b"\r\n")[0].decode(errors="replace")
+
+    health_req = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    mcp_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
+    mcp_req = (
+        f"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(mcp_body)}\r\n\r\n"
+    ).encode() + mcp_body
+
+    for route_name, sync_req in (("health", health_req), ("mcp", mcp_req)):
+        nr = [socket.create_connection(("127.0.0.1", port_f)) for _ in range(32)]
+        time.sleep(0.2)
+        served = []
+        for _ in range(32):
+            s = socket.create_connection(("127.0.0.1", port_f))
+            s.sendall(sync_req)
+            st_line = _read_http_resp(s)
+            assert "200 OK" in st_line, (route_name, st_line)
+            served.append(s)
+        time.sleep(0.05)
+
+        c65 = socket.create_connection(("127.0.0.1", port_f))
+        c65.sendall(health_req)
+        st65 = _read_http_resp(c65)
+        c65.close()
+        assert "200 OK" in st65, (route_name, st65)
+
+        nr_alive = 0
+        for s in nr:
+            try:
+                s.sendall(health_req)
+                if "200 OK" in _read_http_resp(s, 2.0):
+                    nr_alive += 1
+            except Exception:
+                pass
+        sv_alive = 0
+        for s in served:
+            try:
+                s.sendall(health_req)
+                if "200 OK" in _read_http_resp(s, 2.0):
+                    sv_alive += 1
+            except Exception:
+                pass
+        for s in nr + served:
+            s.close()
+        time.sleep(0.1)
+        assert nr_alive == 32 and sv_alive == 31, (
+            f"sync keep-alive eviction priority failed for {route_name}: "
+            f"never-read alive={nr_alive}/32, served alive={sv_alive}/32"
+        )
+    print("    PASS: Wave 4 sync keep-alive eviction priority (/health & sync /mcp evicted before older never-read slots)")
+finally:
+    proc_f.terminate()
+    try:
+        proc_f.wait(timeout=3)
+    except Exception:
+        proc_f.kill()
 print("    PASS: Wave 4 QDRANT/BREAKER suite")
 PYEOF
 

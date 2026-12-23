@@ -142,7 +142,7 @@ Rul `v1.3.1` enforces a hard static limit of **64 regions** (`0..63`) per linked
 | `memory_record_feedback` | `POST /v1/feedback` | Reward signal in `[-1, 1]` for recalled memories. |
 | `memory_invalidate_fact` | `POST /v1/invalidate` | Close the validity window of one fact. |
 
-Every tool validates `entity_id` exactly like the REST routes (no `..`, `/` or control characters) and accepts an optional `tenant_id`, which must match `X-Tenant-Id` when both are given. Standard errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params.
+Every tool validates `entity_id` the same way as its matching REST route (`memory_get_context_bundle` additionally rejects `..`, `/` and control characters because it maps to a path parameter) and accepts an optional `tenant_id`, which must match `X-Tenant-Id` when both are given. Standard errors: `-32700` parse, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params.
 
 ## C-ABI Shared Library (Wave 4)
 

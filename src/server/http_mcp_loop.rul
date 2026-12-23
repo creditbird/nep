@@ -4815,6 +4815,7 @@ local %idl = 24
 %cfd = RegionLoad i64x1 3 %mbase
 $f70_p1 = Add %mbase 1
 $f70_p2 = Add %mbase 2
+$f70_p4 = Add %mbase 4
 $f70_p5 = Add %mbase 5
 $f70_p7 = Add %mbase 7
 
@@ -5051,6 +5052,8 @@ Block
       End
       %now = SysClockGettime CLOCK_MONOTONIC
       RegionStore i64x1 3 $f70_p2 %rem
+      # -1 marks a keep-alive connection that has served a request (preferred eviction victim when the table is full)
+      RegionStore i64x1 3 $f70_p4 -1
       RegionStore i64x1 3 $f70_p5 %now
       If $f70_has_rem
         RegionStore i64x1 3 $f70_p7 %now
