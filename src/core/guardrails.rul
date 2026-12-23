@@ -9,12 +9,12 @@ import region nep.scratch_a 0
 import region nep.scratch_b 1
 export region nep.xml_out 2
 
-export func nep_guard::init 4
-export func nep_guard::check_luhn 5
-export func nep_guard::scan_pii 6
-export func nep_guard::xml_escape_append 7
-export func nep_guard::xml_begin 8
-export func nep_guard::xml_append_raw_tag 9
+export func nep_guard::init 6
+export func nep_guard::check_luhn 7
+export func nep_guard::scan_pii 8
+export func nep_guard::xml_escape_append 9
+export func nep_guard::xml_begin 10
+export func nep_guard::xml_append_raw_tag 11
 
 const XML_CAP = 2097152
 
@@ -31,6 +31,9 @@ proof 9 rule=func_sig target=1 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof 10 rule=func_sig target=2 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof 11 rule=func_sig target=3 lo=3 hi=i64,i64,i64 witness=i64
 
+proof 18 rule=func_sig target=4 lo=2 hi=i64,i64 witness=i64
+proof 19 rule=func_sig target=5 lo=2 hi=i64,i64 witness=i64
+
 proof 12 rule=func_sig target=nep_guard::init lo=0 hi=0 witness=i64
 proof 13 rule=func_sig target=nep_guard::check_luhn lo=2 hi=i64,i64 witness=i64
 proof 14 rule=func_sig target=nep_guard::scan_pii lo=2 hi=i64,i64 witness=i64
@@ -42,6 +45,8 @@ func_region_effect func=0 slot=none pre=owned post=owned
 func_region_effect func=1 slots=0 pre=owned post=owned
 func_region_effect func=2 slots=0 pre=owned post=owned
 func_region_effect func=3 slots=2 pre=owned post=owned
+func_region_effect func=4 slots=0 pre=owned post=owned
+func_region_effect func=5 slots=0 pre=owned post=owned
 
 func_region_effect func=nep_guard::init slots=2 pre=owned post=owned
 func_region_effect func=nep_guard::check_luhn slots=0 pre=owned post=owned
@@ -89,6 +94,12 @@ data seg 1 {
   KW_SECRET_E = "secret="
   KW_MK_ASCII = "mat khau"
   KW_MK_UTF8 = hex "6de1baad74206b68e1baa975"
+  KW_AUTHZ = "authorization"
+  KW_BEARER = "bearer"
+  PEM_BEGIN = "-----BEGIN "
+  PEM_KEY = "PRIVATE KEY"
+  PEM_DASH = "-----"
+  PEM_BLOCK = " BLOCK-----"
 }
 
 br_table 0 default=10 targets=0,1,2,3,4,5,6,7,8,9
@@ -236,17 +247,205 @@ End
 Return $f3_end
 End
 
+# Func 4: _match_bearer(pos, end) -> 1 | 0
+# "authorization" [space/quote/backslash]* (':'|'=') ... "bearer" space+ <8 or more token68 chars>
+Func 4
+local %pos = 0
+local %end = 1
+local %p = 2
+local %n = 3
+local %sep = 4
+local %c = 5
+$f4_h = Call 2(%pos, %end, KW_AUTHZ.off, KW_AUTHZ.len)
+$f4_hm = CmpEq $f4_h 0
+If $f4_hm
+  Return 0
+End
+%p = Add %pos KW_AUTHZ.len
+%n = 0
+%sep = 0
+# Separators between the header name and the scheme (plain, JSON and escaped-JSON forms)
+Block
+  Loop proof=3
+    $f4_a0 = CmpLt %p %end
+    $f4_a1 = MaskNot $f4_a0
+    BrIf $f4_a1 1
+    $f4_a2 = CmpLt %n 16
+    $f4_a3 = MaskNot $f4_a2
+    BrIf $f4_a3 1
+    $f4_abu = RegionLoad u8x1 0 %p
+    %c = Cast $f4_abu
+    $f4_col = CmpEq %c 58
+    $f4_equ = CmpEq %c 61
+    $f4_asg = MaskOr $f4_col $f4_equ
+    $f4_sp = CmpEq %c 32
+    $f4_tab = CmpEq %c 9
+    $f4_dq = CmpEq %c 34
+    $f4_sq = CmpEq %c 39
+    $f4_bs = CmpEq %c 92
+    $f4_w0 = MaskOr $f4_sp $f4_tab
+    $f4_w1 = MaskOr $f4_dq $f4_sq
+    $f4_w2 = MaskOr $f4_w0 $f4_w1
+    $f4_w3 = MaskOr $f4_w2 $f4_bs
+    $f4_ok = MaskOr $f4_w3 $f4_asg
+    $f4_stop = MaskNot $f4_ok
+    BrIf $f4_stop 1
+    If $f4_asg
+      %sep = 1
+    End
+    %p = Add %p 1
+    %n = Add %n 1
+    Br 0
+  End
+End
+$f4_ns = CmpEq %sep 0
+If $f4_ns
+  Return 0
+End
+$f4_b = Call 2(%p, %end, KW_BEARER.off, KW_BEARER.len)
+$f4_bm = CmpEq $f4_b 0
+If $f4_bm
+  Return 0
+End
+%p = Add %p KW_BEARER.len
+%n = 0
+Block
+  Loop proof=3
+    $f4_s0 = CmpLt %p %end
+    $f4_s1 = MaskNot $f4_s0
+    BrIf $f4_s1 1
+    $f4_s2 = CmpLt %n 16
+    $f4_s3 = MaskNot $f4_s2
+    BrIf $f4_s3 1
+    $f4_sbu = RegionLoad u8x1 0 %p
+    %c = Cast $f4_sbu
+    $f4_ssp = CmpEq %c 32
+    $f4_stb = CmpEq %c 9
+    $f4_sws = MaskOr $f4_ssp $f4_stb
+    $f4_snw = MaskNot $f4_sws
+    BrIf $f4_snw 1
+    %p = Add %p 1
+    %n = Add %n 1
+    Br 0
+  End
+End
+$f4_nows = CmpEq %n 0
+If $f4_nows
+  Return 0
+End
+%n = 0
+Block
+  Loop proof=3
+    $f4_t0 = CmpLt %p %end
+    $f4_t1 = MaskNot $f4_t0
+    BrIf $f4_t1 1
+    $f4_t2 = CmpLt %n 8
+    $f4_t3 = MaskNot $f4_t2
+    BrIf $f4_t3 1
+    $f4_tbu = RegionLoad u8x1 0 %p
+    %c = Cast $f4_tbu
+    $f4_an = Call 0(%c)
+    $f4_isan = CmpEq $f4_an 1
+    $f4_hy = CmpEq %c 45
+    $f4_dot = CmpEq %c 46
+    $f4_us = CmpEq %c 95
+    $f4_til = CmpEq %c 126
+    $f4_pl = CmpEq %c 43
+    $f4_sl = CmpEq %c 47
+    $f4_eq = CmpEq %c 61
+    $f4_m0 = MaskOr $f4_isan $f4_hy
+    $f4_m1 = MaskOr $f4_dot $f4_us
+    $f4_m2 = MaskOr $f4_til $f4_pl
+    $f4_m3 = MaskOr $f4_sl $f4_eq
+    $f4_m4 = MaskOr $f4_m0 $f4_m1
+    $f4_m5 = MaskOr $f4_m2 $f4_m3
+    $f4_tok = MaskOr $f4_m4 $f4_m5
+    $f4_ntk = MaskNot $f4_tok
+    BrIf $f4_ntk 1
+    %p = Add %p 1
+    %n = Add %n 1
+    Br 0
+  End
+End
+$f4_short = CmpLt %n 8
+If $f4_short
+  Return 0
+End
+Return 1
+End
+
+# Func 5: _match_pem(pos, end) -> 1 | 0
+# "-----BEGIN " [A-Z0-9 ]* "PRIVATE KEY" ("-----" | " BLOCK-----")
+Func 5
+local %pos = 0
+local %end = 1
+local %p = 2
+local %n = 3
+local %c = 4
+local %q = 5
+$f5p_h = Call 1(%pos, %end, PEM_BEGIN.off, PEM_BEGIN.len)
+$f5p_hm = CmpEq $f5p_h 0
+If $f5p_hm
+  Return 0
+End
+%p = Add %pos PEM_BEGIN.len
+%n = 0
+Block
+  Loop proof=3
+    $f5p_a0 = CmpLt %p %end
+    $f5p_a1 = MaskNot $f5p_a0
+    BrIf $f5p_a1 1
+    $f5p_a2 = CmpLt %n 64
+    $f5p_a3 = MaskNot $f5p_a2
+    BrIf $f5p_a3 1
+    $f5p_k = Call 1(%p, %end, PEM_KEY.off, PEM_KEY.len)
+    $f5p_km = CmpEq $f5p_k 1
+    If $f5p_km
+      %q = Add %p PEM_KEY.len
+      $f5p_d = Call 1(%q, %end, PEM_DASH.off, PEM_DASH.len)
+      $f5p_b = Call 1(%q, %end, PEM_BLOCK.off, PEM_BLOCK.len)
+      $f5p_db = BitOr $f5p_d $f5p_b
+      $f5p_hit = CmpEq $f5p_db 1
+      If $f5p_hit
+        Return 1
+      End
+    End
+    $f5p_bu = RegionLoad u8x1 0 %p
+    %c = Cast $f5p_bu
+    $f5p_lA = CmpLt %c 65
+    $f5p_gA = MaskNot $f5p_lA
+    $f5p_gZ = CmpGt %c 90
+    $f5p_lZ = MaskNot $f5p_gZ
+    $f5p_up = MaskAnd $f5p_gA $f5p_lZ
+    $f5p_l0 = CmpLt %c 48
+    $f5p_g0 = MaskNot $f5p_l0
+    $f5p_g9 = CmpGt %c 57
+    $f5p_l9 = MaskNot $f5p_g9
+    $f5p_dg = MaskAnd $f5p_g0 $f5p_l9
+    $f5p_sp = CmpEq %c 32
+    $f5p_o0 = MaskOr $f5p_up $f5p_dg
+    $f5p_o1 = MaskOr $f5p_o0 $f5p_sp
+    $f5p_no = MaskNot $f5p_o1
+    BrIf $f5p_no 1
+    %p = Add %p 1
+    %n = Add %n 1
+    Br 0
+  End
+End
+Return 0
+End
+
 # ============================================================================
 # Exported Functions (Frozen ABI)
 # ============================================================================
 
-# Func 4: nep_guard::init() -> 0
+# Func 6: nep_guard::init() -> 0
 Func nep_guard::init
 RegionNew u8x1 2 XML_CAP
 Return 0
 End
 
-# Func 5: nep_guard::check_luhn(off, len) -> 1 | 0 | -1
+# Func 7: nep_guard::check_luhn(off, len) -> 1 | 0 | -1
 Func nep_guard::check_luhn
 local %off = 0
 local %len = 1
@@ -354,7 +553,7 @@ End
 Return 0
 End
 
-# Func 6: nep_guard::scan_pii(off, len) -> bitmask (1=API key, 2=Luhn CC, 4=password/OTP) | -1
+# Func 8: nep_guard::scan_pii(off, len) -> bitmask (1=API key, 2=Luhn CC, 4=password/OTP) | -1
 Func nep_guard::scan_pii
 local %off = 0
 local %len = 1
@@ -423,6 +622,31 @@ Block
 
         $f6_bu = RegionLoad u8x1 0 %pos
         %ch = Cast $f6_bu
+
+        # Bit 1: "Authorization: Bearer <token>" and PEM private key headers. No left
+        # word-boundary gate: in escaped JSON ("\nAuthorization") the previous byte is a letter.
+        $f6_hb1 = BitAnd %mask 1
+        $f6_hneed = CmpEq $f6_hb1 0
+        If $f6_hneed
+          $f6_h_a = CmpEq %ch 97
+          $f6_h_A = CmpEq %ch 65
+          $f6_h_au = MaskOr $f6_h_a $f6_h_A
+          If $f6_h_au
+            $f6_hbr = Call 4(%pos, %end)
+            $f6_hbr1 = CmpEq $f6_hbr 1
+            If $f6_hbr1
+              %mask = BitOr %mask 1
+            End
+          End
+          $f6_h_d = CmpEq %ch 45
+          If $f6_h_d
+            $f6_hpm = Call 5(%pos, %end)
+            $f6_hpm1 = CmpEq $f6_hpm 1
+            If $f6_hpm1
+              %mask = BitOr %mask 1
+            End
+          End
+        End
 
         # Compute left word-boundary flag (%l_ok = 1 if pos == off or !is_alnum(prev))
         %l_ok = 1
@@ -830,7 +1054,7 @@ End
 Return %mask
 End
 
-# Func 7: nep_guard::xml_escape_append(src_off, src_len, out_pos) -> new_out_pos | -1 | -2
+# Func 9: nep_guard::xml_escape_append(src_off, src_len, out_pos) -> new_out_pos | -1 | -2
 Func nep_guard::xml_escape_append
 local %src_off = 0
 local %src_len = 1
@@ -984,13 +1208,13 @@ End
 Return %out_pos
 End
 
-# Func 8: nep_guard::xml_begin() -> next_out_pos (73) | -2
+# Func 10: nep_guard::xml_begin() -> next_out_pos (73) | -2
 Func nep_guard::xml_begin
 $f8_r = Call 3(XML_BEGIN.off, XML_BEGIN.len, 0)
 Return $f8_r
 End
 
-# Func 9: nep_guard::xml_append_raw_tag(tag_id, out_pos) -> new_out_pos | -1 | -2
+# Func 11: nep_guard::xml_append_raw_tag(tag_id, out_pos) -> new_out_pos | -1 | -2
 $fn_tag = Func nep_guard::xml_append_raw_tag
 local %tag_id = 0
 local %out_pos = 1
