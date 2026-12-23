@@ -884,9 +884,27 @@ for bad_r in (-0.1, 1.5):
     assert st == 400
 print("    PASS: POST /v1/feedback EMA convergence, entity isolation & atomic rollback")
 
-# 16. POST /v1/invalidate — cross-tenant 404, valid 200 + edges closed + history preserved, double-invalidate 404
+# 16. POST /v1/invalidate — cross-tenant 404, N1 inverted timestamp 400, valid 200 + edges closed + history preserved, double-invalidate 404
 st, _ = req("POST", "/v1/invalidate", json.dumps({"entity_id": "cust_attacker", "memory_id": m_new}))
 assert st == 404
+# N1 regression: valid_until earlier than memory's valid_from MUST fail-closed with 400
+st, raw = req("POST", "/v1/invalidate", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "memory_id": m_new,
+    "valid_until": "2025-01-01T00:00:00Z",
+}))
+assert st == 400, f"N1 invalidate inverted window must return 400, got {st}: {raw}"
+st, raw = req("POST", "/v1/ingest", json.dumps({
+    "entity_id": "cust_w2_bt",
+    "facts": [{
+        "action": "SUPERSEDE",
+        "superseded_memory_id": m_new,
+        "fact_text": "Inverted supersede timestamp must fail",
+        "tier": "core",
+        "valid_from": "2025-01-01T00:00:00Z",
+    }],
+}))
+assert st == 400, f"N1 SUPERSEDE inverted window must return 400, got {st}: {raw}"
 st, raw = req("POST", "/v1/invalidate", json.dumps({
     "entity_id": "cust_w2_bt",
     "memory_id": m_new,
@@ -903,7 +921,7 @@ st, raw = req("POST", "/v1/recall", json.dumps({"entity_id": "cust_w2_bt", "quer
 assert st == 200 and len(json.loads(raw)["hits"]) == 0
 st, raw = req("POST", "/v1/recall", json.dumps({"entity_id": "cust_w2_bt", "query": "truoc day quan 7", "top_k": 5}))
 assert st == 200 and len(json.loads(raw)["hits"]) >= 1
-print("    PASS: POST /v1/invalidate Bi-Temporal history & entity isolation")
+print("    PASS: POST /v1/invalidate Bi-Temporal history, entity isolation & N1 valid_until>=valid_from")
 
 # 17. Async access_count bump check from POST /v1/recall
 time.sleep(0.05)
@@ -986,6 +1004,61 @@ dt_slow_ms = (time.perf_counter() - t0) * 1000.0
 slow_sk.close()
 assert st_h == 200 and st_c == 200 and dt_slow_ms < 50.0, (st_h, st_c, dt_slow_ms)
 print(f"    PASS: Per-FD non-blocking multiplexing (concurrent /health + /v1/context in {dt_slow_ms:.3f} ms while slow client stalled)")
+
+# 21. Wave 2 QA R1 Security Regressions: B1 (writer_pkt >512 KiB overflow -> 413, zero crash)
+#     & B2 (64 idle keep-alive / 0-byte sockets must NOT lock out client #65)
+big_vec = [1.0] + [0.0] * 4095
+b1_facts = [
+    {"action": "ADD", "fact_text": f"pad fact {idx}", "tier": "episodic", "embedding": big_vec}
+    for idx in range(15)
+]
+b1_facts.append({
+    "action": "ADD",
+    "fact_text": "x" * 3500,
+    "tier": "episodic",
+    "embedding": [1.0, 0.0],
+})
+b1_payload = json.dumps({
+    "entity_id": "cust_b1_ovf",
+    "raw_content": "r" * 30000,
+    "facts": b1_facts,
+})
+st_b1, raw_b1 = req("POST", "/v1/ingest", b1_payload)
+assert st_b1 == 413, f"Wave 2 B1 regression: expected 413 on writer_pkt overflow, got {st_b1}: {raw_b1[:160]}"
+st_alive, _ = req("GET", "/health")
+assert st_alive == 200, "nepd must stay alive after B1 writer_pkt overflow 413"
+
+# B2a: 64 idle HTTP/1.1 keep-alive connections must NOT block client #65 (idle-slot eviction)
+ka_conns = []
+try:
+    for _ in range(64):
+        c = http.client.HTTPConnection(host, port, timeout=5)
+        st_k, _ = req("GET", "/health", conn=c)
+        assert st_k == 200
+        ka_conns.append(c)
+    st_65, _ = req("GET", "/health")
+    assert st_65 == 200, f"Wave 2 B2a: client #65 blocked by 64 idle keep-alive conns: {st_65}"
+finally:
+    for c in ka_conns:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+# B2b: 64 raw 0-byte TCP connections must NOT block client #65
+raw_socks = []
+try:
+    for _ in range(64):
+        raw_socks.append(socket.create_connection((host, port), timeout=5))
+    st_65b, _ = req("GET", "/health")
+    assert st_65b == 200, f"Wave 2 B2b: client #65 blocked by 64 0-byte sockets: {st_65b}"
+finally:
+    for sk in raw_socks:
+        try:
+            sk.close()
+        except Exception:
+            pass
+print("    PASS: Wave 2 B1 (writer_pkt overflow -> 413, 0 crash) & B2 (64 idle keep-alive / 0-byte eviction -> client #65 200 OK)")
 PYEOF
 
 echo "==> [6/7] Checking process memory (VmRSS) & FD leak count"

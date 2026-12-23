@@ -48,6 +48,7 @@ const STMT_SEL_FB = 8
 const STMT_UPD_FB = 9
 const STMT_INV_MEM = 10
 const STMT_BUMP_ACCESS = 11
+const STMT_CHECK_WINDOW = 12
 
 # 1 exported region (exact frozen ABI)
 export region nep.bt_buf 0
@@ -121,6 +122,7 @@ data seg 0 {
   Q_UPD_FB = "UPDATE memories SET feedback_weight=?1 WHERE id=?2 AND entity_id=?3"
   Q_INV_MEM = "UPDATE memories SET valid_until=?1 WHERE id=?2 AND entity_id=?3 AND valid_until IS NULL"
   Q_BUMP_ACCESS = "UPDATE memories SET access_count=access_count+1,last_accessed_at=?1 WHERE id=?2 AND entity_id=?3"
+  Q_CHECK_WINDOW = "SELECT CASE WHEN unixepoch(valid_from) IS NOT NULL AND unixepoch(?1) < unixepoch(valid_from) THEN -1 ELSE 1 END FROM memories WHERE id=?2 AND entity_id=?3 AND valid_until IS NULL"
   ISO_MIDNIGHT_SUFFIX = "T00:00:00Z"
   DEF_SESSION = "default"
   DEF_SOURCE = "chat"
@@ -740,6 +742,12 @@ If $f41_np10
   Return %rc
 End
 %rc = Call 33(Q_BUMP_ACCESS.off, Q_BUMP_ACCESS.len, STMT_BUMP_ACCESS)
+$f41_p11 = CmpEq %rc 0
+$f41_np11 = MaskNot $f41_p11
+If $f41_np11
+  Return %rc
+End
+%rc = Call 33(Q_CHECK_WINDOW.off, Q_CHECK_WINDOW.len, STMT_CHECK_WINDOW)
 End %rc
 
 # Func 42: nep_bitemp::close_db() -> rc
@@ -1575,6 +1583,35 @@ Block
         Call 31(404, ERR_NOT_FOUND, 0)
         Return -404
       End
+      # Enforce Bi-Temporal invariant: new valid_from (old valid_until) >= old.valid_from
+      Call sqlitx::reset(STMT_CHECK_WINDOW)
+      Call sqlitx::clear_bindings(STMT_CHECK_WINDOW)
+      Call 34(STMT_CHECK_WINDOW, 1, %vf_src, 20)
+      Call sqlitx::bind_int64(STMT_CHECK_WINDOW, 2, %sup_id)
+      Call 34(STMT_CHECK_WINDOW, 3, %ent_off, %ent_len)
+      %rc = Call sqlitx::step(STMT_CHECK_WINDOW)
+      $f44_wrow = CmpEq %rc SQLITE_ROW
+      If $f44_wrow
+        $f44_wcmp = Call sqlitx::column_int64(STMT_CHECK_WINDOW, 0)
+        Call sqlitx::reset(STMT_CHECK_WINDOW)
+        $f44_winv = CmpLt $f44_wcmp 0
+        If $f44_winv
+          Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+          Call 31(400, ERR_TS, 0)
+          Return -400
+        End
+      Else
+        Call sqlitx::reset(STMT_CHECK_WINDOW)
+        $f44_wdone = CmpEq %rc SQLITE_DONE
+        If $f44_wdone
+          Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+          Call 31(404, ERR_NOT_FOUND, 0)
+          Return -404
+        End
+        Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+        Call 31(500, ERR_DB, 0)
+        Return -500
+      End
       Call sqlitx::reset(STMT_SUPERSEDE_MEM)
       Call sqlitx::clear_bindings(STMT_SUPERSEDE_MEM)
       Call 34(STMT_SUPERSEDE_MEM, 1, %vf_src, 20)
@@ -1974,6 +2011,36 @@ End
 $f46_bok = CmpEq %rc 0
 $f46_bbad = MaskNot $f46_bok
 If $f46_bbad
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+# Enforce Bi-Temporal invariant: valid_until >= old.valid_from
+Call sqlitx::reset(STMT_CHECK_WINDOW)
+Call sqlitx::clear_bindings(STMT_CHECK_WINDOW)
+Call 34(STMT_CHECK_WINDOW, 1, BT_TMP_VU, 20)
+Call sqlitx::bind_int64(STMT_CHECK_WINDOW, 2, %mid)
+Call 34(STMT_CHECK_WINDOW, 3, %ent_off, %ent_len)
+%rc = Call sqlitx::step(STMT_CHECK_WINDOW)
+$f46_wrow = CmpEq %rc SQLITE_ROW
+If $f46_wrow
+  $f46_wcmp = Call sqlitx::column_int64(STMT_CHECK_WINDOW, 0)
+  Call sqlitx::reset(STMT_CHECK_WINDOW)
+  $f46_winv = CmpLt $f46_wcmp 0
+  If $f46_winv
+    Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+    Call 31(400, ERR_TS, 0)
+    Return -400
+  End
+Else
+  Call sqlitx::reset(STMT_CHECK_WINDOW)
+  $f46_wdone = CmpEq %rc SQLITE_DONE
+  If $f46_wdone
+    Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+    Call 31(404, ERR_NOT_FOUND, 0)
+    Return -404
+  End
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
   Call 31(500, ERR_DB, 0)
   Return -500
 End

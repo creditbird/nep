@@ -78,6 +78,8 @@ Run the compiled daemon or sync canonical Markdown policies:
 ./build/nepd serve --db ./data/nep.db --listen 127.0.0.1:8080
 ```
 
+> **Storage note (Linux Btrfs):** When hosting SQLite WAL databases on Copy-on-Write filesystems such as Btrfs, disable CoW on the data directory (`chattr +C ./data`) before creating the DB file to avoid CoW write-amplification latency spikes on `POST /v1/ingest`.
+
 ## Static Region Budget
 
 Rul `v1.3.1` enforces a hard static limit of **64 regions** (`0..63`) per linked `.rl` executable.

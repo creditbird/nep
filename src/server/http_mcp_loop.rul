@@ -15,7 +15,7 @@
 #   - srv.conn_rx   (slot 2, u8:plain,  0..33554432): 64 slots x 524288 B per-fd read buffer
 #   - srv.conn_meta (slot 3, i64:plain, 0..512):      64 slots x 8 words:
 #       [0]=fd, [1]=state (0=FREE, 1=READING, 2=WAIT_WRITER), [2]=rx_len,
-#       [3]=ka, [4]=req_id, [5]=last_ns, [6]=op, [7]=ent_len
+#       [3]=ka, [4]=req_id, [5]=last_ns, [6]=op, [7]=req_start_ns (READING) / ent_len (WAIT_WRITER)
 
 cap NET|CLOCK|STDIO|TASK|FFI|DIVERGE
 default fg=1 pol=simd
@@ -48,6 +48,7 @@ const CLOCK_REALTIME = 0
 const CLOCK_MONOTONIC = 1
 const MAIN_EPOLL_TMO_MS = 100
 const IDLE_REQ_TIMEOUT_NS = 5000000000
+const MAX_REQ_LIFETIME_NS = 10000000000
 const IO_TIMEOUT_MS = 500
 const IO_TIMEOUT_NS = 500000000
 
@@ -1603,6 +1604,11 @@ If $f47_hw1
       Return 0
     End
     %wp = Call 35(%wp, %olen)
+    $f47_wp_r = CmpLt %wp 0
+    If $f47_wp_r
+      Call http_wire::write_error(413, 0)
+      Return 0
+    End
     $f47_raw_gt0 = CmpGt %olen 0
     If $f47_raw_gt0
       %has_raw = 1
@@ -1753,6 +1759,11 @@ If $f47_do_sum
     Return 0
   End
   %wp = Call 35(%wp, %olen)
+  $f47_wp_s = CmpLt %wp 0
+  If $f47_wp_s
+    Call http_wire::write_error(413, 0)
+    Return 0
+  End
 End
 
 # 7. facts array (optional, 0..=64)
@@ -1964,6 +1975,11 @@ Block
       Return 0
     End
     %wp = Call 35(%wp, %olen)
+    $f47_wp_f = CmpLt %wp 0
+    If $f47_wp_f
+      Call http_wire::write_error(413, 0)
+      Return 0
+    End
 
     # 7e. valid_from (optional string)
     Call 26(K_VALID_FROM.off, K_VALID_FROM.len)
@@ -2061,14 +2077,21 @@ Block
           Call http_wire::write_error(400, 4)
           Return 0
         End
+        $f47_bneg = CmpLt %wp 0
         $f47_bneed = Add %wp 4
         $f47_bend = Add $f47_bneed %blen
         $f47_bov = CmpGt $f47_bend WRITER_PKT_CAP
-        If $f47_bov
+        $f47_bbad_w = MaskOr $f47_bneg $f47_bov
+        If $f47_bbad_w
           Call http_wire::write_error(413, 0)
           Return 0
         End
         %wp = Call 32(%wp, %blen)
+        $f47_wp_e = CmpLt %wp 0
+        If $f47_wp_e
+          Call http_wire::write_error(413, 0)
+          Return 0
+        End
         %i = 0
         Block
           Loop
@@ -3252,10 +3275,12 @@ Block
       $f50_m2 = Add %mbase 2
       $f50_m4 = Add %mbase 4
       $f50_m5 = Add %mbase 5
+      $f50_m7 = Add %mbase 7
       RegionStore i64x1 3 $f50_m1 STATE_READING
       RegionStore i64x1 3 $f50_m2 0
       RegionStore i64x1 3 $f50_m4 0
       RegionStore i64x1 3 $f50_m5 $f50_now
+      RegionStore i64x1 3 $f50_m7 0
       $f50_aev = ConstI64 EPOLLIN
       $f50_atok = LocalGet 12
       $f50_aep = LocalGet 0
@@ -3337,8 +3362,13 @@ Block
     %n = SysRead %cfd 2 $f51_dst $f51_cap
     $f51_gt0 = CmpGt %n 0
     If $f51_gt0
-      %rx_len = Add %rx_len %n
       %now = SysClockGettime CLOCK_MONOTONIC
+      $f51_was0 = CmpEq %rx_len 0
+      If $f51_was0
+        $f51_p7 = Add %mbase 7
+        RegionStore i64x1 3 $f51_p7 %now
+      End
+      %rx_len = Add %rx_len %n
       RegionStore i64x1 3 $f51_p2 %rx_len
       RegionStore i64x1 3 $f51_p5 %now
 
@@ -3468,8 +3498,10 @@ Block
       $f51_keep = CmpEq $f51_ka_now 1
       If $f51_keep
         %now = SysClockGettime CLOCK_MONOTONIC
+        $f51_p7_r = Add %mbase 7
         RegionStore i64x1 3 $f51_p2 0
         RegionStore i64x1 3 $f51_p5 %now
+        RegionStore i64x1 3 $f51_p7_r 0
         Return %next_req_id
       End
       Call 44(%epfd, %slot)
@@ -3516,6 +3548,8 @@ local %slot = 13
 local %mbase = 14
 local %next_req_id = 15
 local %now = 16
+local %evict_slot = 17
+local %evict_ns = 18
 
 RegionNew i64x1 0 EPOLL_EV_CAP
 RegionNew u8x1 1 ADDR_CAP
@@ -3699,6 +3733,48 @@ Block
                 End
               End
 
+              # If all 64 slots are busy, evict oldest idle (rx_len == 0) STATE_READING slot
+              $f52_full_c0 = CmpLt %slot 0
+              If $f52_full_c0
+                %evict_slot = -1
+                %evict_ns = 0
+                %s = 0
+                Block
+                  Loop
+                    $f52_elt = CmpLt %s MAX_CONNS
+                    $f52_edn = MaskNot $f52_elt
+                    BrIf $f52_edn 1
+                    %mbase = Mul %s CONN_META_STRIDE
+                    $f52_evp1 = Add %mbase 1
+                    $f52_evp2 = Add %mbase 2
+                    $f52_evp5 = Add %mbase 5
+                    $f52_est = RegionLoad i64x1 3 $f52_evp1
+                    $f52_erx = RegionLoad i64x1 3 $f52_evp2
+                    $f52_ens = RegionLoad i64x1 3 $f52_evp5
+                    $f52_erd = CmpEq $f52_est STATE_READING
+                    $f52_ez = CmpEq $f52_erx 0
+                    $f52_eok = MaskAnd $f52_erd $f52_ez
+                    If $f52_eok
+                      $f52_efirst = CmpLt %evict_slot 0
+                      $f52_eold = CmpLt $f52_ens %evict_ns
+                      $f52_epick = MaskOr $f52_efirst $f52_eold
+                      If $f52_epick
+                        %evict_slot = %s
+                        %evict_ns = $f52_ens
+                      End
+                    End
+                    %s = Add %s 1
+                    Br 0
+                  End
+                End
+                $f52_ehave = CmpLt %evict_slot 0
+                $f52_ecan = MaskNot $f52_ehave
+                If $f52_ecan
+                  Call 44(%epfd, %evict_slot)
+                  %slot = %evict_slot
+                End
+              End
+
               $f52_full_c = CmpLt %slot 0
               If $f52_full_c
                 SysClose %cfd
@@ -3794,7 +3870,8 @@ Block
       End
     End
 
-    # Sweep incomplete requests idle > 5s on every 100ms tick
+    # Sweep idle connections (both 0-byte/keep-alive and stalled partial > 5s)
+    # and slow-drip partial requests exceeding total 10s lifetime on every 100ms tick
     %now = SysClockGettime CLOCK_MONOTONIC
     %s = 0
     Block
@@ -3806,17 +3883,28 @@ Block
         $f52_p1 = Add %mbase 1
         $f52_p2 = Add %mbase 2
         $f52_p5 = Add %mbase 5
+        $f52_p7 = Add %mbase 7
         $f52_st = RegionLoad i64x1 3 $f52_p1
         $f52_rxl = RegionLoad i64x1 3 $f52_p2
         $f52_lns = RegionLoad i64x1 3 $f52_p5
+        $f52_sns = RegionLoad i64x1 3 $f52_p7
         $f52_isrd = CmpEq $f52_st STATE_READING
-        $f52_hasb = CmpGt $f52_rxl 0
-        $f52_inc = MaskAnd $f52_isrd $f52_hasb
-        If $f52_inc
+        If $f52_isrd
           $f52_el = Sub %now $f52_lns
           $f52_exp = CmpGt $f52_el IDLE_REQ_TIMEOUT_NS
           If $f52_exp
             Call 44(%epfd, %s)
+          Else
+            $f52_hasb = CmpGt $f52_rxl 0
+            $f52_hass = CmpGt $f52_sns 0
+            $f52_chk_lt = MaskAnd $f52_hasb $f52_hass
+            If $f52_chk_lt
+              $f52_tot_el = Sub %now $f52_sns
+              $f52_drip = CmpGt $f52_tot_el MAX_REQ_LIFETIME_NS
+              If $f52_drip
+                Call 44(%epfd, %s)
+              End
+            End
           End
         End
         %s = Add %s 1
