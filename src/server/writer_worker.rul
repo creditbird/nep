@@ -151,6 +151,7 @@ proof auto rule=func_sig target=19 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=20 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=21 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=22 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
 
 # Exported function signatures (23..30)
 proof auto rule=func_sig target=writer_worker::init lo=0 hi=0 witness=i64
@@ -188,6 +189,7 @@ func_region_effect func=19 slots=1,2 pre=owned post=owned
 func_region_effect func=20 slots=0,2..=7,12,13 pre=owned post=owned
 func_region_effect func=21 slot=2 pre=owned post=owned
 func_region_effect func=22 slots=0..=13 pre=owned post=owned
+func_region_effect func=31 slot=2 pre=owned post=owned
 
 # Exported function region effects (exact frozen ABI)
 func_region_effect func=writer_worker::init slots=0,1 pre=owned post=owned
@@ -785,7 +787,7 @@ Block
                   Else
                     Call 18(%plen)
                     Call nep_bitemp::exec_ingest(%plen)
-                    Call 21(%req_id)
+                    Call 31(%req_id)
                   End
                 Else
                   $f22_op8 = CmpEq %op OP_UPDATE_EMBEDDING
@@ -1051,5 +1053,61 @@ If $f30_closed
 End
 $f30_val = ChanRecvVal i64x1 a=0 b=0
 End $f30_val
+
+# Func 31: send_ext_ack_with_ids(req_id) -> 0
+# OP_EXTRACTED_WRITE only. For a 2xx result the ack carries ((status << 32) | n) where n is the number of
+# newly created memory ids (capped at 64); the n ids (nep.bt_buf[BT_OUT_PAYLOAD_OFF + 24 + 8*i]) then follow as
+# n extra i64 messages on CHAN_EXT_WRITER_ACK. Any other result is acknowledged exactly like Func 21.
+Func 31
+local %req_id = 0
+local %status = 1
+local %n = 2
+local %i = 3
+local %id = 4
+local %olen = 5
+
+$f31_z = CmpEq %req_id 0
+If $f31_z
+  Return 0
+End
+%status = Call 17(BT_OUT_OFF)
+$f31_lo = CmpLt %status 200
+$f31_hi = CmpGt %status 299
+$f31_bad = MaskOr $f31_lo $f31_hi
+If $f31_bad
+  Call 21(%req_id)
+  Return 0
+End
+$f31_ooff = Add BT_OUT_OFF 16
+%olen = Call 17($f31_ooff)
+%n = 0
+$f31_has = CmpGt %olen 24
+If $f31_has
+  $f31_ob = Sub %olen 24
+  %n = ShrU $f31_ob 3
+  $f31_big = CmpGt %n 64
+  If $f31_big
+    %n = 64
+  End
+End
+$f31_sh = Shl %status 32
+$f31_pk = BitOr $f31_sh %n
+ChanSend CHAN_EXT_WRITER_ACK $f31_pk
+%i = 0
+Block
+  Loop
+    $f31_lt = CmpLt %i %n
+    $f31_dn = MaskNot $f31_lt
+    BrIf $f31_dn 1
+    $f31_m8 = Mul %i 8
+    $f31_ioff0 = Add BT_OUT_PAYLOAD_OFF 24
+    $f31_ioff = Add $f31_ioff0 $f31_m8
+    %id = Call 17($f31_ioff)
+    ChanSend CHAN_EXT_WRITER_ACK %id
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
 
 output $fn_recv_ack

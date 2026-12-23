@@ -2555,8 +2555,223 @@ finally:
         proc_b.wait(timeout=3)
     except Exception:
         proc_b.kill()
+
+# ---- (d) LLM-extractor facts are mirrored to Qdrant; MCP memory_recall goes through Qdrant + the breaker ----
+llm_lock = threading.Lock()
+llm_calls = [0]
+LLM_FACTS = ["Customer prefers express courier delivery in District 7",
+             "Customer asked for gift wrapping on courier parcels"]
+
+class LlmHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(ln)
+        with llm_lock:
+            llm_calls[0] += 1
+        obj = {"extracted_facts": [
+            {"action": "ADD", "tier": "preference", "fact_text": LLM_FACTS[0], "edges": []},
+            {"action": "ADD", "tier": "episodic", "fact_text": LLM_FACTS[1], "edges": []}],
+            "updated_entity_summary": ""}
+        body = json.dumps({"id": "c1", "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(obj)}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+llm_port = free_port()
+llm_srv = http.server.ThreadingHTTPServer(("127.0.0.1", llm_port), LlmHandler)
+llm_srv.daemon_threads = True
+threading.Thread(target=llm_srv.serve_forever, daemon=True).start()
+
+def mcp_recall(port, ent, query, headers=None):
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+    hdrs.update(headers or {})
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "memory_recall", "arguments": {"entity_id": ent, "query": query, "top_k": 5}}})
+    st, raw = hreq(port, "POST", "/mcp", body, headers=hdrs)
+    assert st == 200, (st, raw)
+    res = json.loads(raw)["result"]
+    assert not res.get("isError", False), res
+    return json.loads(res["content"][0]["text"])
+
+def qd_puts():
+    with qd_lock:
+        return [e for e in qd_log if e["method"] == "PUT" and e["path"].startswith("/collections/mem_w4/points")]
+
+def wait_puts(n, timeout=6.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        pts = []
+        for e in qd_puts():
+            pts.extend(json.loads(e["body"])["points"])
+        if len(pts) >= n:
+            return pts
+        time.sleep(0.05)
+    raise AssertionError(("expected %d Qdrant upserts" % n, qd_log))
+
+emb_mode[0] = "fast"
+with qd_lock:
+    qd_mode[0] = "ok"
+    qd_log.clear()
+db_d = os.path.join(tmp_dir, "w4_d.db")
+seed_db(db_d)
+port_d = free_port()
+log_d = os.path.join(tmp_dir, "nepd_w4_d.log")
+env = dict(os.environ)
+env["NEP_EMBED_API_KEY"] = ""
+env["NEP_LLM_API_KEY"] = "llm-test-key-456"
+env["NEP_QDRANT_API_KEY"] = "qd-test-key-123"
+proc_d = subprocess.Popen([
+    nepd_bin, "serve", "--db", db_d, "--listen", f"127.0.0.1:{port_d}",
+    "--llm-provider", "openai", "--llm-url", f"http://127.0.0.1:{llm_port}/v1/chat/completions", "--llm-model", "m",
+    "--embed-provider", "ollama", "--embed-url", f"http://127.0.0.1:{emb_port}/api/embed",
+    "--embed-model", "m", "--embed-codec", "f32",
+    "--qdrant-url", f"http://127.0.0.1:{qd_port}", "--qdrant-collection", "mem_w4",
+    "--qdrant-timeout-ms", "500", "--debounce-ms", "300",
+    "--recall-embed-deadline-ms", "400", "--breaker-cooldown-ms", "1500",
+    "--connect-timeout-ms", "2000", "--http-timeout-ms", "5000",
+], stdout=open(log_d, "wb"), stderr=subprocess.STDOUT, env=env)
+try:
+    wait_health(port_d, proc_d, log_d)
+    # Raw messages (no explicit facts): debounce -> flush -> mock LLM extractor -> embedder -> writer -> Qdrant upsert
+    st, raw = hreq(port_d, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_w4", "session_id": "sx", "raw_content": "I like express courier to district 7 and gift wrapping please"}))
+    assert st == 202, (st, raw)
+    st, raw = hreq(port_d, "POST", "/v1/flush", "{}")
+    assert st == 200, (st, raw)
+    pts = wait_puts(2)
+    with llm_lock:
+        assert llm_calls[0] == 1, llm_calls
+    con = sqlite3.connect(db_d)
+    rows = con.execute("SELECT id, fact_text FROM memories WHERE id > 4 ORDER BY id").fetchall()
+    con.close()
+    assert [r[1] for r in rows] == LLM_FACTS, rows
+    want = sorted(point_id("", r[0]) for r in rows)
+    assert sorted(p["id"] for p in pts) == want, (sorted(p["id"] for p in pts), want)
+    for p in pts:
+        assert len(p["vector"]) == 8 and p["payload"]["entity_id"] == "ent_w4" and p["payload"]["is_active"] is True, p
+    assert all(e["key"] == "qd-test-key-123" and "wait=true" in e["path"] for e in qd_puts()), qd_puts()
+    print("    PASS: Wave 4 extractor facts are mirrored to Qdrant (ingest -> flush -> mock LLM -> upsert PUT, point ids %s = point_id(tenant, new memory id), 8-dim vector, entity/is_active payload)" % ", ".join(str(r[0]) for r in rows))
+    # MCP tools/call memory_recall: same recall handler => Qdrant search with api-key, entity filter, ids from Qdrant
+    with qd_lock:
+        qd_log.clear()
+        qd_state["ids"] = [(point_id("", rows[1][0]), 0.95)]
+    out = mcp_recall(port_d, "ent_w4", "express courier gift wrapping")
+    with qd_lock:
+        searches = [e for e in qd_log if e["method"] == "POST" and "points/search" in e["path"]]
+    assert len(searches) == 1 and searches[0]["key"] == "qd-test-key-123", qd_log
+    sb = json.dumps(json.loads(searches[0]["body"]))
+    assert "ent_w4" in sb and "is_active" in sb, sb
+    vh = [h for h in out["hits"] if h["vec_rank"] >= 1]
+    assert len(vh) == 1 and vh[0]["id"] == rows[1][0] and abs(vh[0]["cosine_sim"] - 0.95) < 0.01, out
+    print("    PASS: Wave 4 MCP tools/call memory_recall uses the Qdrant adapter (api-key header, entity filter, vector candidates from Qdrant ids)")
+    # MCP recall under a hung embedder: deadline + breaker => FTS5 fallback, embedder not hammered
+    release.clear()
+    with emb_lock:
+        emb_mode[0] = "hang"
+        base_calls = emb_calls[0]
+    time.sleep(0.1)
+    t0 = time.time()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+        futs = [ex.submit(mcp_recall, port_d, "ent_w4", "express courier") for _ in range(24)]
+        outs = [f.result(timeout=20) for f in futs]
+    wall = time.time() - t0
+    assert all(any("courier" in h["fact_text"] for h in o["hits"]) for o in outs), outs[0]
+    assert all(h["vec_rank"] == 0 for o in outs for h in o["hits"]), "hung embedder must give FTS5-only hits"
+    with emb_lock:
+        n_emb = emb_calls[0] - base_calls
+    assert n_emb <= 4, f"breaker did not protect the embedder via MCP ({n_emb} calls)"
+    assert wall < 6.0, wall
+    st, _ = hreq(port_d, "GET", "/health")
+    assert st == 200
+    print(f"    PASS: Wave 4 MCP memory_recall under a hung embedder: 24 calls all FTS5 fallback, wall={wall*1000:.0f}ms, embedder calls={n_emb} (breaker)")
+finally:
+    release.set()
+    proc_d.terminate()
+    try:
+        proc_d.wait(timeout=3)
+    except Exception:
+        proc_d.kill()
+
+# ---- (e) multi-tenant: X-Tenant-Id selects the DB, the Qdrant point id and the Qdrant tenant filter ----
+emb_mode[0] = "fast"
+with qd_lock:
+    qd_mode[0] = "ok"
+    qd_log.clear()
+    qd_state["ids"] = []
+tdir = os.path.join(tmp_dir, "w4_tenants")
+os.makedirs(tdir, exist_ok=True)
+port_e = free_port()
+log_e = os.path.join(tmp_dir, "nepd_w4_e.log")
+proc_e = subprocess.Popen([
+    nepd_bin, "serve", "--data-dir", tdir, "--tenant-pool-size", "4", "--listen", f"127.0.0.1:{port_e}",
+    "--llm-provider", "openai", "--llm-url", f"http://127.0.0.1:{llm_port}/v1/chat/completions", "--llm-model", "m",
+    "--embed-provider", "ollama", "--embed-url", f"http://127.0.0.1:{emb_port}/api/embed",
+    "--embed-model", "m", "--embed-codec", "f32",
+    "--qdrant-url", f"http://127.0.0.1:{qd_port}", "--qdrant-collection", "mem_w4",
+    "--qdrant-timeout-ms", "500", "--debounce-ms", "300",
+    "--connect-timeout-ms", "2000", "--http-timeout-ms", "5000",
+], stdout=open(log_e, "wb"), stderr=subprocess.STDOUT, env=env)
+try:
+    wait_health(port_e, proc_e, log_e)
+    for ten in ("tenant-a", "tenant-b"):
+        st, raw = hreq(port_e, "POST", "/v1/ingest", json.dumps({
+            "entity_id": "ent_mt", "session_id": "sm", "raw_content": "I like express courier and gift wrapping"}),
+            headers={"X-Tenant-Id": ten})
+        assert st == 202, (st, raw)
+        st, raw = hreq(port_e, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": ten})
+        assert st == 200, (st, raw)
+    pts = wait_puts(4)
+    bodies = {}
+    for e in qd_puts():
+        for p in json.loads(e["body"])["points"]:
+            bodies[p["id"]] = p
+    # each tenant DB has its own memory ids 1 and 2: the ids differ only through the tenant hash
+    want = {point_id(t, m) for t in ("tenant-a", "tenant-b") for m in (1, 2)}
+    assert set(bodies) == want, (sorted(bodies), sorted(want))
+    for t in ("tenant-a", "tenant-b"):
+        for m in (1, 2):
+            assert bodies[point_id(t, m)]["payload"].get("tenant_id") == t, bodies[point_id(t, m)]
+    print("    PASS: Wave 4 multi-tenant: extractor facts for tenant-a/tenant-b get distinct Qdrant point ids and tenant_id payload (fnv1a32(tenant)<<32 | memory id)")
+    for ten, other in (("tenant-a", "tenant-b"), ("tenant-b", "tenant-a")):
+        with qd_lock:
+            qd_log.clear()
+            qd_state["ids"] = [(point_id(ten, 2), 0.9)]
+        st, raw = hreq(port_e, "POST", "/v1/recall", json.dumps({"entity_id": "ent_mt", "query": "gift wrapping", "top_k": 5}),
+                       headers={"X-Tenant-Id": ten})
+        assert st == 200, (st, raw)
+        with qd_lock:
+            searches = [e for e in qd_log if e["method"] == "POST" and "points/search" in e["path"]]
+        assert len(searches) == 1, qd_log
+        sb = json.loads(searches[0]["body"])
+        sbs = json.dumps(sb)
+        assert ten in sbs and other not in sbs and "tenant_id" in sbs and "ent_mt" in sbs, sb
+        vh = [h for h in json.loads(raw)["hits"] if h["vec_rank"] >= 1]
+        assert len(vh) == 1 and vh[0]["id"] == 2, raw
+    print("    PASS: Wave 4 multi-tenant Qdrant search filters on the caller's tenant_id (REST recall, X-Tenant-Id), results resolved in that tenant's SQLite")
+    # same through MCP
+    with qd_lock:
+        qd_log.clear()
+        qd_state["ids"] = [(point_id("tenant-a", 1), 0.9)]
+    out = mcp_recall(port_e, "ent_mt", "express courier", headers={"X-Tenant-Id": "tenant-a"})
+    with qd_lock:
+        searches = [e for e in qd_log if e["method"] == "POST" and "points/search" in e["path"]]
+    assert len(searches) == 1 and "tenant-a" in searches[0]["body"].decode() and "tenant-b" not in searches[0]["body"].decode(), qd_log
+    assert any(h["vec_rank"] >= 1 and h["id"] == 1 for h in out["hits"]), out
+    print("    PASS: Wave 4 multi-tenant MCP memory_recall applies the same tenant filter")
+finally:
+    proc_e.terminate()
+    try:
+        proc_e.wait(timeout=3)
+    except Exception:
+        proc_e.kill()
     emb_srv.shutdown()
     qd_srv.shutdown()
+    llm_srv.shutdown()
 print("    PASS: Wave 4 QDRANT/BREAKER suite")
 PYEOF
 

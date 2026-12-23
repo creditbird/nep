@@ -5223,6 +5223,8 @@ local %queued = 26
 local %final_dim = 27
 local %qd_off = 28
 local %qd_n = 29
+local %rdelta = 30
+local %mfl = 31
 
 # Drain 8-byte eventfd counter
 SysRead %deb_evfd 1 0 8
@@ -5337,9 +5339,23 @@ Block
               Br 0
             End
           End
-          $f72_pst = Call http_wire::parse_request(%tot_req)
+          # --- WAVE4: MCP --- a tools/call replays the rewritten REST request, not the framed POST /mcp
+          %rdelta = 0
+          %mfl = Call 65(%found, TAIL_MCP_FLAG)
+          $f72_cmcp = CmpEq %mfl 1
+          If $f72_cmcp
+            %rdelta = Call 74(%tot_req)
+          End
+          $f72_cprx = Add %tot_req %rdelta
+          $f72_pst = Call http_wire::parse_request($f72_cprx)
           $f72_pok = CmpEq $f72_pst 0
           If $f72_pok
+            If $f72_cmcp
+              $f72_ctr = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+              $f72_ctr2 = Sub $f72_ctr %rdelta
+              RegionStore i64x1 6 META_TOTAL_REQ_LEN $f72_ctr2
+              Call 75()
+            End
             %queued = Call 54(%found, %req_id, 1)
           Else
             Call http_wire::write_error(500, 5)
@@ -5498,9 +5514,23 @@ Block
             End
           End
           %http_st = 200
-          $f72_rpst = Call http_wire::parse_request(%tot_req)
+          # --- WAVE4: MCP --- a tools/call replays the rewritten REST request, not the framed POST /mcp
+          %rdelta = 0
+          %mfl = Call 65(%found, TAIL_MCP_FLAG)
+          $f72_rcmcp = CmpEq %mfl 1
+          If $f72_rcmcp
+            %rdelta = Call 74(%tot_req)
+          End
+          $f72_rprx = Add %tot_req %rdelta
+          $f72_rpst = Call http_wire::parse_request($f72_rprx)
           $f72_rpok = CmpEq $f72_rpst 0
           If $f72_rpok
+            If $f72_rcmcp
+              $f72_rctr = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+              $f72_rctr2 = Sub $f72_rctr %rdelta
+              RegionStore i64x1 6 META_TOTAL_REQ_LEN $f72_rctr2
+              Call 75()
+            End
             Call 53(%found, 0, 1, %final_dim)
             $f72_ka_after = RegionLoad i64x1 6 META_KEEP_ALIVE
             $f72_was_ka = CmpEq %ka 1

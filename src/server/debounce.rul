@@ -175,6 +175,7 @@ import func nep_ext::qd_deactivate 20
 import func nep_codec::brk_allow 21
 import func nep_codec::brk_open_until 22
 import func nep_ext::apply_deadline 23
+import func nep_ext::qd_mirror_mem 52
 
 # Exported debounce pipeline API (36..40, exact frozen ABI)
 export func debounce::init 44
@@ -239,6 +240,7 @@ proof auto rule=func_sig target=nep_ext::qd_deactivate lo=2 hi=i64,i64 witness=i
 proof auto rule=func_sig target=nep_codec::brk_allow lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_codec::brk_open_until lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_ext::apply_deadline lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_ext::qd_mirror_mem lo=3 hi=i64,i64,i64 witness=i64
 
 # Local helper & worker signatures (16..35)
 proof auto rule=func_sig target=24 lo=1 hi=i64 witness=i64
@@ -297,6 +299,7 @@ func_region_effect func=nep_ext::qd_deactivate slots=4,7..=9,15..=27 pre=owned p
 func_region_effect func=nep_codec::brk_allow slot=none pre=owned post=owned
 func_region_effect func=nep_codec::brk_open_until slot=none pre=owned post=owned
 func_region_effect func=nep_ext::apply_deadline slot=4 pre=owned post=owned
+func_region_effect func=nep_ext::qd_mirror_mem slots=4,7..=9,11..=27 pre=owned post=owned
 
 # Local & exported function region effects
 func_region_effect func=24 slot=0 pre=owned post=owned
@@ -1530,6 +1533,9 @@ local %st = 20
 local %tot_wp = 21
 local %tid_hash = 22
 local %qd_dim = 23
+local %n_ids = 24
+local %k = 25
+local %qd_on = 26
 
 RegionNew u8x1 0 DEB_PKT_CAP
 RegionNew i64x1 1 DEB_STATE_CAP
@@ -1724,6 +1730,74 @@ Block
                   $f35_aok = MaskNot $f35_abad
                   If $f35_aok
                     Call 49(%tid_hash, %kept, 0)
+                    # --- WAVE4: mirror the extractor-created facts to Qdrant (best effort, breaker-gated) ---
+                    # The writer follows a 2xx ack with n extra acks, one new memory id each (n in the low 32 bits).
+                    %n_ids = BitAnd $f35_ack 4294967295
+                    $f35m_nbig = CmpGt %n_ids 64
+                    If $f35m_nbig
+                      %n_ids = 64
+                    End
+                    $f35m_qen3 = Call 29(CFG_QD_EN)
+                    %qd_on = CmpEq $f35m_qen3 1
+                    $f35m_nhas = CmpGt %n_ids 0
+                    $f35m_qgo = MaskAnd %qd_on $f35m_nhas
+                    %ent_len = 0
+                    If $f35m_qgo
+                      # entity (batch header: u16 len at +92, bytes at +94) -> ext.buf[EXT_UPD_ENT_OFF..]
+                      $f35m_el_o = Add EXT_BATCH_OFF 92
+                      %ent_len = Call 28($f35m_el_o)
+                      $f35m_elbig = CmpGt %ent_len 256
+                      If $f35m_elbig
+                        %ent_len = 256
+                      End
+                      %i = 0
+                      Block
+                        Loop
+                          $f35m_elt = CmpLt %i %ent_len
+                          $f35m_edn = MaskNot $f35m_elt
+                          BrIf $f35m_edn 1
+                          $f35m_esp0 = Add EXT_BATCH_OFF 94
+                          $f35m_esp = Add $f35m_esp0 %i
+                          $f35m_eb = RegionLoad u8x1 4 $f35m_esp
+                          $f35m_edp = Add EXT_UPD_ENT_OFF %i
+                          RegionStore u8x1 4 $f35m_edp $f35m_eb
+                          %i = Add %i 1
+                          Br 0
+                        End
+                      End
+                      # tenant -> ext.buf[OFF_QD_TEN..]
+                      %i = 0
+                      Block
+                        Loop
+                          $f35m_xtl = CmpLt %i %tid_len
+                          $f35m_xtd = MaskNot $f35m_xtl
+                          BrIf $f35m_xtd 1
+                          $f35m_xsp = Add 28 %i
+                          $f35m_xtb = RegionLoad u8x1 0 $f35m_xsp
+                          $f35m_xdp = Add OFF_QD_TEN %i
+                          RegionStore u8x1 4 $f35m_xdp $f35m_xtb
+                          %i = Add %i 1
+                          Br 0
+                        End
+                      End
+                    End
+                    %k = 0
+                    Block
+                      Loop
+                        $f35m_klt = CmpLt %k %n_ids
+                        $f35m_kdn = MaskNot $f35m_klt
+                        BrIf $f35m_kdn 1
+                        %mem_id = Call writer_worker::recv_ext_ack()
+                        $f35m_mpos = CmpGt %mem_id 0
+                        $f35m_mgo = MaskAnd $f35m_mpos %qd_on
+                        If $f35m_mgo
+                          Call nep_ext::qd_mirror_mem(%mem_id, %ent_len, %tid_len)
+                        End
+                        %k = Add %k 1
+                        Br 0
+                      End
+                    End
+                    # --- end WAVE4 ---
                   End
                 End
               End

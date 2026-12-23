@@ -118,6 +118,7 @@ const EINPROGRESS = 115
 const SQLITE_ROW = 100
 const STMT_EXT_SUM = 40
 const STMT_EXT_MEMS = 41
+const STMT_EXT_EMB = 42
 
 const KIND_OPENAI_LLM = 1
 const KIND_GEMINI_LLM = 2
@@ -195,6 +196,9 @@ import func nep_codec::qd_parse_search 38
 import func nep_codec::qd_point_id 39
 import func nep_codec::brk_allow 40
 import func nep_codec::brk_open_until 41
+import func sqlitx::bind_int64 81
+import func sqlitx::column_blob 82
+import func nep_vec::decode_blob_to_cand 83
 
 # Exported functions (61..65, exact frozen ABI)
 export func nep_ext::init 68
@@ -206,6 +210,7 @@ export func nep_ext::qd_search 77
 export func nep_ext::qd_upsert 78
 export func nep_ext::qd_deactivate 79
 export func nep_ext::apply_deadline 80
+export func nep_ext::qd_mirror_mem 84
 
 # libc FFI imports (all worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getaddrinfo" params=ptr_nul,ptr_nul,ptr_ro,ptr_mut ret=i64 worker_safe=true
@@ -243,6 +248,7 @@ data seg 0 {
   DEF_GEM_EMB = "text-embedding-004"
   Q_EXT_SUM = "SELECT summary_text FROM entity_summaries WHERE entity_id = ?1"
   Q_EXT_MEMS = "SELECT id, tier, fact_text FROM memories WHERE entity_id = ?1 AND valid_until IS NULL ORDER BY id DESC LIMIT 20"
+  Q_EXT_EMB = "SELECT embedding FROM memories WHERE id = ?1 AND embedding IS NOT NULL"
   S_HEX = "0123456789abcdef"
   S_U00 = "\\u00"
   J_MODEL_PFX = "{\"model\":\""
@@ -337,6 +343,9 @@ proof auto rule=func_sig target=nep_codec::qd_parse_search lo=1 hi=i64 witness=i
 proof auto rule=func_sig target=nep_codec::qd_point_id lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_codec::brk_allow lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_codec::brk_open_until lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=81 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=82 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=83 lo=3 hi=i64,i64,i64 witness=i64
 
 # Local helper signatures (35..60)
 proof auto rule=func_sig target=42 lo=1 hi=i64 witness=i64
@@ -380,6 +389,7 @@ proof auto rule=func_sig target=nep_ext::qd_search lo=4 hi=i64,i64,i64,i64 witne
 proof auto rule=func_sig target=nep_ext::qd_upsert lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_ext::qd_deactivate lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_ext::apply_deadline lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_ext::qd_mirror_mem lo=3 hi=i64,i64,i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=5 pre=owned post=owned
@@ -424,6 +434,9 @@ func_region_effect func=nep_codec::qd_parse_search slots=10..=13,15,16 pre=owned
 func_region_effect func=nep_codec::qd_point_id slot=14 pre=owned post=owned
 func_region_effect func=nep_codec::brk_allow slot=none pre=owned post=owned
 func_region_effect func=nep_codec::brk_open_until slot=none pre=owned post=owned
+func_region_effect func=81 slot=18 pre=owned post=owned
+func_region_effect func=82 slots=18,20 pre=owned post=owned
+func_region_effect func=83 slots=14,16 pre=owned post=owned
 
 # Local helper region effects (35..60)
 func_region_effect func=42 slot=none pre=owned post=owned
@@ -467,6 +480,7 @@ func_region_effect func=nep_ext::qd_search slots=0..=16 pre=owned post=owned
 func_region_effect func=nep_ext::qd_upsert slots=0..=16 pre=owned post=owned
 func_region_effect func=nep_ext::qd_deactivate slots=0..=16 pre=owned post=owned
 func_region_effect func=nep_ext::apply_deadline slot=0 pre=owned post=owned
+func_region_effect func=nep_ext::qd_mirror_mem slots=0..=16,18..=21 pre=owned post=owned
 
 # ============================================================================
 # Local Helpers (35..60)
@@ -4344,6 +4358,108 @@ If $f80_has
   If $f80_r
     _ = Call 47(CFG_READ_TO, %dl)
   End
+End
+Return 0
+End
+
+# Func 84: nep_ext::qd_mirror_mem(mem_id, ent_len, tid_len) -> 0 (skipped/ok) | 1 (sent) | <0
+# WAVE4: Qdrant mirror of one memory created by the LLM extractor. The new id comes from the writer ack; the stored
+# embedding is read back from the tenant reader (embedding BLOB), decoded into nep.vec_cand and handed to qd_upsert.
+# Entity at ext.buf[OFF_UPD_ENT..], tenant at ext.buf[OFF_QD_TEN..]. Best effort: never fails the extraction.
+Func nep_ext::qd_mirror_mem
+local %mem_id = 0
+local %el = 1
+local %tl = 2
+local %now = 3
+local %until = 4
+local %rc = 5
+local %i = 6
+local %blen = 7
+local %dim = 8
+local %res = 9
+$f84_en = Call 45(CFG_QD_EN)
+$f84_off_e = CmpEq $f84_en 1
+$f84_off = MaskNot $f84_off_e
+If $f84_off
+  Return 0
+End
+%now = Call 73()
+%until = Call 45(OFF_QD_UNTIL)
+$f84_al = Call nep_codec::brk_allow(%until, %now)
+$f84_cl = CmpEq $f84_al 0
+If $f84_cl
+  Return 0
+End
+$f84_hl = RegionLen 18
+$f84_h0 = CmpLt $f84_hl 42
+If $f84_h0
+  Return 0
+End
+$f84_db = RegionLoad i64x1 18 0
+$f84_dbz = CmpEq $f84_db 0
+If $f84_dbz
+  Return 0
+End
+$f84_sl = RegionLen 19
+$f84_ssm = CmpLt $f84_sl 256
+If $f84_ssm
+  $f84_sgr = Sub 256 $f84_sl
+  RegionGrow 19 $f84_sgr
+End
+%i = 0
+Block
+  Loop
+    $f84_q = CmpLt %i Q_EXT_EMB.len
+    $f84_d = MaskNot $f84_q
+    BrIf $f84_d 1
+    $f84_s = Add Q_EXT_EMB.off %i
+    $f84_b = ConstDataLoad u8x1 0 $f84_s
+    RegionStore u8x1 19 %i $f84_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+%blen = 0
+%rc = Call sqlitx::prepare(Q_EXT_EMB.len, STMT_EXT_EMB)
+$f84_pok = CmpEq %rc 0
+If $f84_pok
+  _ = Call 81(STMT_EXT_EMB, 1, %mem_id)
+  %rc = Call sqlitx::step(STMT_EXT_EMB)
+  $f84_row = CmpEq %rc SQLITE_ROW
+  If $f84_row
+    %blen = Call 82(STMT_EXT_EMB, 0)
+  End
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+End
+$f84_bn = CmpLt %blen 1
+$f84_bb = CmpGt %blen 65536
+$f84_bbad = MaskOr $f84_bn $f84_bb
+If $f84_bbad
+  Return 0
+End
+$f84_al2 = RegionLen 14
+$f84_asm = CmpLt $f84_al2 %blen
+If $f84_asm
+  $f84_agr = Sub %blen $f84_al2
+  RegionGrow 14 $f84_agr
+End
+%i = 0
+Block
+  Loop
+    $f84_cl2 = CmpLt %i %blen
+    $f84_cd2 = MaskNot $f84_cl2
+    BrIf $f84_cd2 1
+    $f84_cb = RegionLoad u8x1 20 %i
+    RegionStore u8x1 14 %i $f84_cb
+    %i = Add %i 1
+    Br 0
+  End
+End
+%dim = Call 83(0, %blen, 0)
+$f84_dok = CmpGt %dim 0
+If $f84_dok
+  %res = Call 78(%mem_id, %dim, %el, %tl)
+  Return %res
 End
 Return 0
 End

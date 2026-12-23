@@ -61,7 +61,9 @@ NEP separates memory into three tiers with strict capability isolation (`cap NON
   - **Fallback**: a Qdrant error, timeout or non-2xx response falls back to the local SQLite cosine scan for that request; Qdrant has its own circuit breaker (same cooldown) so a dead backend is not hammered.
   - **Write path** (best-effort, after the SQLite commit, never blocks or fails the writer): new embedded memories are upserted with `PUT /collections/{collection}/points?wait=true`, and `POST /v1/invalidate` sets `is_active = false` through `POST /collections/{collection}/points/payload?wait=true`.
   - **Point id**: `((fnv1a32(tenant_id) & 0x7FFFFFFF) << 32) | memory_id`, which keeps ids unique across tenants (an empty tenant hashes the empty string).
-  - **Limitations**: only memories written after the adapter is enabled are mirrored (no backfill), and facts created by the LLM extraction path are not mirrored yet; while Qdrant answers, only mirrored memories are vector candidates (other memories stay reachable via FTS5). Create the collection beforehand with a vector size equal to the embedding dimension and cosine distance.
+  - **Extractor facts**: facts created by the LLM extraction path are mirrored too. After the writer commits an extracted batch it acknowledges the new memory ids, and the extractor worker upserts each stored embedding to Qdrant (same point id scheme, `entity_id` / `is_active` / `tenant_id` payload). Failures are best-effort and never fail the ingest.
+  - **MCP**: `tools/call memory_recall` over stdio and `POST /mcp` is rewritten into the same recall handler, so it uses the same embed deadline, circuit breaker, Qdrant search and tenant filter (`X-Tenant-Id` header or `tenant_id` argument) as `POST /v1/recall`.
+  - **Limitations**: only memories written after the adapter is enabled are mirrored (no backfill); while Qdrant answers, only mirrored memories are vector candidates (other memories stay reachable via FTS5). Create the collection beforehand with a vector size equal to the embedding dimension and cosine distance.
 
 ## Prerequisites
 
