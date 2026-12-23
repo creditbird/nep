@@ -1,0 +1,227 @@
+<h1 align="center">NEP</h1>
+
+<p align="center">
+  Bộ nhớ như con người cho AI agent và ứng dụng chat.<br>
+  Gói gọn trong 1 tệp chạy native thuần <a href="https://github.com/rul-lang/rul">Rul</a> — nhanh, ưu tiên cục bộ và mã nguồn mở.
+</p>
+
+<p align="center">
+  <a href="#bắt-đầu-nhanh">Bắt đầu nhanh</a> ·
+  <a href="#kết-nối-ai-agent-mcp--hooks">MCP &amp; Hooks</a> ·
+  <a href="#http-api--cli">HTTP API</a> ·
+  <a href="#hiệu-năng-thực-đo">Hiệu năng</a> ·
+  <a href="https://github.com/creditbird/nep/releases/latest">Tải xuống</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/creditbird/nep/releases/latest"><img src="https://img.shields.io/github/v/release/creditbird/nep" alt="Release"></a>
+  <a href="https://github.com/creditbird/nep/actions/workflows/ci.yml"><img src="https://github.com/creditbird/nep/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Rul-v1.3.1%2B_Pure_.rul-0f766e.svg" alt="Pure Rul">
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT_OR_Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> · <strong>Tiếng Việt</strong>
+</p>
+
+---
+
+## Giới thiệu
+
+NEP cung cấp bộ nhớ dài hạn cho trợ lý AI và bot chăm sóc khách hàng — phản hồi nhanh, nhớ lịch sử chính xác và giữ toàn bộ dữ liệu ngay trên máy của bạn.
+
+Toàn bộ hệ thống gói gọn trong một tệp nhị phân native khoảng `420 KB` (`nepd`) chạy trên một tệp SQLite (`WAL` + `FTS5`) duy nhất — không cần Docker, không cần graph database và **không gọi LLM** khi truy vấn ký ức.
+
+## Vì sao chọn NEP
+
+Các giải pháp bộ nhớ cho AI hiện nay thường rơi vào 3 nhóm:
+
+- **Dịch vụ bộ nhớ đám mây**: dễ bắt đầu nhưng đẩy dữ liệu khách hàng ra ngoài và cộng thêm độ trễ mạng ở mỗi lượt hỏi.
+- **Hệ thống đồ thị + vector cồng kềnh**: Neo4j, Qdrant, nhiều worker Python và gọi LLM ở mỗi lần đọc — khó vận hành và tốn chi phí.
+- **SQLite hoặc ghi chú Markdown thuần**: gọn nhẹ nhưng thiếu tìm kiếm lai (từ khóa + vector), lịch sử thay đổi theo thời gian, cơ chế phai mờ ký ức và rào chắn an toàn.
+
+**NEP là mảnh ghép còn thiếu**: một tệp nhị phân native siêu nhẹ trên SQLite — đọc ngữ cảnh dưới `1 ms`, truy xuất lai 0-LLM, giữ trọn lịch sử lưỡng thời gian, tích hợp sẵn cả HTTP REST và MCP.
+
+## Tính năng cốt lõi
+
+- **Bộ nhớ 3 tầng**: Tóm tắt hồ sơ nóng đọc `O(1)` (Tầng 0), tri thức chuẩn chỉ-đọc đồng bộ từ Markdown qua SHA-256 (Tầng 1) và sự thật nguyên tử lưỡng thời gian kèm đồ thị 1-hop (Tầng 2).
+- **Truy xuất lai 0-LLM**: Định tuyến truy vấn Byte-DFA, tìm kiếm toàn văn SQLite FTS5 (hỗ trợ đầy đủ tiếng Việt có dấu/không dấu kể cả `đ`/`Đ -> d`), quét vector SIMD (`f32` / `Sq8` / `f64`), trộn RRF (`k=60`), tăng cường Hebbian, học phản hồi EMA và phai mờ theo tầng.
+- **Đường ghi thông minh & bất đồng bộ**: Hàng đợi gom tin nhắn vụn (30 giây / 6 tin), trích xuất 3-trong-1 chỉ gọi 1 lần LLM (OpenAI-compatible / Gemini), nhúng vector qua Ollama/OpenAI/Gemini (tự hạ cấp về FTS5 khi offline) và luồng ghi SQLite WAL chuyên biệt (`0% SQLITE_BUSY`).
+- **Rào chắn an toàn tích hợp sẵn**: Chặn PII, số thẻ tín dụng (Luhn), API key và JWT trước khi lưu; thoát ký tự và bọc kết quả bằng thẻ XML chỉ-dữ-liệu để chống prompt injection.
+- **HTTP, MCP, CLI Hooks & C-ABI**: REST API, MCP qua `stdio` & Streamable HTTP (`POST /mcp`), bộ hook có sẵn cho Agent ([`plugins/nep/`](plugins/nep/)), pool đa khách hàng (multi-tenant), tùy chọn Qdrant và thư viện chia sẻ C-ABI (`libnep_core`).
+
+## Bắt đầu nhanh
+
+### 1. Tải bản dựng sẵn
+
+Tải từ [GitHub Releases](https://github.com/creditbird/nep/releases/latest) (kèm mã kiểm tra `SHA256SUMS`):
+
+| Nền tảng | Tệp nhị phân | Mức kiểm chứng |
+| :--- | :--- | :--- |
+| Linux `x86_64` | `nepd-x86_64` | Kiểm thử CI + E2E đầy đủ |
+| Linux `aarch64` | `nepd-aarch64` | Biên dịch chéo ELF64 |
+| macOS Apple Silicon | `nepd-aarch64-macos` | Biên dịch chéo Mach-O 64 |
+| Windows `x86_64` | `nepd-x86_64-windows.exe` | Biên dịch chéo PE32+ |
+| Thư viện C-ABI (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 83/83 bài kiểm tra C-ABI |
+
+Yêu cầu máy có sẵn `libsqlite3` và `libssl`/`libcrypto` (OpenSSL 3).
+
+### 2. Chạy server
+
+```bash
+chmod +x nepd-x86_64
+./nepd-x86_64 serve --db ./nep.db --listen 127.0.0.1:8080
+```
+
+### 3. Lưu, truy xuất và lấy ngữ cảnh tức thì
+
+```bash
+# Lưu ký ức mới (trả 202 Accepted)
+curl -sS -X POST http://127.0.0.1:8080/v1/ingest \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "entity_id": "cust_01",
+    "session_id": "s1",
+    "raw_content": "Giao hàng về Quận 7, TP.HCM nhé.",
+    "updated_entity_summary": "Khách hàng nhận hàng tại Quận 7, TP.HCM.",
+    "facts": [{ "action": "ADD", "fact_text": "Địa chỉ giao hàng tại Quận 7, TP.HCM", "tier": "core" }]
+  }'
+
+# Lấy ngữ cảnh đầu phiên tức thì (Tầng 0 + ký ức cốt lõi, < 1 ms)
+curl -sS http://127.0.0.1:8080/v1/context/cust_01
+
+# Truy xuất lai 0-LLM (khớp cả tiếng Việt không dấu, trả kết quả + khối XML an toàn)
+curl -sS -X POST http://127.0.0.1:8080/v1/recall \
+  -H 'Content-Type: application/json' \
+  -d '{ "entity_id": "cust_01", "query": "dia chi giao hang quan 7" }'
+```
+
+## Kết nối AI Agent (MCP & Hooks)
+
+### MCP Server (`stdio` hoặc Streamable HTTP)
+
+Khai báo trong cấu hình MCP của Claude Code, Cursor hoặc Antigravity CLI:
+
+```json
+{
+  "mcpServers": {
+    "nep": {
+      "command": "nepd",
+      "args": ["mcp", "--db", "~/.local/share/nep/memory.db"]
+    }
+  }
+}
+```
+
+Hoặc kết nối qua Streamable HTTP tại `http://127.0.0.1:8080/mcp` khi đang chạy `nepd serve`.
+
+| Công cụ MCP | Chức năng |
+| :--- | :--- |
+| `memory_get_context_bundle` | Lấy tóm tắt nóng và các ký ức cốt lõi dạng XML đã thoát ký tự. |
+| `memory_recall` | Truy xuất lai (FTS5 + vector + đồ thị 1-hop + phai mờ); hỗ trợ hỏi lịch sử quá khứ. |
+| `memory_save` | Lưu lượt hội thoại hoặc sự thật nguyên tử; tự chặn PII/secret trước khi ghi. |
+| `memory_record_feedback` | Cập nhật điểm tin cậy EMA từ phản hồi đúng/sai. |
+| `memory_invalidate_fact` | Đóng hiệu lực ký ức cũ mà vẫn bảo toàn lịch sử đối chiếu. |
+
+### CLI Lifecycle Hooks
+
+Plugin dựng sẵn nằm tại [`plugins/nep/`](plugins/nep/). Các lệnh hook đọc JSON qua `stdin`, làm việc thẳng với tệp SQLite cục bộ (không cần bật daemon nền) và luôn in JSON hợp lệ ra `stdout`:
+
+- `nepd hook session-start` — nạp `<entity_memory_context>` ngay đầu phiên.
+- `nepd hook pre-invocation` — bơm `<recalled_memories>` liên quan cho đúng lượt hỏi hiện tại (không làm phình ngữ cảnh).
+- `nepd hook on-stop` — ghi nhận lượt hội thoại vừa kết thúc qua bộ lọc PII.
+
+## HTTP API & CLI
+
+| Endpoint / Lệnh | Chức năng |
+| :--- | :--- |
+| `GET /health` | Kiểm tra trạng thái sống và cơ sở dữ liệu. |
+| `GET /v1/context/{entity_id}` | Tóm tắt nóng Tầng 0 + ký ức `core` (`< 1 ms`). |
+| `POST /v1/recall` | Truy xuất lai theo bộ định tuyến Byte-DFA + cạnh 1-hop + XML (`< 10 ms`). |
+| `POST /v1/ingest` | Ghi `episodes`, sự thật `ADD`/`SUPERSEDE` và xếp hàng trích xuất bất đồng bộ (`202`, `< 2 ms`). |
+| `POST /v1/flush` | Xả ngay các phiên đang chờ trong hàng đợi debounce và trả thống kê trích xuất. |
+| `POST /v1/feedback` | Cập nhật `feedback_weight` theo công thức EMA (`alpha = 0.30` tường minh / `0.15` ngầm định). |
+| `POST /v1/invalidate` | Gắn `valid_until` cho ký ức hết hiệu lực mà không xóa lịch sử. |
+| `POST /mcp` | Cổng MCP Streamable HTTP (dùng chung 5 công cụ với `nepd mcp`). |
+| `nepd sync-canonical --dir <path> --db <path>` | Đồng bộ một chiều file Markdown quy định/bảng giá vào Tầng 1 chỉ-đọc theo SHA-256. |
+
+Chạy `nepd --help` để xem toàn bộ cờ dòng lệnh và biến môi trường.
+
+<details>
+<summary><strong>Trích xuất LLM tự động, nhúng vector cục bộ &amp; chế độ đa khách hàng (Multi-Tenant)</strong></summary>
+
+```bash
+# Đồng bộ thư mục chính sách/SOP Markdown chỉ-đọc (Tầng 1)
+nepd sync-canonical --dir ./policies --db ./data/nep.db
+
+# Chạy đa khách hàng + trích xuất LLM 1-lần + nhúng vector bằng Ollama cục bộ
+NEP_LLM_API_KEY="$OPENAI_API_KEY" nepd serve \
+  --data-dir ./data/tenants \
+  --tenant-pool-size 16 \
+  --listen 127.0.0.1:8080 \
+  --debounce-ms 30000 --debounce-max-msgs 6 \
+  --llm-provider openai --llm-url https://api.openai.com/v1/chat/completions --llm-model gpt-4o-mini \
+  --embed-provider ollama --embed-url http://127.0.0.1:11434/api/embed --embed-model nomic-embed-text --embed-codec f32
+```
+
+- **Nhà cung cấp hỗ trợ**: LLM hỗ trợ `openai` (tương thích OpenAI) và `gemini`; Embedding hỗ trợ `ollama`, `openai`, `gemini` với `--embed-codec f32|sq8|f64`.
+- **Đa khách hàng (Multi-tenant)**: Truyền `--data-dir <dir>` (`NEP_DATA_DIR`) và định tuyến theo header `X-Tenant-Id` hoặc trường `tenant_id` (`^[A-Za-z0-9_-]{1,64}$`). Chế độ đơn tệp `--db` vẫn là mặc định.
+- **Lưu ý hệ thống tệp Btrfs trên Linux**: Chạy `chattr +C ./data` trước khi tạo DB SQLite WAL để tránh tăng đột biến độ trễ ghi do Copy-on-Write.
+
+</details>
+
+<details>
+<summary><strong>Chống treo (Circuit Breaker), Qdrant tùy chọn &amp; quy tắc bảo mật Hook</strong></summary>
+
+- **Deadline & Circuit Breaker cho Embedder**: `--recall-embed-deadline-ms` (mặc định `800`) giới hạn thời gian chờ nhúng truy vấn; lỗi/timeout đầu tiên sẽ mở cầu dao (`--breaker-cooldown-ms`, mặc định `30000`, tăng dần tối đa `8x`) để `recall` hạ cấp tức thì về SQLite FTS5, không làm nghẽn kết nối.
+- **Kiểm tra khóa & chống SSRF**: `NEP_LLM_API_KEY`, `NEP_EMBED_API_KEY`, `NEP_QDRANT_API_KEY` từ chối ký tự `\r`/`\n` ngay lúc khởi động (mã thoát `2`) và được xóa trắng khỏi bộ đệm gửi ngay sau khi dùng. Chặn các dải metadata đám mây (`169.254.0.0/16`, `0.0.0.0/8`, `fe80::/10`, `::`).
+- **Tùy chọn Qdrant REST**: Bật khi truyền đủ `--qdrant-url` (`NEP_QDRANT_URL`) và `--qdrant-collection` (`NEP_QDRANT_COLLECTION`, kèm `NEP_QDRANT_API_KEY` và `--qdrant-timeout-ms 2000`). SQLite vẫn là nguồn chân lý; khi Qdrant lỗi sẽ tự hạ cấp về quét cục bộ. *(Chỉ đồng bộ các ký ức ghi sau khi bật Qdrant; cần tạo sẵn collection đúng số chiều và độ đo cosine.)*
+- **Quy tắc đường dẫn cho `on-stop`**: Từ chối `..`, byte NUL, tệp không phải regular file, tệp `> 256 MiB` và thư mục cha là symlink dưới `$HOME` (chỉ đọc tối đa 3 MiB cuối khi `NO_TOOL_CALL`).
+
+</details>
+
+<details>
+<summary><strong>Nhúng trực tiếp qua thư viện chia sẻ C-ABI (<code>libnep_core.so</code> + <code>nep_core.h</code>)</strong></summary>
+
+Biên dịch lõi `CAP_NONE` thành thư viện chia sẻ `RLFX v1` (`9` region tĩnh, `49.8 KB`):
+
+```bash
+./scripts/build.sh shared
+```
+
+Xuất 9 hàm trả về `rul_abi_result_t` (bắt lỗi biên fail-closed `-1..-4` và `70`, không làm sập tiến trình chủ):
+`nep_normalize_vi`, `nep_route_query`, `nep_check_pii`, `nep_check_luhn`, `nep_assign_vec_ranks`, `nep_score_final`, `nep_cosine_blob`, `nep_ema_update`, `nep_check_valid_window`.
+
+</details>
+
+## Hiệu năng thực đo
+
+Đo trực tiếp trên Linux `x86_64` (bản phát hành `build/nepd`, nhị phân native AVX2 `426.8 KB`, `54 / 64` region tĩnh của Rul):
+
+| Tác vụ | p50 | p95 | Ghi chú |
+| :--- | ---: | ---: | :--- |
+| `GET /v1/context/{entity_id}` | `0.09 ms` | `0.15 ms` | Đọc `O(1)` tóm tắt nóng Tầng 0 + ký ức cốt lõi |
+| `POST /v1/recall` (500 ký ức, tìm kiếm lai) | `0.68 ms` | `1.81 ms` | 0 LLM calls; `0.6–0.7 ms` khi cầu dao embedder mở |
+| `POST /v1/ingest` | `0.16 ms` | `0.33 ms` | `202 Accepted`; `0% SQLITE_BUSY` dưới tải hỗn hợp 16 luồng |
+| `nepd hook session-start` (khởi động lạnh, có DB) | `1.82 ms` | `2.09 ms` | Gồm toàn bộ `fork` + `exec` + đọc SQLite (120 lượt) |
+| `nepd hook pre-invocation` (khởi động lạnh, có DB) | `2.36 ms` | `2.72 ms` | Gồm toàn bộ `fork` + `exec` + truy xuất lai (120 lượt) |
+| `nepd hook on-stop` (khởi động lạnh, 2 bước) | `2.69 ms` | `3.53 ms` | Gồm toàn bộ `fork` + `exec` + lọc PII + ghi SQLite |
+
+Kiểm chứng tự động: `21/21` kiểm tra tĩnh `O(N)`, `102/102` kiểm thử song song `Tier 0 == Native AOT` khớp từng bit, `83/83` bài kiểm tra C-ABI và bộ E2E HTTP/MCP/Hook đầy đủ.
+
+## Tự biên dịch từ mã nguồn
+
+**Yêu cầu**: [Rul](https://github.com/rul-lang/rul/releases) `v1.3.1+`, thư mục `stdlib/` của Rul (`RUL_STDLIB`), [`rul-ext`](https://github.com/rul-lang/rul-ext) (`RUL_EXT`), SQLite 3 (`libsqlite3`) và OpenSSL 3 (`libssl`, `libcrypto`).
+
+```bash
+export RUL_STDLIB=/path/to/rul/stdlib
+export RUL_EXT=/path/to/rul-ext
+
+./scripts/build.sh          # check -> test-core (Tier 0 == AOT) -> build/nepd
+./scripts/build.sh e2e      # chạy bộ kiểm thử tích hợp HTTP, MCP, hook & hiệu năng
+./scripts/build.sh all      # kiểm tra, build 4 nền tảng & thư viện chia sẻ C-ABI
+```
+
+## Giấy phép
+
+Phát hành theo giấy phép kép [Apache License, Version 2.0](LICENSE-APACHE) hoặc [MIT License](LICENSE-MIT), tùy chọn theo nhu cầu sử dụng.
