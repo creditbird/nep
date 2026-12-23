@@ -1,0 +1,1950 @@
+# NEP Core Module: SIMD Vector Math, L2 Normalization, Blob Codec & Sq8 Rerank (CAP_NONE)
+# Regions: imports nep.scratch_a (0); exports nep.vec_query (1), nep.vec_cand (2), nep.vec_scores (3).
+# Columnar SIMD leaf kernels use RegionColumn f64x8 + Mul/Fma/Add + RegionColumnStore +
+# ReduceSum + AssertContract (pol=simd) for bit-exact Tier 0 == Native AOT parity.
+cap NONE
+default fg=1 pol=simd
+
+import region nep.scratch_a 0
+export region nep.vec_query 1
+export region nep.vec_cand 2
+export region nep.vec_scores 3
+
+export func nep_vec::init 12
+export func nep_vec::l2_normalize_query 13
+export func nep_vec::decode_blob_to_cand 14
+export func nep_vec::encode_blob_f64 15
+export func nep_vec::dot_single_simd 16
+export func nep_vec::cosine_blob 17
+export func nep_vec::dot8_batch_scan 18
+export func nep_vec::sq8_fast_scan_rerank 19
+
+const QUERY_CAP = 4096
+const CAND_CAP = 262144
+const SCORES_CAP = 65536
+
+proof 1 rule=loop_bound target=0 lo=0 hi=16 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=4096 witness=0
+proof 3 rule=loop_bound target=0 lo=0 hi=65536 witness=0
+proof 4 rule=loop_bound target=0 lo=0 hi=262144 witness=0
+proof 5 rule=loop_bound target=0 lo=0 hi=8 witness=0
+proof 6 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
+proof 7 rule=region_decl target=1 lo=0 hi=4096 witness=f64:plain
+proof 8 rule=region_decl target=2 lo=0 hi=262144 witness=f64:plain
+proof 9 rule=region_decl target=3 lo=0 hi=65536 witness=f64:plain
+
+proof 10 rule=func_sig target=0 lo=1 hi=i64 witness=f64
+proof 11 rule=func_sig target=1 lo=1 hi=i64 witness=f64
+proof 12 rule=func_sig target=2 lo=2 hi=f64,i64 witness=f64
+proof 13 rule=func_sig target=3 lo=1 hi=i64 witness=f64
+proof 14 rule=func_sig target=4 lo=1 hi=i64 witness=f64
+proof 15 rule=func_sig target=5 lo=2 hi=f64,i64 witness=i64
+proof 16 rule=func_sig target=6 lo=2 hi=f64,i64 witness=i64
+proof 17 rule=func_sig target=7 lo=1 hi=i64 witness=f64
+proof 18 rule=func_sig target=8 lo=2 hi=i64,f64 witness=f64
+proof 19 rule=func_sig target=9 lo=1 hi=i64 witness=f64
+proof 20 rule=func_sig target=10 lo=1 hi=i64 witness=f64
+proof 21 rule=func_sig target=11 lo=1 hi=i64 witness=f64
+
+proof 22 rule=func_sig target=nep_vec::init lo=0 hi=0 witness=i64
+proof 23 rule=func_sig target=nep_vec::l2_normalize_query lo=1 hi=i64 witness=i64
+proof 24 rule=func_sig target=nep_vec::decode_blob_to_cand lo=3 hi=i64,i64,i64 witness=i64
+proof 25 rule=func_sig target=nep_vec::encode_blob_f64 lo=3 hi=i64,i64,i64 witness=i64
+proof 26 rule=func_sig target=nep_vec::dot_single_simd lo=1 hi=i64 witness=f64
+proof 27 rule=func_sig target=nep_vec::cosine_blob lo=3 hi=i64,i64,i64 witness=f64
+proof 28 rule=func_sig target=nep_vec::dot8_batch_scan lo=2 hi=i64,i64 witness=i64
+proof 29 rule=func_sig target=nep_vec::sq8_fast_scan_rerank lo=3 hi=i64,i64,i64 witness=i64
+
+func_region_effect func=0 slot=none pre=owned post=owned
+func_region_effect func=1 slot=none pre=owned post=owned
+func_region_effect func=2 slot=none pre=owned post=owned
+func_region_effect func=3 slots=0 pre=owned post=owned
+func_region_effect func=4 slots=0 pre=owned post=owned
+func_region_effect func=5 slots=0 pre=owned post=owned
+func_region_effect func=6 slots=0 pre=owned post=owned
+func_region_effect func=7 slots=1 pre=owned post=owned
+func_region_effect func=8 slots=1 pre=owned post=owned
+func_region_effect func=9 slots=1,2 pre=owned post=owned
+func_region_effect func=10 slots=1,3 pre=owned post=owned
+func_region_effect func=11 slots=2 pre=owned post=owned
+
+func_region_effect func=nep_vec::init slots=1,2,3 pre=owned post=owned
+func_region_effect func=nep_vec::l2_normalize_query slots=1 pre=owned post=owned
+func_region_effect func=nep_vec::decode_blob_to_cand slots=0,2 pre=owned post=owned
+func_region_effect func=nep_vec::encode_blob_f64 slots=0,2 pre=owned post=owned
+func_region_effect func=nep_vec::dot_single_simd slots=1,2 pre=owned post=owned
+func_region_effect func=nep_vec::cosine_blob slots=0,1,2 pre=owned post=owned
+func_region_effect func=nep_vec::dot8_batch_scan slots=1,2,3 pre=owned post=owned
+func_region_effect func=nep_vec::sq8_fast_scan_rerank slots=0,1,2,3 pre=owned post=owned
+
+# Func 0: _pow2_pos(exp: i64) -> f64 (exact 2^exp for 0 <= exp <= 1023)
+Func f64x1 0
+local %e = 0
+local %p = 1
+local %b = 2
+$f0_c1 = ConstF64 const=1.0
+$f0_c2 = ConstF64 const=2.0
+%p = $f0_c1
+%b = $f0_c2
+Block
+  Loop proof=1
+    $f0_gt0 = CmpGt %e 0
+    $f0_done = MaskNot $f0_gt0
+    BrIf $f0_done 1
+    $f0_odd = BitAnd %e 1
+    $f0_is_odd = CmpEq $f0_odd 1
+    If $f0_is_odd
+      $f0_np = Mul f64x1 %p %b
+      %p = $f0_np
+    End
+    %e = ShrU %e 1
+    $f0_more = CmpGt %e 0
+    If $f0_more
+      $f0_nb = Mul f64x1 %b %b
+      %b = $f0_nb
+    End
+    Br 0
+  End
+End
+Return f64x1 %p
+End
+
+# Func 1: _pow2_neg(nexp: i64) -> f64 (exact 2^(-nexp) for 0 <= nexp <= 1022)
+Func f64x1 1
+local %e = 0
+local %p = 1
+local %b = 2
+$f1_c1 = ConstF64 const=1.0
+$f1_ch = ConstF64 const=0.5
+%p = $f1_c1
+%b = $f1_ch
+Block
+  Loop proof=1
+    $f1_gt0 = CmpGt %e 0
+    $f1_done = MaskNot $f1_gt0
+    BrIf $f1_done 1
+    $f1_odd = BitAnd %e 1
+    $f1_is_odd = CmpEq $f1_odd 1
+    If $f1_is_odd
+      $f1_np = Mul f64x1 %p %b
+      %p = $f1_np
+    End
+    %e = ShrU %e 1
+    $f1_more = CmpGt %e 0
+    If $f1_more
+      $f1_nb = Mul f64x1 %b %b
+      %b = $f1_nb
+    End
+    Br 0
+  End
+End
+Return f64x1 %p
+End
+
+# Func 2: _scale_pow2(val: f64, exp: i64) -> f64 (exact val * 2^exp)
+Func f64x1 2
+local %val = 0
+local %exp = 1
+local %ne = 2
+$f2_is_z = CmpEq %exp 0
+If $f2_is_z
+  Return f64x1 %val
+End
+$f2_is_pos = CmpGt %exp 0
+If $f2_is_pos
+  $f2_gt512 = CmpGt %exp 512
+  If $f2_gt512
+    $f2_p512 = Call f64x1 0(512)
+    $f2_v1 = Mul f64x1 %val $f2_p512
+    %val = $f2_v1
+    %exp = Sub %exp 512
+  End
+  $f2_pr = Call f64x1 0(%exp)
+  $f2_v2 = Mul f64x1 %val $f2_pr
+  Return f64x1 $f2_v2
+End
+%ne = Sub 0 %exp
+Block
+  Loop proof=1
+    $f2_gt500 = CmpGt %ne 500
+    $f2_done = MaskNot $f2_gt500
+    BrIf $f2_done 1
+    $f2_pn500 = Call f64x1 1(500)
+    $f2_vn = Mul f64x1 %val $f2_pn500
+    %val = $f2_vn
+    %ne = Sub %ne 500
+    Br 0
+  End
+End
+$f2_pnr = Call f64x1 1(%ne)
+$f2_vf = Mul f64x1 %val $f2_pnr
+Return f64x1 $f2_vf
+End
+
+# Func 3: _decode_f32_le(off: i64) -> f64 (caller verified exp < 255)
+Func f64x1 3
+local %off = 0
+local %b0 = 1
+local %b1 = 2
+local %b2 = 3
+local %b3 = 4
+local %sign = 5
+local %exp = 6
+local %frac = 7
+local %val = 8
+
+$f3_u0 = RegionLoad u8x1 0 %off
+%b0 = Cast $f3_u0
+$f3_o1 = Add %off 1
+$f3_u1 = RegionLoad u8x1 0 $f3_o1
+%b1 = Cast $f3_u1
+$f3_o2 = Add %off 2
+$f3_u2 = RegionLoad u8x1 0 $f3_o2
+%b2 = Cast $f3_u2
+$f3_o3 = Add %off 3
+$f3_u3 = RegionLoad u8x1 0 $f3_o3
+%b3 = Cast $f3_u3
+
+%sign = ShrU %b3 7
+$f3_e_hi = BitAnd %b3 127
+$f3_e_hi_s = Shl $f3_e_hi 1
+$f3_e_lo = ShrU %b2 7
+%exp = BitOr $f3_e_hi_s $f3_e_lo
+
+$f3_f_hi = BitAnd %b2 127
+$f3_f_hi_s = Shl $f3_f_hi 16
+$f3_f_mid = Shl %b1 8
+$f3_f_01 = BitOr %b0 $f3_f_mid
+%frac = BitOr $f3_f_01 $f3_f_hi_s
+
+$f3_cz = ConstF64 const=0.0
+%val = $f3_cz
+
+$f3_exp_z = CmpEq %exp 0
+If $f3_exp_z
+  $f3_frac_nz = CmpGt %frac 0
+  If $f3_frac_nz
+    $f3_ff = Cast f64x1 %frac
+    $f3_sv = Call f64x1 2($f3_ff, -149)
+    %val = $f3_sv
+  End
+Else
+  $f3_mant = BitOr %frac 8388608
+  $f3_mf = Cast f64x1 $f3_mant
+  $f3_sh = Sub %exp 150
+  $f3_nv = Call f64x1 2($f3_mf, $f3_sh)
+  %val = $f3_nv
+End
+
+$f3_is_neg = CmpEq %sign 1
+If $f3_is_neg
+  $f3_nv2 = Sub f64x1 $f3_cz %val
+  %val = $f3_nv2
+End
+Return f64x1 %val
+End
+
+# Func 4: _decode_f64_le(off: i64) -> f64 (caller verified exp < 2047)
+Func f64x1 4
+local %off = 0
+local %b0 = 1
+local %b1 = 2
+local %b2 = 3
+local %b3 = 4
+local %b4 = 5
+local %b5 = 6
+local %b6 = 7
+local %b7 = 8
+local %sign = 9
+local %exp = 10
+local %frac = 11
+local %val = 12
+
+$f4_u0 = RegionLoad u8x1 0 %off
+%b0 = Cast $f4_u0
+$f4_o1 = Add %off 1
+$f4_u1 = RegionLoad u8x1 0 $f4_o1
+%b1 = Cast $f4_u1
+$f4_o2 = Add %off 2
+$f4_u2 = RegionLoad u8x1 0 $f4_o2
+%b2 = Cast $f4_u2
+$f4_o3 = Add %off 3
+$f4_u3 = RegionLoad u8x1 0 $f4_o3
+%b3 = Cast $f4_u3
+$f4_o4 = Add %off 4
+$f4_u4 = RegionLoad u8x1 0 $f4_o4
+%b4 = Cast $f4_u4
+$f4_o5 = Add %off 5
+$f4_u5 = RegionLoad u8x1 0 $f4_o5
+%b5 = Cast $f4_u5
+$f4_o6 = Add %off 6
+$f4_u6 = RegionLoad u8x1 0 $f4_o6
+%b6 = Cast $f4_u6
+$f4_o7 = Add %off 7
+$f4_u7 = RegionLoad u8x1 0 $f4_o7
+%b7 = Cast $f4_u7
+
+%sign = ShrU %b7 7
+$f4_e_hi = BitAnd %b7 127
+$f4_e_hi_s = Shl $f4_e_hi 4
+$f4_e_lo = ShrU %b6 4
+%exp = BitOr $f4_e_hi_s $f4_e_lo
+
+$f4_s1 = Shl %b1 8
+$f4_s2 = Shl %b2 16
+$f4_s3 = Shl %b3 24
+$f4_s4 = Shl %b4 32
+$f4_s5 = Shl %b5 40
+$f4_b6_lo = BitAnd %b6 15
+$f4_s6 = Shl $f4_b6_lo 48
+$f4_t01 = BitOr %b0 $f4_s1
+$f4_t23 = BitOr $f4_s2 $f4_s3
+$f4_t45 = BitOr $f4_s4 $f4_s5
+$f4_t03 = BitOr $f4_t01 $f4_t23
+$f4_t46 = BitOr $f4_t45 $f4_s6
+%frac = BitOr $f4_t03 $f4_t46
+
+$f4_cz = ConstF64 const=0.0
+%val = $f4_cz
+
+$f4_exp_z = CmpEq %exp 0
+If $f4_exp_z
+  $f4_frac_nz = CmpGt %frac 0
+  If $f4_frac_nz
+    $f4_ff = Cast f64x1 %frac
+    $f4_sv = Call f64x1 2($f4_ff, -1074)
+    %val = $f4_sv
+  End
+Else
+  $f4_mant = BitOr %frac 4503599627370496
+  $f4_mf = Cast f64x1 $f4_mant
+  $f4_sh = Sub %exp 1075
+  $f4_nv = Call f64x1 2($f4_mf, $f4_sh)
+  %val = $f4_nv
+End
+
+$f4_is_neg = CmpEq %sign 1
+If $f4_is_neg
+  $f4_nv2 = Sub f64x1 $f4_cz %val
+  %val = $f4_nv2
+End
+Return f64x1 %val
+End
+
+# Func 5: _encode_f64_le(val: f64, off: i64) -> 0
+Func 5
+local %val = 0
+local %off = 1
+local %sign = 2
+local %e = 3
+local %step = 4
+local %bexp = 5
+local %frac = 6
+local %bits = 7
+local %i = 8
+
+$f5_cz = ConstF64 const=0.0
+$f5_is_z = CmpEq %val $f5_cz
+If $f5_is_z
+  %i = 0
+  Block
+    Loop proof=5
+      $f5_lt8 = CmpLt %i 8
+      $f5_done = MaskNot $f5_lt8
+      BrIf $f5_done 1
+      $f5_idx = Add %off %i
+      $f5_zu = Cast u8x1 0
+      RegionStore u8x1 0 $f5_idx $f5_zu
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return 0
+End
+
+%sign = 0
+$f5_is_neg = CmpLt %val $f5_cz
+If $f5_is_neg
+  %sign = 1
+  $f5_posv = Sub f64x1 $f5_cz %val
+  %val = $f5_posv
+End
+
+%e = 0
+$f5_c1 = ConstF64 const=1.0
+$f5_c2 = ConstF64 const=2.0
+
+# Scale down while val >= 2.0
+$f5_ge2 = CmpLt %val $f5_c2
+$f5_is_ge2 = MaskNot $f5_ge2
+If $f5_is_ge2
+  %step = 512
+  Block
+    Loop proof=1
+      $f5_s_ok = CmpGt %step 0
+      $f5_s_no = MaskNot $f5_s_ok
+      BrIf $f5_s_no 1
+      $f5_thr = Call f64x1 0(%step)
+      $f5_lt_t = CmpLt %val $f5_thr
+      $f5_ge_t = MaskNot $f5_lt_t
+      If $f5_ge_t
+        $f5_inv = Call f64x1 1(%step)
+        $f5_nv = Mul f64x1 %val $f5_inv
+        %val = $f5_nv
+        %e = Add %e %step
+      End
+      %step = ShrU %step 1
+      Br 0
+    End
+  End
+End
+
+# Scale up while val < 1.0 (run 512 twice to handle full subnormal range down to 2^-1074)
+$f5_lt1_a = CmpLt %val $f5_c1
+If $f5_lt1_a
+  $f5_thr512 = Call f64x1 1(512)
+  $f5_lt512 = CmpLt %val $f5_thr512
+  If $f5_lt512
+    $f5_mul512 = Call f64x1 0(512)
+    $f5_v512 = Mul f64x1 %val $f5_mul512
+    %val = $f5_v512
+    %e = Sub %e 512
+  End
+  $f5_lt512b = CmpLt %val $f5_thr512
+  If $f5_lt512b
+    $f5_mul512b = Call f64x1 0(512)
+    $f5_v512b = Mul f64x1 %val $f5_mul512b
+    %val = $f5_v512b
+    %e = Sub %e 512
+  End
+  %step = 256
+  Block
+    Loop proof=1
+      $f5_s_ok2 = CmpGt %step 0
+      $f5_s_no2 = MaskNot $f5_s_ok2
+      BrIf $f5_s_no2 1
+      $f5_thr2 = Call f64x1 1(%step)
+      $f5_lt_t2 = CmpLt %val $f5_thr2
+      If $f5_lt_t2
+        $f5_mul2 = Call f64x1 0(%step)
+        $f5_nv2 = Mul f64x1 %val $f5_mul2
+        %val = $f5_nv2
+        %e = Sub %e %step
+      End
+      %step = ShrU %step 1
+      Br 0
+    End
+  End
+  $f5_still_lt1 = CmpLt %val $f5_c1
+  If $f5_still_lt1
+    $f5_v_fin = Mul f64x1 %val $f5_c2
+    %val = $f5_v_fin
+    %e = Sub %e 1
+  End
+End
+
+$f5_is_sub = CmpLt %e -1022
+If $f5_is_sub
+  %bexp = 0
+  $f5_sh_s = Add %e 1074
+  $f5_sc_s = Call f64x1 2(%val, $f5_sh_s)
+  %frac = Cast $f5_sc_s
+Else
+  %bexp = Add %e 1023
+  $f5_rem = Sub f64x1 %val $f5_c1
+  $f5_c2p52 = ConstF64 const=4503599627370496.0
+  $f5_sc_n = Mul f64x1 $f5_rem $f5_c2p52
+  %frac = Cast $f5_sc_n
+End
+
+$f5_s_bits = Shl %sign 63
+$f5_e_bits = Shl %bexp 52
+$f5_se_bits = BitOr $f5_s_bits $f5_e_bits
+%bits = BitOr $f5_se_bits %frac
+
+%i = 0
+Block
+  Loop proof=5
+    $f5_lt8b = CmpLt %i 8
+    $f5_doneb = MaskNot $f5_lt8b
+    BrIf $f5_doneb 1
+    $f5_shb = Mul %i 8
+    $f5_byte_i = ShrU %bits $f5_shb
+    $f5_byte_m = BitAnd $f5_byte_i 255
+    $f5_byte_u = Cast u8x1 $f5_byte_m
+    $f5_dst = Add %off %i
+    RegionStore u8x1 0 $f5_dst $f5_byte_u
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 0
+End
+
+# Func 6: _encode_f32_le(val: f64, off: i64) -> 0 (IEEE-754 roundTiesToEven)
+Func 6
+local %val = 0
+local %off = 1
+local %sign = 2
+local %e = 3
+local %step = 4
+local %bexp = 5
+local %frac = 6
+local %m = 7
+local %bits = 8
+local %i = 9
+
+$f6_cz = ConstF64 const=0.0
+$f6_is_z = CmpEq %val $f6_cz
+If $f6_is_z
+  %i = 0
+  Block
+    Loop proof=5
+      $f6_lt4 = CmpLt %i 4
+      $f6_done4 = MaskNot $f6_lt4
+      BrIf $f6_done4 1
+      $f6_idx = Add %off %i
+      $f6_zu = Cast u8x1 0
+      RegionStore u8x1 0 $f6_idx $f6_zu
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return 0
+End
+
+%sign = 0
+$f6_is_neg = CmpLt %val $f6_cz
+If $f6_is_neg
+  %sign = 1
+  $f6_posv = Sub f64x1 $f6_cz %val
+  %val = $f6_posv
+End
+
+%e = 0
+$f6_c1 = ConstF64 const=1.0
+$f6_c2 = ConstF64 const=2.0
+$f6_ch = ConstF64 const=0.5
+
+$f6_lt2 = CmpLt %val $f6_c2
+$f6_ge2 = MaskNot $f6_lt2
+If $f6_ge2
+  %step = 512
+  Block
+    Loop proof=1
+      $f6_ok1 = CmpGt %step 0
+      $f6_no1 = MaskNot $f6_ok1
+      BrIf $f6_no1 1
+      $f6_thr = Call f64x1 0(%step)
+      $f6_ltt = CmpLt %val $f6_thr
+      $f6_get = MaskNot $f6_ltt
+      If $f6_get
+        $f6_inv = Call f64x1 1(%step)
+        $f6_nv = Mul f64x1 %val $f6_inv
+        %val = $f6_nv
+        %e = Add %e %step
+      End
+      %step = ShrU %step 1
+      Br 0
+    End
+  End
+End
+
+$f6_lt1 = CmpLt %val $f6_c1
+If $f6_lt1
+  $f6_thr512 = Call f64x1 1(512)
+  $f6_lt512 = CmpLt %val $f6_thr512
+  If $f6_lt512
+    $f6_mul512 = Call f64x1 0(512)
+    $f6_v512 = Mul f64x1 %val $f6_mul512
+    %val = $f6_v512
+    %e = Sub %e 512
+  End
+  $f6_lt512b = CmpLt %val $f6_thr512
+  If $f6_lt512b
+    $f6_mul512b = Call f64x1 0(512)
+    $f6_v512b = Mul f64x1 %val $f6_mul512b
+    %val = $f6_v512b
+    %e = Sub %e 512
+  End
+  %step = 256
+  Block
+    Loop proof=1
+      $f6_ok2 = CmpGt %step 0
+      $f6_no2 = MaskNot $f6_ok2
+      BrIf $f6_no2 1
+      $f6_thr2 = Call f64x1 1(%step)
+      $f6_ltt2 = CmpLt %val $f6_thr2
+      If $f6_ltt2
+        $f6_mul2 = Call f64x1 0(%step)
+        $f6_nv2 = Mul f64x1 %val $f6_mul2
+        %val = $f6_nv2
+        %e = Sub %e %step
+      End
+      %step = ShrU %step 1
+      Br 0
+    End
+  End
+  $f6_st1 = CmpLt %val $f6_c1
+  If $f6_st1
+    $f6_vf = Mul f64x1 %val $f6_c2
+    %val = $f6_vf
+    %e = Sub %e 1
+  End
+End
+
+%bexp = 0
+%frac = 0
+
+$f6_ov = CmpGt %e 127
+If $f6_ov
+  %bexp = 254
+  %frac = 8388607
+Else
+  $f6_lt_m126 = CmpLt %e -126
+  $f6_ge_m126 = MaskNot $f6_lt_m126
+  If $f6_ge_m126
+    $f6_c2p23 = ConstF64 const=8388608.0
+    $f6_sc = Mul f64x1 %val $f6_c2p23
+    $f6_fl = Floor f64x1 $f6_sc
+    $f6_rem = Sub f64x1 $f6_sc $f6_fl
+    %m = Cast $f6_fl
+    $f6_gt_h = CmpGt $f6_rem $f6_ch
+    $f6_eq_h = CmpEq $f6_rem $f6_ch
+    $f6_odd_m = BitAnd %m 1
+    $f6_is_oddm = CmpEq $f6_odd_m 1
+    $f6_tie_up = MaskAnd $f6_eq_h $f6_is_oddm
+    $f6_round_up = MaskOr $f6_gt_h $f6_tie_up
+    If $f6_round_up
+      %m = Add %m 1
+    End
+    $f6_carry = CmpEq %m 16777216
+    If $f6_carry
+      %m = 8388608
+      %e = Add %e 1
+    End
+    $f6_ov2 = CmpGt %e 127
+    If $f6_ov2
+      %bexp = 254
+      %frac = 8388607
+    Else
+      %bexp = Add %e 127
+      %frac = BitAnd %m 8388607
+    End
+  Else
+    $f6_lt_m150 = CmpLt %e -150
+    $f6_ge_m150 = MaskNot $f6_lt_m150
+    If $f6_ge_m150
+      $f6_sh_s = Add %e 149
+      $f6_sc_s = Call f64x1 2(%val, $f6_sh_s)
+      $f6_fl_s = Floor f64x1 $f6_sc_s
+      $f6_rem_s = Sub f64x1 $f6_sc_s $f6_fl_s
+      %m = Cast $f6_fl_s
+      $f6_gt_hs = CmpGt $f6_rem_s $f6_ch
+      $f6_eq_hs = CmpEq $f6_rem_s $f6_ch
+      $f6_odd_ms = BitAnd %m 1
+      $f6_is_oddms = CmpEq $f6_odd_ms 1
+      $f6_tie_ups = MaskAnd $f6_eq_hs $f6_is_oddms
+      $f6_round_ups = MaskOr $f6_gt_hs $f6_tie_ups
+      If $f6_round_ups
+        %m = Add %m 1
+      End
+      $f6_promo = CmpGt %m 8388607
+      If $f6_promo
+        %bexp = 1
+        %frac = 0
+      Else
+        %bexp = 0
+        %frac = %m
+      End
+    End
+  End
+End
+
+$f6_s_b = Shl %sign 31
+$f6_e_b = Shl %bexp 23
+$f6_se_b = BitOr $f6_s_b $f6_e_b
+%bits = BitOr $f6_se_b %frac
+
+%i = 0
+Block
+  Loop proof=5
+    $f6_lt4b = CmpLt %i 4
+    $f6_done4b = MaskNot $f6_lt4b
+    BrIf $f6_done4b 1
+    $f6_sh4 = Mul %i 8
+    $f6_bi = ShrU %bits $f6_sh4
+    $f6_bm = BitAnd $f6_bi 255
+    $f6_bu = Cast u8x1 $f6_bm
+    $f6_dst = Add %off %i
+    RegionStore u8x1 0 $f6_dst $f6_bu
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 0
+End
+
+# ============================================================================
+# Pure Columnar SIMD Kernel Leaf Functions (RegionColumn f64x8, pol=simd)
+# ============================================================================
+
+# Func 7: _k_norm_sq_q(padded_dim: i64) -> f64 (sum of squares of vec_query)
+Func f64x1 7
+$f7_n = LocalGet i64x1 0
+$f7_q = RegionColumn f64x8 fg=1 pol=simd 1 $f7_n
+$f7_sq = Mul f64x8 fg=1 pol=simd $f7_q $f7_q
+$f7_sum = ReduceSum f64x1 fg=1 pol=simd $f7_sq
+$f7_out = AssertContract f64x1 fg=1 pol=simd $f7_sum
+Return f64x1 $f7_out
+End
+
+# Func 8: _k_scale_q(padded_dim: i64, inv_norm: f64) -> f64 (in-place L2 scale of vec_query)
+Func f64x1 8
+$f8_n = LocalGet i64x1 0
+$f8_inv = LocalGet f64x1 1
+$f8_q = RegionColumn f64x8 fg=1 pol=simd 1 $f8_n
+$f8_sc = Mul f64x8 fg=1 pol=simd $f8_q $f8_inv
+RegionColumnStore f64x8 fg=1 pol=simd 1 $f8_n $f8_sc
+$f8_sum = ReduceSum f64x1 fg=1 pol=simd $f8_sc
+$f8_out = AssertContract f64x1 fg=1 pol=simd $f8_sum
+Return f64x1 $f8_out
+End
+
+# Func 9: _k_dot_q_cand(padded_dim: i64) -> f64 (dot product vec_query . vec_cand)
+Func f64x1 9
+$f9_n = LocalGet i64x1 0
+$f9_q = RegionColumn f64x8 fg=1 pol=simd 1 $f9_n
+$f9_c = RegionColumn f64x8 fg=1 pol=simd 2 $f9_n
+$f9_prod = Mul f64x8 fg=1 pol=simd $f9_q $f9_c
+$f9_sum = ReduceSum f64x1 fg=1 pol=simd $f9_prod
+$f9_out = AssertContract f64x1 fg=1 pol=simd $f9_sum
+Return f64x1 $f9_out
+End
+
+# Func 10: _k_dot8_q_scores(padded_dim: i64) -> f64 (Fma + Add + RegionColumnStore + ReduceSum)
+Func f64x1 10
+$f10_n = LocalGet i64x1 0
+$f10_q = RegionColumn f64x8 fg=1 pol=simd 1 $f10_n
+$f10_c = RegionColumn f64x8 fg=1 pol=simd 3 $f10_n
+$f10_z = ConstF64 f64x1 fg=1 pol=simd const=0.0
+$f10_prod = Fma f64x8 fg=1 pol=simd $f10_q $f10_c $f10_z
+$f10_acc = Add f64x8 fg=1 pol=simd $f10_prod $f10_z
+RegionColumnStore f64x8 fg=1 pol=simd 3 $f10_n $f10_acc
+$f10_sum = ReduceSum f64x1 fg=1 pol=simd $f10_acc
+$f10_out = AssertContract f64x1 fg=1 pol=simd $f10_sum
+Return f64x1 $f10_out
+End
+
+# Func 11: _k_norm_sq_cand(padded_dim: i64) -> f64 (sum of squares of vec_cand[0..padded_dim])
+Func f64x1 11
+$f11_n = LocalGet i64x1 0
+$f11_c = RegionColumn f64x8 fg=1 pol=simd 2 $f11_n
+$f11_sq = Mul f64x8 fg=1 pol=simd $f11_c $f11_c
+$f11_sum = ReduceSum f64x1 fg=1 pol=simd $f11_sq
+$f11_out = AssertContract f64x1 fg=1 pol=simd $f11_sum
+Return f64x1 $f11_out
+End
+
+# ============================================================================
+# Exported Functions (Frozen ABI)
+# ============================================================================
+
+# Func 12: nep_vec::init() -> 0
+Func nep_vec::init
+RegionNew f64x1 1 QUERY_CAP
+RegionNew f64x1 2 CAND_CAP
+RegionNew f64x1 3 SCORES_CAP
+Return 0
+End
+
+# Func 13: nep_vec::l2_normalize_query(dim: i64) -> 1 (ok) | 0 (zero-norm) | <0 (error)
+Func nep_vec::l2_normalize_query
+local %dim = 0
+local %qlen = 1
+local %padded = 2
+local %i = 3
+
+%qlen = RegionLen 1
+$f13_bad_lo = CmpLt %dim 1
+$f13_bad_hi = CmpGt %dim QUERY_CAP
+$f13_bad_d = MaskOr $f13_bad_lo $f13_bad_hi
+If $f13_bad_d
+  Return -1
+End
+
+$f13_d7 = Add %dim 7
+$f13_d8 = Div $f13_d7 8
+%padded = Mul $f13_d8 8
+$f13_ov_q = CmpGt %padded %qlen
+If $f13_ov_q
+  Return -3
+End
+
+# Check finiteness of vec_query[0..dim] (x - x == 0.0 iff finite)
+$f13_cz = ConstF64 const=0.0
+%i = 0
+Block
+  Loop proof=2
+    $f13_lt = CmpLt %i %dim
+    $f13_done = MaskNot $f13_lt
+    BrIf $f13_done 1
+    $f13_x = RegionLoad f64x1 1 %i
+    $f13_df = Sub f64x1 $f13_x $f13_x
+    $f13_fin = CmpEq $f13_df $f13_cz
+    $f13_nfin = MaskNot $f13_fin
+    If $f13_nfin
+      Return -4
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Zero-pad vec_query[dim..padded]
+%i = %dim
+Block
+  Loop proof=5
+    $f13_ltp = CmpLt %i %padded
+    $f13_donep = MaskNot $f13_ltp
+    BrIf $f13_donep 1
+    RegionStore f64x1 1 %i $f13_cz
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f13_norm_sq = Call f64x1 7(%padded)
+$f13_is_pos = CmpGt $f13_norm_sq $f13_cz
+$f13_is_z = MaskNot $f13_is_pos
+If $f13_is_z
+  Return 0
+End
+
+$f13_norm = Sqrt f64x1 $f13_norm_sq
+$f13_c1 = ConstF64 const=1.0
+$f13_inv_raw = Div f64x1 $f13_c1 $f13_norm
+$f13_inv = AssertContract f64x1 $f13_inv_raw
+$f13_chk = Call f64x1 8(%padded, $f13_inv)
+$f13_ok = AssertContract f64x1 $f13_chk
+Return 1
+End
+
+# Func 14: nep_vec::decode_blob_to_cand(blob_off, blob_len, dst_idx) -> D | 0 | <0
+Func nep_vec::decode_blob_to_cand
+local %blob_off = 0
+local %blob_len = 1
+local %dst_idx = 2
+local %alen = 3
+local %clen = 4
+local %tag = 5
+local %dim = 6
+local %i = 7
+local %scale = 8
+
+%alen = RegionLen 0
+%clen = RegionLen 2
+
+$f14_n0 = CmpLt %blob_off 0
+$f14_n1 = CmpLt %blob_len 1
+$f14_n2 = CmpLt %dst_idx 0
+$f14_nb0 = MaskOr $f14_n0 $f14_n1
+$f14_nb = MaskOr $f14_nb0 $f14_n2
+If $f14_nb
+  Return -1
+End
+
+$f14_oob0 = CmpGt %blob_off %alen
+If $f14_oob0
+  Return -1
+End
+$f14_rem_a = Sub %alen %blob_off
+$f14_oob1 = CmpGt %blob_len $f14_rem_a
+If $f14_oob1
+  Return -1
+End
+
+$f14_tag_u = RegionLoad u8x1 0 %blob_off
+%tag = Cast $f14_tag_u
+
+# Tag 0x00: zero-norm sentinel
+$f14_is_t0 = CmpEq %tag 0
+If $f14_is_t0
+  $f14_len1 = CmpEq %blob_len 1
+  $f14_bad_l0 = MaskNot $f14_len1
+  If $f14_bad_l0
+    Return -1
+  End
+  Return 0
+End
+
+# Tag 0x01: LE f32 (1 + 4*D)
+$f14_is_t1 = CmpEq %tag 1
+If $f14_is_t1
+  $f14_pay1 = Sub %blob_len 1
+  $f14_rem1 = Rem $f14_pay1 4
+  $f14_bad_r1 = CmpGt $f14_rem1 0
+  $f14_z1 = CmpLt $f14_pay1 4
+  $f14_bad1 = MaskOr $f14_bad_r1 $f14_z1
+  If $f14_bad1
+    Return -1
+  End
+  %dim = Div $f14_pay1 4
+  $f14_end_c1 = Add %dst_idx %dim
+  $f14_ov1 = CmpGt $f14_end_c1 %clen
+  If $f14_ov1
+    Return -3
+  End
+  %i = 0
+  Block
+    Loop proof=4
+      $f14_lt1 = CmpLt %i %dim
+      $f14_dn1 = MaskNot $f14_lt1
+      BrIf $f14_dn1 1
+      $f14_off_i1 = Mul %i 4
+      $f14_bo1 = Add %blob_off 1
+      $f14_bo1_2 = Add $f14_bo1 $f14_off_i1
+      # Check f32 exponent < 255 (reject NaN/Inf)
+      $f14_o2_1 = Add $f14_bo1_2 2
+      $f14_o3_1 = Add $f14_bo1_2 3
+      $f14_b2_u1 = RegionLoad u8x1 0 $f14_o2_1
+      $f14_b3_u1 = RegionLoad u8x1 0 $f14_o3_1
+      $f14_b2_1 = Cast $f14_b2_u1
+      $f14_b3_1 = Cast $f14_b3_u1
+      $f14_eh1 = BitAnd $f14_b3_1 127
+      $f14_eh1s = Shl $f14_eh1 1
+      $f14_el1 = ShrU $f14_b2_1 7
+      $f14_exp1 = BitOr $f14_eh1s $f14_el1
+      $f14_nan1 = CmpEq $f14_exp1 255
+      If $f14_nan1
+        Return -4
+      End
+      $f14_val1 = Call f64x1 3($f14_bo1_2)
+      $f14_di1 = Add %dst_idx %i
+      RegionStore f64x1 2 $f14_di1 $f14_val1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return %dim
+End
+
+# Tag 0x02: Sq8 (1 + 8 LE f64 scale + D signed i8)
+$f14_is_t2 = CmpEq %tag 2
+If $f14_is_t2
+  $f14_bad_l2 = CmpLt %blob_len 10
+  If $f14_bad_l2
+    Return -1
+  End
+  %dim = Sub %blob_len 9
+  $f14_end_c2 = Add %dst_idx %dim
+  $f14_ov2 = CmpGt $f14_end_c2 %clen
+  If $f14_ov2
+    Return -3
+  End
+  $f14_sc_off = Add %blob_off 1
+  # Check f64 scale exponent < 2047 (reject NaN/Inf)
+  $f14_so6 = Add $f14_sc_off 6
+  $f14_so7 = Add $f14_sc_off 7
+  $f14_sb6u = RegionLoad u8x1 0 $f14_so6
+  $f14_sb7u = RegionLoad u8x1 0 $f14_so7
+  $f14_sb6 = Cast $f14_sb6u
+  $f14_sb7 = Cast $f14_sb7u
+  $f14_seh = BitAnd $f14_sb7 127
+  $f14_sehs = Shl $f14_seh 4
+  $f14_sel = ShrU $f14_sb6 4
+  $f14_sexp = BitOr $f14_sehs $f14_sel
+  $f14_snan = CmpEq $f14_sexp 2047
+  If $f14_snan
+    Return -4
+  End
+  $f14_sc_val = Call f64x1 4($f14_sc_off)
+  %scale = $f14_sc_val
+  $f14_cz2 = ConstF64 const=0.0
+  %i = 0
+  Block
+    Loop proof=4
+      $f14_lt2 = CmpLt %i %dim
+      $f14_dn2 = MaskNot $f14_lt2
+      BrIf $f14_dn2 1
+      $f14_q_off = Add %blob_off 9
+      $f14_q_off_2 = Add $f14_q_off %i
+      $f14_qu = RegionLoad u8x1 0 $f14_q_off_2
+      $f14_qi = Cast $f14_qu
+      $f14_is_neg2 = CmpGt $f14_qi 127
+      If $f14_is_neg2
+        $f14_qi_s = Sub $f14_qi 256
+        $f14_qf_s = Cast f64x1 $f14_qi_s
+        $f14_v2_s = Mul f64x1 $f14_qf_s %scale
+        $f14_df2s = Sub f64x1 $f14_v2_s $f14_v2_s
+        $f14_f2s = CmpEq $f14_df2s $f14_cz2
+        $f14_nf2s = MaskNot $f14_f2s
+        If $f14_nf2s
+          Return -4
+        End
+        $f14_di2s = Add %dst_idx %i
+        RegionStore f64x1 2 $f14_di2s $f14_v2_s
+      Else
+        $f14_qf_p = Cast f64x1 $f14_qi
+        $f14_v2_p = Mul f64x1 $f14_qf_p %scale
+        $f14_df2p = Sub f64x1 $f14_v2_p $f14_v2_p
+        $f14_f2p = CmpEq $f14_df2p $f14_cz2
+        $f14_nf2p = MaskNot $f14_f2p
+        If $f14_nf2p
+          Return -4
+        End
+        $f14_di2p = Add %dst_idx %i
+        RegionStore f64x1 2 $f14_di2p $f14_v2_p
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return %dim
+End
+
+# Tag 0x03: LE f64 (1 + 8*D)
+$f14_is_t3 = CmpEq %tag 3
+If $f14_is_t3
+  $f14_pay3 = Sub %blob_len 1
+  $f14_rem3 = Rem $f14_pay3 8
+  $f14_bad_r3 = CmpGt $f14_rem3 0
+  $f14_z3 = CmpLt $f14_pay3 8
+  $f14_bad3 = MaskOr $f14_bad_r3 $f14_z3
+  If $f14_bad3
+    Return -1
+  End
+  %dim = Div $f14_pay3 8
+  $f14_end_c3 = Add %dst_idx %dim
+  $f14_ov3 = CmpGt $f14_end_c3 %clen
+  If $f14_ov3
+    Return -3
+  End
+  %i = 0
+  Block
+    Loop proof=4
+      $f14_lt3 = CmpLt %i %dim
+      $f14_dn3 = MaskNot $f14_lt3
+      BrIf $f14_dn3 1
+      $f14_off_i3 = Mul %i 8
+      $f14_bo3 = Add %blob_off 1
+      $f14_bo3_2 = Add $f14_bo3 $f14_off_i3
+      $f14_o6_3 = Add $f14_bo3_2 6
+      $f14_o7_3 = Add $f14_bo3_2 7
+      $f14_b6_u3 = RegionLoad u8x1 0 $f14_o6_3
+      $f14_b7_u3 = RegionLoad u8x1 0 $f14_o7_3
+      $f14_b6_3 = Cast $f14_b6_u3
+      $f14_b7_3 = Cast $f14_b7_u3
+      $f14_eh3 = BitAnd $f14_b7_3 127
+      $f14_eh3s = Shl $f14_eh3 4
+      $f14_el3 = ShrU $f14_b6_3 4
+      $f14_exp3 = BitOr $f14_eh3s $f14_el3
+      $f14_nan3 = CmpEq $f14_exp3 2047
+      If $f14_nan3
+        Return -4
+      End
+      $f14_val3 = Call f64x1 4($f14_bo3_2)
+      $f14_di3 = Add %dst_idx %i
+      RegionStore f64x1 2 $f14_di3 $f14_val3
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return %dim
+End
+
+Return -2
+End
+
+# Func 15: nep_vec::encode_blob_f64(dim, fmt, out_off) -> written_bytes | <0
+Func nep_vec::encode_blob_f64
+local %dim = 0
+local %fmt = 1
+local %out_off = 2
+local %alen = 3
+local %clen = 4
+local %i = 5
+local %padded = 6
+local %norm_sq = 7
+local %inv = 8
+local %max_abs = 9
+local %scale = 10
+
+%alen = RegionLen 0
+%clen = RegionLen 2
+
+$f15_bad_d0 = CmpLt %dim 1
+$f15_bad_d1 = CmpGt %dim %clen
+$f15_bad_oo = CmpLt %out_off 0
+$f15_b0 = MaskOr $f15_bad_d0 $f15_bad_d1
+$f15_b1 = MaskOr $f15_b0 $f15_bad_oo
+If $f15_b1
+  Return -1
+End
+
+$f15_fmt_lo = CmpLt %fmt 1
+$f15_fmt_hi = CmpGt %fmt 3
+$f15_bad_fmt = MaskOr $f15_fmt_lo $f15_fmt_hi
+If $f15_bad_fmt
+  Return -2
+End
+
+$f15_oo_ov = CmpGt %out_off %alen
+$f15_oo_eq = CmpEq %out_off %alen
+$f15_no_1b = MaskOr $f15_oo_ov $f15_oo_eq
+If $f15_no_1b
+  Return -3
+End
+
+# Check finiteness & compute L2 norm squared
+$f15_cz = ConstF64 const=0.0
+%norm_sq = $f15_cz
+%i = 0
+Block
+  Loop proof=4
+    $f15_lt = CmpLt %i %dim
+    $f15_dn = MaskNot $f15_lt
+    BrIf $f15_dn 1
+    $f15_x = RegionLoad f64x1 2 %i
+    $f15_df = Sub f64x1 $f15_x $f15_x
+    $f15_fin = CmpEq $f15_df $f15_cz
+    $f15_nfin = MaskNot $f15_fin
+    If $f15_nfin
+      Return -4
+    End
+    $f15_ns = Fma f64x1 $f15_x $f15_x %norm_sq
+    %norm_sq = $f15_ns
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Zero-norm -> emit 1-byte 0x00 sentinel
+$f15_is_pos = CmpGt %norm_sq $f15_cz
+$f15_is_zero = MaskNot $f15_is_pos
+If $f15_is_zero
+  $f15_z_tag = Cast u8x1 0
+  RegionStore u8x1 0 %out_off $f15_z_tag
+  Return 1
+End
+
+# L2-normalize vec_cand[0..dim] in-place
+$f15_norm = Sqrt f64x1 %norm_sq
+$f15_c1 = ConstF64 const=1.0
+$f15_inv_raw = Div f64x1 $f15_c1 $f15_norm
+$f15_inv_ok = AssertContract f64x1 $f15_inv_raw
+%inv = $f15_inv_ok
+
+%i = 0
+Block
+  Loop proof=4
+    $f15_lt_n = CmpLt %i %dim
+    $f15_dn_n = MaskNot $f15_lt_n
+    BrIf $f15_dn_n 1
+    $f15_xv = RegionLoad f64x1 2 %i
+    $f15_nv = Mul f64x1 $f15_xv %inv
+    RegionStore f64x1 2 %i $f15_nv
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Format 1: LE f32 (1 + 4*D)
+$f15_is_f1 = CmpEq %fmt 1
+If $f15_is_f1
+  $f15_b4 = Mul %dim 4
+  $f15_need1 = Add 1 $f15_b4
+  $f15_rem1 = Sub %alen %out_off
+  $f15_ov1 = CmpGt $f15_need1 $f15_rem1
+  If $f15_ov1
+    Return -3
+  End
+  $f15_t1 = Cast u8x1 1
+  RegionStore u8x1 0 %out_off $f15_t1
+  %i = 0
+  Block
+    Loop proof=4
+      $f15_lt1 = CmpLt %i %dim
+      $f15_dn1 = MaskNot $f15_lt1
+      BrIf $f15_dn1 1
+      $f15_v1 = RegionLoad f64x1 2 %i
+      $f15_o1 = Mul %i 4
+      $f15_w1 = Add %out_off 1
+      $f15_w1_2 = Add $f15_w1 $f15_o1
+      _ = Call 6($f15_v1, $f15_w1_2)
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return $f15_need1
+End
+
+# Format 2: Sq8 (1 + 8 LE f64 scale + D signed i8)
+$f15_is_f2 = CmpEq %fmt 2
+If $f15_is_f2
+  $f15_need2 = Add 9 %dim
+  $f15_rem2 = Sub %alen %out_off
+  $f15_ov2 = CmpGt $f15_need2 $f15_rem2
+  If $f15_ov2
+    Return -3
+  End
+  %max_abs = $f15_cz
+  %i = 0
+  Block
+    Loop proof=4
+      $f15_lt2a = CmpLt %i %dim
+      $f15_dn2a = MaskNot $f15_lt2a
+      BrIf $f15_dn2a 1
+      $f15_v2a = RegionLoad f64x1 2 %i
+      $f15_av = Abs f64x1 $f15_v2a
+      $f15_gt_m = CmpGt $f15_av %max_abs
+      If $f15_gt_m
+        %max_abs = $f15_av
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f15_c127 = ConstF64 const=127.0
+  $f15_sc_v = Div f64x1 %max_abs $f15_c127
+  $f15_sc_ok = AssertContract f64x1 $f15_sc_v
+  %scale = $f15_sc_ok
+  $f15_t2 = Cast u8x1 2
+  RegionStore u8x1 0 %out_off $f15_t2
+  $f15_sc_o = Add %out_off 1
+  _ = Call 5(%scale, $f15_sc_o)
+
+  $f15_ch = ConstF64 const=0.5
+  %i = 0
+  Block
+    Loop proof=4
+      $f15_lt2b = CmpLt %i %dim
+      $f15_dn2b = MaskNot $f15_lt2b
+      BrIf $f15_dn2b 1
+      $f15_v2b = RegionLoad f64x1 2 %i
+      $f15_q_f = Div f64x1 $f15_v2b %scale
+      $f15_is_neg_q = CmpLt $f15_q_f $f15_cz
+      If $f15_is_neg_q
+        $f15_q_m = Sub f64x1 $f15_q_f $f15_ch
+        $f15_q_r = Ceil f64x1 $f15_q_m
+        $f15_qi_n = Cast $f15_q_r
+        $f15_lt_m127 = CmpLt $f15_qi_n -127
+        If $f15_lt_m127
+          $f15_q_cl = Cast u8x1 129
+          $f15_wo_n = Add %out_off 9
+          $f15_wo_n_2 = Add $f15_wo_n %i
+          RegionStore u8x1 0 $f15_wo_n_2 $f15_q_cl
+        Else
+          $f15_q_b = BitAnd $f15_qi_n 255
+          $f15_q_u = Cast u8x1 $f15_q_b
+          $f15_wo_n2 = Add %out_off 9
+          $f15_wo_n2_2 = Add $f15_wo_n2 %i
+          RegionStore u8x1 0 $f15_wo_n2_2 $f15_q_u
+        End
+      Else
+        $f15_q_p = Add f64x1 $f15_q_f $f15_ch
+        $f15_q_rp = Floor f64x1 $f15_q_p
+        $f15_qi_p = Cast $f15_q_rp
+        $f15_gt_127 = CmpGt $f15_qi_p 127
+        If $f15_gt_127
+          $f15_q_cp = Cast u8x1 127
+          $f15_wo_p = Add %out_off 9
+          $f15_wo_p_2 = Add $f15_wo_p %i
+          RegionStore u8x1 0 $f15_wo_p_2 $f15_q_cp
+        Else
+          $f15_q_up = Cast u8x1 $f15_qi_p
+          $f15_wo_p2 = Add %out_off 9
+          $f15_wo_p2_2 = Add $f15_wo_p2 %i
+          RegionStore u8x1 0 $f15_wo_p2_2 $f15_q_up
+        End
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return $f15_need2
+End
+
+# Format 3: LE f64 (1 + 8*D)
+$f15_b8 = Mul %dim 8
+$f15_need3 = Add 1 $f15_b8
+$f15_rem3 = Sub %alen %out_off
+$f15_ov3 = CmpGt $f15_need3 $f15_rem3
+If $f15_ov3
+  Return -3
+End
+$f15_t3 = Cast u8x1 3
+RegionStore u8x1 0 %out_off $f15_t3
+%i = 0
+Block
+  Loop proof=4
+    $f15_lt3 = CmpLt %i %dim
+    $f15_dn3 = MaskNot $f15_lt3
+    BrIf $f15_dn3 1
+    $f15_v3 = RegionLoad f64x1 2 %i
+    $f15_o3 = Mul %i 8
+    $f15_w3 = Add %out_off 1
+    $f15_w3_2 = Add $f15_w3 $f15_o3
+    _ = Call 5($f15_v3, $f15_w3_2)
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return $f15_need3
+End
+
+# Func 16: nep_vec::dot_single_simd(dim: i64) -> f64
+Func f64x1 nep_vec::dot_single_simd
+local %dim = 0
+local %qlen = 1
+local %clen = 2
+local %padded = 3
+local %i = 4
+
+$f16_err = ConstF64 const=-2.0
+%qlen = RegionLen 1
+%clen = RegionLen 2
+
+$f16_bad_lo = CmpLt %dim 1
+$f16_bad_hi = CmpGt %dim QUERY_CAP
+$f16_bad = MaskOr $f16_bad_lo $f16_bad_hi
+If $f16_bad
+  Return f64x1 $f16_err
+End
+
+$f16_d7 = Add %dim 7
+$f16_d8 = Div $f16_d7 8
+%padded = Mul $f16_d8 8
+$f16_ov_q = CmpGt %padded %qlen
+$f16_ov_c = CmpGt %padded %clen
+$f16_ov = MaskOr $f16_ov_q $f16_ov_c
+If $f16_ov
+  Return f64x1 $f16_err
+End
+
+$f16_cz = ConstF64 const=0.0
+%i = %dim
+Block
+  Loop proof=5
+    $f16_lt = CmpLt %i %padded
+    $f16_dn = MaskNot $f16_lt
+    BrIf $f16_dn 1
+    RegionStore f64x1 1 %i $f16_cz
+    RegionStore f64x1 2 %i $f16_cz
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f16_res = Call f64x1 9(%padded)
+Return f64x1 $f16_res
+End
+
+# Func 17: nep_vec::cosine_blob(blob_off, blob_len, dim) -> f64
+Func f64x1 nep_vec::cosine_blob
+local %blob_off = 0
+local %blob_len = 1
+local %dim = 2
+
+$f17_err = ConstF64 const=-2.0
+$f17_cz = ConstF64 const=0.0
+
+$f17_d = Call nep_vec::decode_blob_to_cand(%blob_off, %blob_len, 0)
+$f17_is_z = CmpEq $f17_d 0
+If $f17_is_z
+  Return f64x1 $f17_cz
+End
+$f17_neg = CmpLt $f17_d 0
+$f17_mismatch = CmpEq $f17_d %dim
+$f17_not_mm = MaskNot $f17_mismatch
+$f17_bad = MaskOr $f17_neg $f17_not_mm
+If $f17_bad
+  Return f64x1 $f17_err
+End
+
+$f17_res = Call f64x1 nep_vec::dot_single_simd(%dim)
+Return f64x1 $f17_res
+End
+
+# Func 18: nep_vec::dot8_batch_scan(num_cands, dim) -> num_cands | -1
+Func nep_vec::dot8_batch_scan
+local %num_cands = 0
+local %dim = 1
+local %qlen = 2
+local %clen = 3
+local %slen = 4
+local %padded = 5
+local %c = 6
+local %d = 7
+local %base = 8
+local %acc = 9
+
+$f18_is_z = CmpEq %num_cands 0
+If $f18_is_z
+  Return 0
+End
+
+%qlen = RegionLen 1
+%clen = RegionLen 2
+%slen = RegionLen 3
+
+$f18_b0 = CmpLt %num_cands 0
+$f18_b1 = CmpLt %dim 1
+$f18_b2 = CmpGt %dim QUERY_CAP
+$f18_b3 = CmpGt %num_cands %slen
+$f18_m0 = MaskOr $f18_b0 $f18_b1
+$f18_m1 = MaskOr $f18_b2 $f18_b3
+$f18_bad = MaskOr $f18_m0 $f18_m1
+If $f18_bad
+  Return -1
+End
+
+$f18_total_c = Mul %num_cands %dim
+$f18_ov_c = CmpGt $f18_total_c %clen
+If $f18_ov_c
+  Return -1
+End
+
+$f18_d7 = Add %dim 7
+$f18_d8 = Div $f18_d7 8
+%padded = Mul $f18_d8 8
+$f18_ov_q = CmpGt %padded %qlen
+If $f18_ov_q
+  Return -1
+End
+
+$f18_cz = ConstF64 const=0.0
+# Zero-pad query tail to multiple of 8
+%d = %dim
+Block
+  Loop proof=5
+    $f18_ltp = CmpLt %d %padded
+    $f18_dnp = MaskNot $f18_ltp
+    BrIf $f18_dnp 1
+    RegionStore f64x1 1 %d $f18_cz
+    %d = Add %d 1
+    Br 0
+  End
+End
+
+# Fast SIMD path using vec_scores[0..padded] as aligned working lane and
+# vec_scores[padded..padded+num_cands] for score staging
+$f18_need_s = Add %padded %num_cands
+$f18_can_simd = CmpGt $f18_need_s %slen
+$f18_use_simd = MaskNot $f18_can_simd
+If $f18_use_simd
+  %c = 0
+  Block
+    Loop proof=3
+      $f18_ltc = CmpLt %c %num_cands
+      $f18_dnc = MaskNot $f18_ltc
+      BrIf $f18_dnc 1
+      %base = Mul %c %dim
+      %d = 0
+      Block
+        Loop proof=2
+          $f18_ltd = CmpLt %d %dim
+          $f18_dnd = MaskNot $f18_ltd
+          BrIf $f18_dnd 1
+          $f18_ci = Add %base %d
+          $f18_cv = RegionLoad f64x1 2 $f18_ci
+          RegionStore f64x1 3 %d $f18_cv
+          %d = Add %d 1
+          Br 0
+        End
+      End
+      %d = %dim
+      Block
+        Loop proof=5
+          $f18_ltp2 = CmpLt %d %padded
+          $f18_dnp2 = MaskNot $f18_ltp2
+          BrIf $f18_dnp2 1
+          RegionStore f64x1 3 %d $f18_cz
+          %d = Add %d 1
+          Br 0
+        End
+      End
+      $f18_sc = Call f64x1 10(%padded)
+      $f18_st_idx = Add %padded %c
+      RegionStore f64x1 3 $f18_st_idx $f18_sc
+      %c = Add %c 1
+      Br 0
+    End
+  End
+
+  # Move staged scores into vec_scores[0..num_cands]
+  %c = 0
+  Block
+    Loop proof=3
+      $f18_ltm = CmpLt %c %num_cands
+      $f18_dnm = MaskNot $f18_ltm
+      BrIf $f18_dnm 1
+      $f18_src_i = Add %padded %c
+      $f18_sv = RegionLoad f64x1 3 $f18_src_i
+      RegionStore f64x1 3 %c $f18_sv
+      %c = Add %c 1
+      Br 0
+    End
+  End
+  Return %num_cands
+End
+
+# Fallback for dim < 8 with > 65528 candidates
+%c = 0
+Block
+  Loop proof=3
+    $f18_ltcf = CmpLt %c %num_cands
+    $f18_dncf = MaskNot $f18_ltcf
+    BrIf $f18_dncf 1
+    %base = Mul %c %dim
+    %acc = $f18_cz
+    %d = 0
+    Block
+      Loop proof=5
+        $f18_ltdf = CmpLt %d %dim
+        $f18_dndf = MaskNot $f18_ltdf
+        BrIf $f18_dndf 1
+        $f18_qv = RegionLoad f64x1 1 %d
+        $f18_ci2 = Add %base %d
+        $f18_cv2 = RegionLoad f64x1 2 $f18_ci2
+        $f18_na = Fma f64x1 $f18_qv $f18_cv2 %acc
+        %acc = $f18_na
+        %d = Add %d 1
+        Br 0
+      End
+    End
+    $f18_ok_f = AssertContract f64x1 %acc
+    RegionStore f64x1 3 %c $f18_ok_f
+    %c = Add %c 1
+    Br 0
+  End
+End
+Return %num_cands
+End
+
+# Func 19: nep_vec::sq8_fast_scan_rerank(num_cands, dim, rerank_k) -> reranked_count | <0
+$f19_fn_sq8 = Func nep_vec::sq8_fast_scan_rerank
+local %num_cands = 0
+local %dim = 1
+local %rerank_k = 2
+local %alen = 3
+local %qlen = 4
+local %clen = 5
+local %slen = 6
+local %stride = 7
+local %c = 8
+local %d = 9
+local %off = 10
+local %scale = 11
+local %acc = 12
+local %k = 13
+local %best_c = 14
+local %best_sc = 15
+local %prev_sc = 16
+local %prev_c = 17
+local %has_prev = 18
+local %has_best = 19
+local %padded = 20
+local %has_exact = 21
+local %exact_sc = 22
+local %base = 23
+
+$f19_is_z = CmpEq %num_cands 0
+If $f19_is_z
+  Return 0
+End
+
+%alen = RegionLen 0
+%qlen = RegionLen 1
+%clen = RegionLen 2
+%slen = RegionLen 3
+
+$f19_e0 = CmpLt %num_cands 0
+$f19_e1 = CmpLt %dim 1
+$f19_e2 = CmpGt %dim QUERY_CAP
+$f19_e3 = CmpLt %rerank_k 0
+$f19_e4 = CmpGt %num_cands %slen
+$f19_m0 = MaskOr $f19_e0 $f19_e1
+$f19_m1 = MaskOr $f19_e2 $f19_e3
+$f19_m2 = MaskOr $f19_m0 $f19_m1
+$f19_bad = MaskOr $f19_m2 $f19_e4
+If $f19_bad
+  Return -1
+End
+
+%stride = Add 9 %dim
+$f19_need_a = Mul %num_cands %stride
+$f19_ov_a = CmpGt $f19_need_a %alen
+If $f19_ov_a
+  Return -1
+End
+
+$f19_d7 = Add %dim 7
+$f19_d8 = Div $f19_d7 8
+%padded = Mul $f19_d8 8
+$f19_ov_q = CmpGt %padded %qlen
+If $f19_ov_q
+  Return -1
+End
+
+$f19_cz = ConstF64 const=0.0
+# Validate query finiteness
+%d = 0
+Block
+  Loop proof=2
+    $f19_ltq = CmpLt %d %dim
+    $f19_dnq = MaskNot $f19_ltq
+    BrIf $f19_dnq 1
+    $f19_qv = RegionLoad f64x1 1 %d
+    $f19_dfq = Sub f64x1 $f19_qv $f19_qv
+    $f19_fq = CmpEq $f19_dfq $f19_cz
+    $f19_nfq = MaskNot $f19_fq
+    If $f19_nfq
+      Return -4
+    End
+    %d = Add %d 1
+    Br 0
+  End
+End
+# Zero-pad query tail
+%d = %dim
+Block
+  Loop proof=5
+    $f19_ltqp = CmpLt %d %padded
+    $f19_dnqp = MaskNot $f19_ltqp
+    BrIf $f19_dnqp 1
+    RegionStore f64x1 1 %d $f19_cz
+    %d = Add %d 1
+    Br 0
+  End
+End
+
+# Stage 1: Coarse Sq8 scan over all num_cands blobs in nep.scratch_a
+%c = 0
+Block
+  Loop proof=3
+    $f19_ltc = CmpLt %c %num_cands
+    $f19_dnc = MaskNot $f19_ltc
+    BrIf $f19_dnc 1
+    %off = Mul %c %stride
+    $f19_tu = RegionLoad u8x1 0 %off
+    $f19_ti = Cast $f19_tu
+    $f19_is_t0 = CmpEq $f19_ti 0
+    If $f19_is_t0
+      RegionStore f64x1 3 %c $f19_cz
+    Else
+      $f19_is_t2 = CmpEq $f19_ti 2
+      $f19_not_t2 = MaskNot $f19_is_t2
+      If $f19_not_t2
+        Return -2
+      End
+      $f19_so = Add %off 1
+      $f19_so6 = Add $f19_so 6
+      $f19_so7 = Add $f19_so 7
+      $f19_b6u = RegionLoad u8x1 0 $f19_so6
+      $f19_b7u = RegionLoad u8x1 0 $f19_so7
+      $f19_b6 = Cast $f19_b6u
+      $f19_b7 = Cast $f19_b7u
+      $f19_eh = BitAnd $f19_b7 127
+      $f19_ehs = Shl $f19_eh 4
+      $f19_el = ShrU $f19_b6 4
+      $f19_exp = BitOr $f19_ehs $f19_el
+      $f19_is_nan = CmpEq $f19_exp 2047
+      If $f19_is_nan
+        Return -4
+      End
+      $f19_sc_v = Call f64x1 4($f19_so)
+      %scale = $f19_sc_v
+      %acc = $f19_cz
+      %d = 0
+      Block
+        Loop proof=2
+          $f19_ltd = CmpLt %d %dim
+          $f19_dnd = MaskNot $f19_ltd
+          BrIf $f19_dnd 1
+          $f19_q_off = Add %off 9
+          $f19_q_off_2 = Add $f19_q_off %d
+          $f19_qu = RegionLoad u8x1 0 $f19_q_off_2
+          $f19_qi = Cast $f19_qu
+          $f19_qv2 = RegionLoad f64x1 1 %d
+          $f19_is_neg = CmpGt $f19_qi 127
+          If $f19_is_neg
+            $f19_qis = Sub $f19_qi 256
+            $f19_qfs = Cast f64x1 $f19_qis
+            $f19_na_s = Fma f64x1 $f19_qv2 $f19_qfs %acc
+            %acc = $f19_na_s
+          Else
+            $f19_qfp = Cast f64x1 $f19_qi
+            $f19_na_p = Fma f64x1 $f19_qv2 $f19_qfp %acc
+            %acc = $f19_na_p
+          End
+          %d = Add %d 1
+          Br 0
+        End
+      End
+      $f19_coarse_raw = Mul f64x1 %acc %scale
+      $f19_coarse = AssertContract f64x1 $f19_coarse_raw
+      RegionStore f64x1 3 %c $f19_coarse
+    End
+    %c = Add %c 1
+    Br 0
+  End
+End
+
+# Clamp rerank_k to num_cands
+$f19_rk_gt = CmpGt %rerank_k %num_cands
+If $f19_rk_gt
+  %rerank_k = %num_cands
+End
+$f19_rk_z = CmpEq %rerank_k 0
+If $f19_rk_z
+  Return 0
+End
+
+# Check if we can stage (best_c, exact_sc) in tail of vec_scores
+$f19_rk2 = Mul %rerank_k 2
+$f19_tail_need = Add %num_cands $f19_rk2
+$f19_can_stage = CmpGt $f19_tail_need %slen
+$f19_do_stage = MaskNot $f19_can_stage
+
+# Stage 2: Exact f64 SIMD rerank for Top-rerank_k candidates
+%has_prev = 0
+%prev_sc = $f19_cz
+%prev_c = 0
+%k = 0
+
+Block
+  Loop proof=3
+    $f19_ltk = CmpLt %k %rerank_k
+    $f19_dnk = MaskNot $f19_ltk
+    BrIf $f19_dnk 1
+
+    %has_best = 0
+    %best_c = 0
+    %best_sc = $f19_cz
+    %c = 0
+    Block
+      Loop proof=3
+        $f19_ltc2 = CmpLt %c %num_cands
+        $f19_dnc2 = MaskNot $f19_ltc2
+        BrIf $f19_dnc2 1
+        $f19_sc2 = RegionLoad f64x1 3 %c
+        # Candidate eligible if no prev or (sc2 < prev_sc) or (sc2 == prev_sc && c > prev_c)
+        $f19_elig = CmpEq %has_prev 0
+        If $f19_elig
+          $f19_hb0 = CmpEq %has_best 0
+          If $f19_hb0
+            %has_best = 1
+            %best_c = %c
+            %best_sc = $f19_sc2
+          Else
+            $f19_better = CmpGt $f19_sc2 %best_sc
+            If $f19_better
+              %best_c = %c
+              %best_sc = $f19_sc2
+            End
+          End
+        Else
+          $f19_lt_p = CmpLt $f19_sc2 %prev_sc
+          $f19_eq_p = CmpEq $f19_sc2 %prev_sc
+          $f19_gt_pc = CmpGt %c %prev_c
+          $f19_tie_ok = MaskAnd $f19_eq_p $f19_gt_pc
+          $f19_ok_e = MaskOr $f19_lt_p $f19_tie_ok
+          If $f19_ok_e
+            $f19_hb1 = CmpEq %has_best 0
+            If $f19_hb1
+              %has_best = 1
+              %best_c = %c
+              %best_sc = $f19_sc2
+            Else
+              $f19_better2 = CmpGt $f19_sc2 %best_sc
+              If $f19_better2
+                %best_c = %c
+                %best_sc = $f19_sc2
+              End
+            End
+          End
+        End
+        %c = Add %c 1
+        Br 0
+      End
+    End
+
+    $f19_no_best = CmpEq %has_best 0
+    If $f19_no_best
+      Br 2
+    End
+
+    %has_prev = 1
+    %prev_sc = %best_sc
+    %prev_c = %best_c
+
+    # Check if exact f64 candidate is preloaded in vec_cand[best_c*dim .. +dim]
+    %base = Mul %best_c %dim
+    $f19_end_cand = Add %base %dim
+    %has_exact = 0
+    $f19_in_cand = CmpGt $f19_end_cand %clen
+    $f19_ok_cand = MaskNot $f19_in_cand
+    If $f19_ok_cand
+      %d = 0
+      Block
+        Loop proof=2
+          $f19_ltd2 = CmpLt %d %dim
+          $f19_dnd2 = MaskNot $f19_ltd2
+          BrIf $f19_dnd2 1
+          $f19_idx_c = Add %base %d
+          $f19_cv_e = RegionLoad f64x1 2 $f19_idx_c
+          $f19_eq_z = CmpEq $f19_cv_e $f19_cz
+          $f19_nz = MaskNot $f19_eq_z
+          If $f19_nz
+            %has_exact = 1
+            Br 2
+          End
+          %d = Add %d 1
+          Br 0
+        End
+      End
+    End
+
+    $f19_use_exact = CmpEq %has_exact 1
+    If $f19_use_exact
+      # Compute exact SIMD dot product without corrupting vec_cand or vec_scores[0..num_cands]
+      $f19_is_c0 = CmpEq %best_c 0
+      If $f19_is_c0
+        # Save & zero pad tail if dim < padded
+        $f19_need_pad0 = CmpLt %dim %padded
+        If $f19_need_pad0
+          # Save vec_cand[dim..padded] into vec_query? No, compute exact dot directly via swap/restore
+          %acc = $f19_cz
+          %d = 0
+          Block
+            Loop proof=2
+              $f19_lt0e = CmpLt %d %dim
+              $f19_dn0e = MaskNot $f19_lt0e
+              BrIf $f19_dn0e 1
+              $f19_q0e = RegionLoad f64x1 1 %d
+              $f19_c0e = RegionLoad f64x1 2 %d
+              $f19_a0e = Fma f64x1 $f19_q0e $f19_c0e %acc
+              %acc = $f19_a0e
+              %d = Add %d 1
+              Br 0
+            End
+          End
+          $f19_ok0e = AssertContract f64x1 %acc
+          %exact_sc = $f19_ok0e
+        Else
+          $f19_s0e = Call f64x1 9(%padded)
+          %exact_sc = $f19_s0e
+        End
+      Else
+        # Check if dim is a multiple of 8 for zero-tail swap with cand 0 + SIMD kernel
+        $f19_is_m8 = CmpEq %dim %padded
+        If $f19_is_m8
+          %d = 0
+          Block
+            Loop proof=2
+              $f19_ltsw = CmpLt %d %dim
+              $f19_dnsw = MaskNot $f19_ltsw
+              BrIf $f19_dnsw 1
+              $f19_v_a = RegionLoad f64x1 2 %d
+              $f19_idx_b = Add %base %d
+              $f19_v_b = RegionLoad f64x1 2 $f19_idx_b
+              RegionStore f64x1 2 %d $f19_v_b
+              RegionStore f64x1 2 $f19_idx_b $f19_v_a
+              %d = Add %d 1
+              Br 0
+            End
+          End
+          $f19_ssw = Call f64x1 9(%padded)
+          %exact_sc = $f19_ssw
+          # Restore swap
+          %d = 0
+          Block
+            Loop proof=2
+              $f19_ltrs = CmpLt %d %dim
+              $f19_dnrs = MaskNot $f19_ltrs
+              BrIf $f19_dnrs 1
+              $f19_v_a2 = RegionLoad f64x1 2 %d
+              $f19_idx_b2 = Add %base %d
+              $f19_v_b2 = RegionLoad f64x1 2 $f19_idx_b2
+              RegionStore f64x1 2 %d $f19_v_b2
+              RegionStore f64x1 2 $f19_idx_b2 $f19_v_a2
+              %d = Add %d 1
+              Br 0
+            End
+          End
+        Else
+          %acc = $f19_cz
+          %d = 0
+          Block
+            Loop proof=2
+              $f19_ltne = CmpLt %d %dim
+              $f19_dnne = MaskNot $f19_ltne
+              BrIf $f19_dnne 1
+              $f19_qne = RegionLoad f64x1 1 %d
+              $f19_ine = Add %base %d
+              $f19_cne = RegionLoad f64x1 2 $f19_ine
+              $f19_ane = Fma f64x1 $f19_qne $f19_cne %acc
+              %acc = $f19_ane
+              %d = Add %d 1
+              Br 0
+            End
+          End
+          $f19_okne = AssertContract f64x1 %acc
+          %exact_sc = $f19_okne
+        End
+      End
+    Else
+      # Decode Sq8 blob into vec_cand[0..dim] and run exact SIMD dot
+      $f19_bo_r = Mul %best_c %stride
+      $f19_dr = Call nep_vec::decode_blob_to_cand($f19_bo_r, %stride, 0)
+      $f19_dr_ok = CmpEq $f19_dr %dim
+      If $f19_dr_ok
+        $f19_sr = Call f64x1 nep_vec::dot_single_simd(%dim)
+        %exact_sc = $f19_sr
+      Else
+        %exact_sc = %best_sc
+      End
+    End
+
+    If $f19_do_stage
+      $f19_k2 = Mul %k 2
+      $f19_p_idx = Add %num_cands $f19_k2
+      $f19_p_sc = Add $f19_p_idx 1
+      $f19_bc_f = Cast f64x1 %best_c
+      RegionStore f64x1 3 $f19_p_idx $f19_bc_f
+      RegionStore f64x1 3 $f19_p_sc %exact_sc
+    Else
+      RegionStore f64x1 3 %best_c %exact_sc
+    End
+
+    %k = Add %k 1
+    Br 0
+  End
+End
+
+# Commit staged reranked scores to vec_scores[best_c]
+If $f19_do_stage
+  %c = 0
+  Block
+    Loop proof=3
+      $f19_ltf = CmpLt %c %k
+      $f19_dnf = MaskNot $f19_ltf
+      BrIf $f19_dnf 1
+      $f19_c2 = Mul %c 2
+      $f19_pi = Add %num_cands $f19_c2
+      $f19_ps = Add $f19_pi 1
+      $f19_idx_f = RegionLoad f64x1 3 $f19_pi
+      $f19_idx_i = Cast $f19_idx_f
+      $f19_val_f = RegionLoad f64x1 3 $f19_ps
+      RegionStore f64x1 3 $f19_idx_i $f19_val_f
+      %c = Add %c 1
+      Br 0
+    End
+  End
+End
+
+Return %k
+End
+
+output $f19_fn_sq8

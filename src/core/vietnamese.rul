@@ -1,0 +1,322 @@
+# NEP Core Module: Vietnamese UTF-8 to lowercase ASCII normalizer (CAP_NONE)
+# Handles ASCII A-Z -> a-z, all 134 Vietnamese NFC vowels including d-stroke
+# (U+0110/U+0111 -> 'd'), Latin-1/Latin Extended-A diacritics, and strips
+# NFD combining diacritical marks (U+0300..U+036F).
+cap NONE
+default fg=1 pol=simd
+
+export region nep.scratch_a 0
+export region nep.scratch_b 1
+
+export func nep_vn::init 0
+export func nep_vn::normalize 1
+
+const SCRATCH_CAP = 1048576
+
+proof 1 rule=loop_bound target=0 lo=0 hi=1025 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=1024 witness=0
+proof 3 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
+proof 4 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain
+proof 5 rule=func_sig target=nep_vn::init lo=0 hi=0 witness=i64
+proof 6 rule=func_sig target=nep_vn::normalize lo=3 hi=i64,i64,i64 witness=i64
+func_region_effect func=nep_vn::init slots=0,1 pre=owned post=owned
+func_region_effect func=nep_vn::normalize slots=0,1 pre=owned post=owned
+
+data seg 0 {
+  TBL_LATIN1 = hex "61616161616100636565656569696969646e6f6f6f6f6f00007575757579000061616161616100636565656569696969646e6f6f6f6f6f000075757575790079"
+  TBL_LATEX = hex "616161616161636363636363636364646464656565656565656565656767676767676767686800006969696969696969690000006a6a6b6b006c6c6c6c6c6c000000006e6e6e6e6e6e0000006f6f6f6f6f6f0000727272727272737373737373737374747474000075757575757575757575757577777979797a7a7a7a7a7a0000000000000000000000000000000000000000000000000000000000000000006f6f000000000000000000000000007575"
+  TBL_VN_EXT = hex "61616161616161616161616161616161616161616161616165656565656565656565656565656565696969696f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f75757575757575757575757575757979797979797979"
+}
+
+# nep_vn::init() -> 0
+Func nep_vn::init
+RegionNew u8x1 0 SCRATCH_CAP
+RegionNew u8x1 1 SCRATCH_CAP
+Return 0
+End
+
+# nep_vn::normalize(in_off: i64, in_len: i64, out_off: i64) -> written_len | -1 | -2
+$fn_norm = Func nep_vn::normalize
+local %in_off = 0
+local %in_len = 1
+local %out_off = 2
+local %alen = 3
+local %blen = 4
+local %pos = 5
+local %end = 6
+local %out_pos = 7
+local %outer = 8
+local %inner = 9
+local %b0 = 10
+local %b1 = 11
+local %b2 = 12
+local %cp = 13
+local %mapped = 14
+local %handled = 15
+
+%alen = RegionLen 0
+%blen = RegionLen 1
+
+# Fail-closed bounds validation
+$neg_io = CmpLt %in_off 0
+$neg_il = CmpLt %in_len 0
+$neg_oo = CmpLt %out_off 0
+$bad1 = MaskOr $neg_io $neg_il
+$bad2 = MaskOr $bad1 $neg_oo
+If $bad2
+  Return -1
+End
+
+$io_oob = CmpGt %in_off %alen
+If $io_oob
+  Return -1
+End
+$rem_a = Sub %alen %in_off
+$il_oob = CmpGt %in_len $rem_a
+If $il_oob
+  Return -1
+End
+
+$oo_oob = CmpGt %out_off %blen
+If $oo_oob
+  Return -2
+End
+
+%pos = %in_off
+%end = Add %in_off %in_len
+%out_pos = %out_off
+%outer = 0
+
+Block
+  Loop proof=1
+    $done_o = CmpLt %pos %end
+    $not_o = MaskNot $done_o
+    BrIf $not_o 1
+    $lim_o = CmpLt %outer 1025
+    $not_lo = MaskNot $lim_o
+    BrIf $not_lo 1
+    %inner = 0
+
+    Block
+      Loop proof=2
+        $done_i = CmpLt %pos %end
+        $not_i = MaskNot $done_i
+        BrIf $not_i 1
+        $lim_i = CmpLt %inner 1024
+        $not_li = MaskNot $lim_i
+        BrIf $not_li 1
+
+        $b0_u8 = RegionLoad u8x1 0 %pos
+        %b0 = Cast $b0_u8
+        %handled = 0
+
+        # Case 1: ASCII (b0 < 128)
+        $is_ascii = CmpLt %b0 128
+        If $is_ascii
+          $has_sp1 = CmpLt %out_pos %blen
+          $no_sp1 = MaskNot $has_sp1
+          If $no_sp1
+            Return -2
+          End
+          $ge_A = CmpLt %b0 65
+          $not_ge_A = MaskNot $ge_A
+          $le_Z = CmpGt %b0 90
+          $not_le_Z = MaskNot $le_Z
+          $is_upper = MaskAnd $not_ge_A $not_le_Z
+          If $is_upper
+            %b0 = Add %b0 32
+          End
+          $ob1 = Cast u8x1 %b0
+          RegionStore u8x1 1 %out_pos $ob1
+          %out_pos = Add %out_pos 1
+          %pos = Add %pos 1
+          %handled = 1
+        End
+
+        # Case 2: 2-byte UTF-8 (0xC2..0xDF)
+        $not_h2 = CmpEq %handled 0
+        If $not_h2
+          $ge_c2 = CmpLt %b0 194
+          $ok_lo2 = MaskNot $ge_c2
+          $le_df = CmpGt %b0 223
+          $ok_hi2 = MaskNot $le_df
+          $lead2 = MaskAnd $ok_lo2 $ok_hi2
+          $p1 = Add %pos 1
+          $has_2 = CmpLt $p1 %end
+          $try2 = MaskAnd $lead2 $has_2
+          If $try2
+            $b1_u8 = RegionLoad u8x1 0 $p1
+            %b1 = Cast $b1_u8
+            $m1 = BitAnd %b1 192
+            $c1 = CmpEq $m1 128
+            If $c1
+              $hi_bits = BitAnd %b0 31
+              $hi_sh = Shl $hi_bits 6
+              $lo_bits = BitAnd %b1 63
+              %cp = BitOr $hi_sh $lo_bits
+              %handled = 1
+
+              # Drop NFD combining diacritics U+0300..U+036F (768..879)
+              $lt_300 = CmpLt %cp 768
+              $ge_300 = MaskNot $lt_300
+              $gt_36f = CmpGt %cp 879
+              $le_36f = MaskNot $gt_36f
+              $is_comb = MaskAnd $ge_300 $le_36f
+              If $is_comb
+                %pos = Add %pos 2
+              Else
+                %mapped = 0
+                # Latin-1 Supplement U+00C0..U+00FF (192..255)
+                $lt_c0 = CmpLt %cp 192
+                $ge_c0 = MaskNot $lt_c0
+                $gt_ff = CmpGt %cp 255
+                $le_ff = MaskNot $gt_ff
+                $in_l1 = MaskAnd $ge_c0 $le_ff
+                If $in_l1
+                  $idx1 = Sub %cp 192
+                  $off1 = Add TBL_LATIN1.off $idx1
+                  $m_u8_1 = ConstDataLoad u8x1 0 $off1
+                  %mapped = Cast $m_u8_1
+                End
+
+                # Latin Extended-A/B U+0100..U+01B0 (256..432)
+                $lt_100 = CmpLt %cp 256
+                $ge_100 = MaskNot $lt_100
+                $gt_1b0 = CmpGt %cp 432
+                $le_1b0 = MaskNot $gt_1b0
+                $in_l2 = MaskAnd $ge_100 $le_1b0
+                If $in_l2
+                  $idx2 = Sub %cp 256
+                  $off2 = Add TBL_LATEX.off $idx2
+                  $m_u8_2 = ConstDataLoad u8x1 0 $off2
+                  %mapped = Cast $m_u8_2
+                End
+
+                $has_map2 = CmpGt %mapped 0
+                If $has_map2
+                  $sp2a = CmpLt %out_pos %blen
+                  $nosp2a = MaskNot $sp2a
+                  If $nosp2a
+                    Return -2
+                  End
+                  $mb2 = Cast u8x1 %mapped
+                  RegionStore u8x1 1 %out_pos $mb2
+                  %out_pos = Add %out_pos 1
+                Else
+                  $op2 = Add %out_pos 2
+                  $ov2 = CmpGt $op2 %blen
+                  If $ov2
+                    Return -2
+                  End
+                  $c2_0 = Cast u8x1 %b0
+                  $c2_1 = Cast u8x1 %b1
+                  RegionStore u8x1 1 %out_pos $c2_0
+                  $op2_1 = Add %out_pos 1
+                  RegionStore u8x1 1 $op2_1 $c2_1
+                  %out_pos = Add %out_pos 2
+                End
+                %pos = Add %pos 2
+              End
+            End
+          End
+        End
+
+        # Case 3: 3-byte UTF-8 (0xE0..0xEF)
+        $not_h3 = CmpEq %handled 0
+        If $not_h3
+          $ge_e0 = CmpLt %b0 224
+          $ok_lo3 = MaskNot $ge_e0
+          $le_ef = CmpGt %b0 239
+          $ok_hi3 = MaskNot $le_ef
+          $lead3 = MaskAnd $ok_lo3 $ok_hi3
+          $p3_1 = Add %pos 1
+          $p3_2 = Add %pos 2
+          $has_3 = CmpLt $p3_2 %end
+          $try3 = MaskAnd $lead3 $has_3
+          If $try3
+            $b3_1u = RegionLoad u8x1 0 $p3_1
+            %b1 = Cast $b3_1u
+            $b3_2u = RegionLoad u8x1 0 $p3_2
+            %b2 = Cast $b3_2u
+            $m3_1 = BitAnd %b1 192
+            $c3_1 = CmpEq $m3_1 128
+            $m3_2 = BitAnd %b2 192
+            $c3_2 = CmpEq $m3_2 128
+            $c3 = MaskAnd $c3_1 $c3_2
+            If $c3
+              $h3 = BitAnd %b0 15
+              $h3_s = Shl $h3 12
+              $m3 = BitAnd %b1 63
+              $m3_s = Shl $m3 6
+              $l3 = BitAnd %b2 63
+              $hm3 = BitOr $h3_s $m3_s
+              %cp = BitOr $hm3 $l3
+              %handled = 1
+
+              # Vietnamese Extended U+1EA0..U+1EF9 (7840..7929)
+              $lt_vn = CmpLt %cp 7840
+              $ge_vn = MaskNot $lt_vn
+              $gt_vn = CmpGt %cp 7929
+              $le_vn = MaskNot $gt_vn
+              $in_vn = MaskAnd $ge_vn $le_vn
+              If $in_vn
+                $sp3a = CmpLt %out_pos %blen
+                $nosp3a = MaskNot $sp3a
+                If $nosp3a
+                  Return -2
+                End
+                $idx3 = Sub %cp 7840
+                $off3 = Add TBL_VN_EXT.off $idx3
+                $m_u8_3 = ConstDataLoad u8x1 0 $off3
+                RegionStore u8x1 1 %out_pos $m_u8_3
+                %out_pos = Add %out_pos 1
+              Else
+                $op3 = Add %out_pos 3
+                $ov3 = CmpGt $op3 %blen
+                If $ov3
+                  Return -2
+                End
+                $c3_0u = Cast u8x1 %b0
+                $c3_1u = Cast u8x1 %b1
+                $c3_2u = Cast u8x1 %b2
+                RegionStore u8x1 1 %out_pos $c3_0u
+                $op3_1 = Add %out_pos 1
+                RegionStore u8x1 1 $op3_1 $c3_1u
+                $op3_2 = Add %out_pos 2
+                RegionStore u8x1 1 $op3_2 $c3_2u
+                %out_pos = Add %out_pos 3
+              End
+              %pos = Add %pos 3
+            End
+          End
+        End
+
+        # Case 4: Passthrough single byte (4-byte UTF-8 or raw byte)
+        $not_h4 = CmpEq %handled 0
+        If $not_h4
+          $sp4 = CmpLt %out_pos %blen
+          $nosp4 = MaskNot $sp4
+          If $nosp4
+            Return -2
+          End
+          $c4_0u = Cast u8x1 %b0
+          RegionStore u8x1 1 %out_pos $c4_0u
+          %out_pos = Add %out_pos 1
+          %pos = Add %pos 1
+        End
+
+        %inner = Add %inner 1
+        Br 0
+      End
+    End
+
+    %outer = Add %outer 1
+    Br 0
+  End
+End
+
+$written = Sub %out_pos %out_off
+Return $written
+End
+
+output $fn_norm

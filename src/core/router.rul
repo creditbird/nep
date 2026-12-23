@@ -1,0 +1,928 @@
+# NEP Core Module: Deterministic Byte-DFA Query Router (CAP_NONE, 0 new regions)
+# Linear O(N) classification with zero backtracking / zero ReDoS:
+#   1 = EXACT_CODE_OR_QUOTED (quoted phrase, VN phone, order code, email)
+#   2 = TEMPORAL_HISTORY_INTENT (historical/past-tense query markers)
+#   0 = DEFAULT_HYBRID
+#  -1 = Invalid buffer bounds
+cap NONE
+default fg=1 pol=simd
+
+import region nep.scratch_a 0
+import region nep.scratch_b 1
+
+export func nep_router::classify 2
+
+proof 1 rule=loop_bound target=0 lo=0 hi=1025 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=1024 witness=0
+proof 3 rule=loop_bound target=0 lo=0 hi=32 witness=0
+proof 4 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
+proof 5 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain
+proof 6 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 7 rule=func_sig target=1 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 8 rule=func_sig target=nep_router::classify lo=4 hi=i64,i64,i64,i64 witness=i64
+func_region_effect func=0 slot=none pre=owned post=owned
+func_region_effect func=1 slots=1 pre=owned post=owned
+func_region_effect func=nep_router::classify slots=0,1 pre=owned post=owned
+
+data seg 0 {
+  CLS_TBL = hex "0000000000000000000000000000000000000000000000000000000000000000000001030000000000000002000905000606060606060606060600000000000004070707070707070707070707070707070707070707070707070700000000090008080808080808080808080808080808080808080808080808080000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+}
+
+data seg 1 {
+  KW_TRUOC_DAY = "truoc day"
+  KW_LUC_TRUOC = "luc truoc"
+  KW_THANG_TRUOC = "thang truoc"
+  KW_NAM_NGOAI = "nam ngoai"
+  KW_HOI_THANG = "hoi thang "
+  KW_LICH_SU = "lich su"
+  KW_BEFORE = "before"
+  KW_IN_202 = "in 202"
+  KW_PREVIOUSLY = "previously"
+  KW_USED_TO = "used to"
+  KW_LAST_YEAR = "last year"
+  KW_LAST_MONTH = "last month"
+  KW_HISTORY = "history"
+}
+
+br_table 0 default=0 targets=0,1,2,3,4,5,6,7,8,9
+
+# Internal helper (func 0): returns 1 if ASCII byte is alphanumeric [0-9A-Za-z], else 0
+Func 0
+local %c = 0
+$lt0 = CmpLt %c 48
+$ge0 = MaskNot $lt0
+$gt9 = CmpGt %c 57
+$le9 = MaskNot $gt9
+$is_d = MaskAnd $ge0 $le9
+If $is_d
+  Return 1
+End
+$ltA = CmpLt %c 65
+$geA = MaskNot $ltA
+$gtZ = CmpGt %c 90
+$leZ = MaskNot $gtZ
+$is_u = MaskAnd $geA $leZ
+If $is_u
+  Return 1
+End
+$lta = CmpLt %c 97
+$gea = MaskNot $lta
+$gtz = CmpGt %c 122
+$lez = MaskNot $gtz
+$is_l = MaskAnd $gea $lez
+If $is_l
+  Return 1
+End
+Return 0
+End
+
+# Internal helper (func 1): match_kw(pos, end, kw_off, kw_len) -> 1 if match else 0
+Func 1
+local %pos = 0
+local %end = 1
+local %kw_off = 2
+local %kw_len = 3
+local %i = 4
+
+$rem = Sub %end %pos
+$too_short = CmpLt $rem %kw_len
+If $too_short
+  Return 0
+End
+
+%i = 0
+Block
+  Loop proof=3
+    $done = CmpLt %i %kw_len
+    $not_done = MaskNot $done
+    BrIf $not_done 1
+    $s_idx = Add %pos %i
+    $k_idx = Add %kw_off %i
+    $sb = RegionLoad u8x1 1 $s_idx
+    $kb = ConstDataLoad u8x1 1 $k_idx
+    $eq = CmpEq $sb $kb
+    $neq = MaskNot $eq
+    If $neq
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 1
+End
+
+# nep_router::classify(raw_off, raw_len, norm_off, norm_len) -> 0 | 1 | 2 | -1
+$fn_cls = Func nep_router::classify
+local %raw_off = 0
+local %raw_len = 1
+local %norm_off = 2
+local %norm_len = 3
+local %alen = 4
+local %blen = 5
+local %pos = 6
+local %end = 7
+local %outer = 8
+local %inner = 9
+local %ch = 10
+local %cls = 11
+local %q_st = 12
+local %ph_st = 13
+local %ord_st = 14
+local %ord_lc = 15
+local %ord_dc = 16
+local %em_st = 17
+local %em_tld = 18
+local %prev_alnum = 19
+
+%alen = RegionLen 0
+%blen = RegionLen 1
+
+# Fail-closed bounds validation
+$n0 = CmpLt %raw_off 0
+$n1 = CmpLt %raw_len 0
+$n2 = CmpLt %norm_off 0
+$n3 = CmpLt %norm_len 0
+$nb0 = MaskOr $n0 $n1
+$nb1 = MaskOr $n2 $n3
+$nb = MaskOr $nb0 $nb1
+If $nb
+  Return -1
+End
+
+$r_oob0 = CmpGt %raw_off %alen
+If $r_oob0
+  Return -1
+End
+$r_rem = Sub %alen %raw_off
+$r_oob1 = CmpGt %raw_len $r_rem
+If $r_oob1
+  Return -1
+End
+
+$m_oob0 = CmpGt %norm_off %blen
+If $m_oob0
+  Return -1
+End
+$m_rem = Sub %blen %norm_off
+$m_oob1 = CmpGt %norm_len $m_rem
+If $m_oob1
+  Return -1
+End
+
+# Pass 1: Linear Byte-DFA + BrTable over raw scratch_a for Rule 1 (EXACT_CODE_OR_QUOTED)
+%pos = %raw_off
+%end = Add %raw_off %raw_len
+%q_st = 0
+%ph_st = 0
+%ord_st = 0
+%ord_lc = 0
+%ord_dc = 0
+%em_st = 0
+%em_tld = 0
+%prev_alnum = 0
+%outer = 0
+
+Block
+  Loop proof=1
+    $ro_ok = CmpLt %pos %end
+    $ro_no = MaskNot $ro_ok
+    BrIf $ro_no 1
+    $ro_lim = CmpLt %outer 1025
+    $ro_nl = MaskNot $ro_lim
+    BrIf $ro_nl 1
+    %inner = 0
+
+    Block
+      Loop proof=2
+        $ri_ok = CmpLt %pos %end
+        $ri_no = MaskNot $ri_ok
+        BrIf $ri_no 1
+        $ri_lim = CmpLt %inner 1024
+        $ri_nl = MaskNot $ri_lim
+        BrIf $ri_nl 1
+
+        $ch_u8 = RegionLoad u8x1 0 %pos
+        %ch = Cast $ch_u8
+        $cls_off = Add CLS_TBL.off %ch
+        $cls_u8 = ConstDataLoad u8x1 0 $cls_off
+        %cls = Cast $cls_u8
+
+        # Dense 10-way BrTable dispatch on byte class
+        Block
+          Block
+            Block
+              Block
+                Block
+                  Block
+                    Block
+                      Block
+                        Block
+                          Block
+                            Block
+                              BrTable %cls 0
+                            End
+                            # Case 0: delimiter / whitespace / other punctuation
+                            $q1_0 = CmpEq %q_st 1
+                            If $q1_0
+                              $is_sp = CmpEq %ch 32
+                              $is_tb = CmpEq %ch 9
+                              $is_lf = CmpEq %ch 10
+                              $is_cr = CmpEq %ch 13
+                              $w0 = MaskOr $is_sp $is_tb
+                              $w1 = MaskOr $is_lf $is_cr
+                              $is_ws = MaskOr $w0 $w1
+                              $not_ws = MaskNot $is_ws
+                              If $not_ws
+                                %q_st = 2
+                              End
+                            End
+                            $ph_ok0 = CmpEq %ph_st 10
+                            $ph_ok0b = CmpEq %ph_st 31
+                            $ph_m0 = MaskOr $ph_ok0 $ph_ok0b
+                            If $ph_m0
+                              Return 1
+                            End
+                            %ph_st = 0
+                            $ord_ok0 = CmpEq %ord_st 3
+                            $ord_dc0 = CmpLt %ord_dc 4
+                            $ord_ge0 = MaskNot $ord_dc0
+                            $ord_m0 = MaskAnd $ord_ok0 $ord_ge0
+                            If $ord_m0
+                              Return 1
+                            End
+                            %ord_st = 0
+                            %ord_lc = 0
+                            %ord_dc = 0
+                            $em_ok0 = CmpEq %em_st 5
+                            $em_tl0 = CmpLt %em_tld 2
+                            $em_ge0 = MaskNot $em_tl0
+                            $em_m0 = MaskAnd $em_ok0 $em_ge0
+                            If $em_m0
+                              Return 1
+                            End
+                            %em_st = 0
+                            %em_tld = 0
+                            %prev_alnum = 0
+                            Br 9
+                          End
+                          # Case 1: double quote '"'
+                          $q2_1 = CmpEq %q_st 2
+                          If $q2_1
+                            Return 1
+                          End
+                          $q1_1 = CmpEq %q_st 1
+                          If $q1_1
+                            %q_st = 0
+                          Else
+                            %q_st = 1
+                          End
+                          $ph_ok1 = CmpEq %ph_st 10
+                          $ph_ok1b = CmpEq %ph_st 31
+                          $ph_m1 = MaskOr $ph_ok1 $ph_ok1b
+                          If $ph_m1
+                            Return 1
+                          End
+                          %ph_st = 0
+                          $ord_ok1 = CmpEq %ord_st 3
+                          $ord_dc1 = CmpLt %ord_dc 4
+                          $ord_ge1 = MaskNot $ord_dc1
+                          $ord_m1 = MaskAnd $ord_ok1 $ord_ge1
+                          If $ord_m1
+                            Return 1
+                          End
+                          %ord_st = 0
+                          %ord_lc = 0
+                          %ord_dc = 0
+                          $em_ok1 = CmpEq %em_st 5
+                          $em_tl1 = CmpLt %em_tld 2
+                          $em_ge1 = MaskNot $em_tl1
+                          $em_m1 = MaskAnd $em_ok1 $em_ge1
+                          If $em_m1
+                            Return 1
+                          End
+                          %em_st = 0
+                          %em_tld = 0
+                          %prev_alnum = 0
+                          Br 8
+                        End
+                        # Case 2: '+'
+                        $q1_2 = CmpEq %q_st 1
+                        If $q1_2
+                          %q_st = 2
+                        End
+                        $ph_ok2 = CmpEq %ph_st 10
+                        $ph_ok2b = CmpEq %ph_st 31
+                        $ph_m2 = MaskOr $ph_ok2 $ph_ok2b
+                        If $ph_m2
+                          Return 1
+                        End
+                        $pa_z2 = CmpEq %prev_alnum 0
+                        If $pa_z2
+                          %ph_st = 20
+                        Else
+                          %ph_st = 99
+                        End
+                        $ord_ok2 = CmpEq %ord_st 3
+                        $ord_dc2 = CmpLt %ord_dc 4
+                        $ord_ge2 = MaskNot $ord_dc2
+                        $ord_m2 = MaskAnd $ord_ok2 $ord_ge2
+                        If $ord_m2
+                          Return 1
+                        End
+                        %ord_st = 0
+                        %ord_lc = 0
+                        %ord_dc = 0
+                        $em_ok2 = CmpEq %em_st 5
+                        $em_tl2 = CmpLt %em_tld 2
+                        $em_ge2 = MaskNot $em_tl2
+                        $em_m2 = MaskAnd $em_ok2 $em_ge2
+                        If $em_m2
+                          Return 1
+                        End
+                        $em_l2a = CmpEq %em_st 0
+                        $em_l2b = CmpEq %em_st 1
+                        $em_l2 = MaskOr $em_l2a $em_l2b
+                        If $em_l2
+                          %em_st = 1
+                        Else
+                          %em_st = 0
+                          %em_tld = 0
+                        End
+                        %prev_alnum = 0
+                        Br 7
+                      End
+                      # Case 3: '#'
+                      $q1_3 = CmpEq %q_st 1
+                      If $q1_3
+                        %q_st = 2
+                      End
+                      $ph_ok3 = CmpEq %ph_st 10
+                      $ph_ok3b = CmpEq %ph_st 31
+                      $ph_m3 = MaskOr $ph_ok3 $ph_ok3b
+                      If $ph_m3
+                        Return 1
+                      End
+                      %ph_st = 0
+                      $ord_ok3 = CmpEq %ord_st 3
+                      $ord_dc3 = CmpLt %ord_dc 4
+                      $ord_ge3 = MaskNot $ord_dc3
+                      $ord_m3 = MaskAnd $ord_ok3 $ord_ge3
+                      If $ord_m3
+                        Return 1
+                      End
+                      $pa_z3 = CmpEq %prev_alnum 0
+                      If $pa_z3
+                        %ord_st = 1
+                        %ord_lc = 0
+                        %ord_dc = 0
+                      Else
+                        %ord_st = 99
+                      End
+                      $em_ok3 = CmpEq %em_st 5
+                      $em_tl3 = CmpLt %em_tld 2
+                      $em_ge3 = MaskNot $em_tl3
+                      $em_m3 = MaskAnd $em_ok3 $em_ge3
+                      If $em_m3
+                        Return 1
+                      End
+                      %em_st = 0
+                      %em_tld = 0
+                      %prev_alnum = 0
+                      Br 6
+                    End
+                    # Case 4: '@'
+                    $q1_4 = CmpEq %q_st 1
+                    If $q1_4
+                      %q_st = 2
+                    End
+                    $ph_ok4 = CmpEq %ph_st 10
+                    $ph_ok4b = CmpEq %ph_st 31
+                    $ph_m4 = MaskOr $ph_ok4 $ph_ok4b
+                    If $ph_m4
+                      Return 1
+                    End
+                    %ph_st = 0
+                    $ord_ok4 = CmpEq %ord_st 3
+                    $ord_dc4 = CmpLt %ord_dc 4
+                    $ord_ge4 = MaskNot $ord_dc4
+                    $ord_m4 = MaskAnd $ord_ok4 $ord_ge4
+                    If $ord_m4
+                      Return 1
+                    End
+                    %ord_st = 0
+                    %ord_lc = 0
+                    %ord_dc = 0
+                    $em_ok4 = CmpEq %em_st 5
+                    $em_tl4 = CmpLt %em_tld 2
+                    $em_ge4 = MaskNot $em_tl4
+                    $em_m4 = MaskAnd $em_ok4 $em_ge4
+                    If $em_m4
+                      Return 1
+                    End
+                    $em_is1 = CmpEq %em_st 1
+                    If $em_is1
+                      %em_st = 2
+                    Else
+                      %em_st = 0
+                    End
+                    %em_tld = 0
+                    %prev_alnum = 0
+                    Br 5
+                  End
+                  # Case 5: '.'
+                  $q1_5 = CmpEq %q_st 1
+                  If $q1_5
+                    %q_st = 2
+                  End
+                  $ph_ok5 = CmpEq %ph_st 10
+                  $ph_ok5b = CmpEq %ph_st 31
+                  $ph_m5 = MaskOr $ph_ok5 $ph_ok5b
+                  If $ph_m5
+                    Return 1
+                  End
+                  %ph_st = 0
+                  $ord_ok5 = CmpEq %ord_st 3
+                  $ord_dc5 = CmpLt %ord_dc 4
+                  $ord_ge5 = MaskNot $ord_dc5
+                  $ord_m5 = MaskAnd $ord_ok5 $ord_ge5
+                  If $ord_m5
+                    Return 1
+                  End
+                  %ord_st = 0
+                  %ord_lc = 0
+                  %ord_dc = 0
+                  $em_ok5 = CmpEq %em_st 5
+                  $em_tl5 = CmpLt %em_tld 2
+                  $em_ge5 = MaskNot $em_tl5
+                  $em_m5 = MaskAnd $em_ok5 $em_ge5
+                  If $em_m5
+                    Return 1
+                  End
+                  $em_s1_5 = CmpEq %em_st 1
+                  If $em_s1_5
+                    %em_st = 1
+                  Else
+                    $em_s3_5 = CmpEq %em_st 3
+                    $em_s5_5 = CmpEq %em_st 5
+                    $em_35 = MaskOr $em_s3_5 $em_s5_5
+                    If $em_35
+                      %em_st = 4
+                      %em_tld = 0
+                    Else
+                      %em_st = 0
+                      %em_tld = 0
+                    End
+                  End
+                  %prev_alnum = 0
+                  Br 4
+                End
+                # Case 6: digit '0'..'9'
+                $q1_6 = CmpEq %q_st 1
+                If $q1_6
+                  %q_st = 2
+                End
+                # Phone transition on digit
+                $ph_z6 = CmpEq %ph_st 0
+                If $ph_z6
+                  $is_0 = CmpEq %ch 48
+                  If $is_0
+                    %ph_st = 1
+                  Else
+                    %ph_st = 99
+                  End
+                Else
+                  $ph_ge1 = CmpGt %ph_st 0
+                  $ph_le9 = CmpLt %ph_st 10
+                  $ph_19 = MaskAnd $ph_ge1 $ph_le9
+                  If $ph_19
+                    %ph_st = Add %ph_st 1
+                  Else
+                    $ph_20 = CmpEq %ph_st 20
+                    If $ph_20
+                      $is_8 = CmpEq %ch 56
+                      If $is_8
+                        %ph_st = 21
+                      Else
+                        %ph_st = 99
+                      End
+                    Else
+                      $ph_21 = CmpEq %ph_st 21
+                      If $ph_21
+                        $is_4 = CmpEq %ch 52
+                        If $is_4
+                          %ph_st = 22
+                        Else
+                          %ph_st = 99
+                        End
+                      Else
+                        $ph_ge22 = CmpGt %ph_st 21
+                        $ph_le30 = CmpLt %ph_st 31
+                        $ph_2230 = MaskAnd $ph_ge22 $ph_le30
+                        If $ph_2230
+                          %ph_st = Add %ph_st 1
+                        Else
+                          %ph_st = 99
+                        End
+                      End
+                    End
+                  End
+                End
+                # Order transition on digit
+                $ord_is2 = CmpEq %ord_st 2
+                If $ord_is2
+                  $lc_ge2 = CmpGt %ord_lc 1
+                  $lc_le5 = CmpLt %ord_lc 6
+                  $lc_ok = MaskAnd $lc_ge2 $lc_le5
+                  If $lc_ok
+                    %ord_st = 3
+                    %ord_dc = 1
+                  Else
+                    %ord_st = 99
+                  End
+                Else
+                  $ord_is3 = CmpEq %ord_st 3
+                  If $ord_is3
+                    %ord_dc = Add %ord_dc 1
+                  Else
+                    %ord_st = 99
+                  End
+                End
+                # Email transition on digit
+                $em_6a = CmpEq %em_st 0
+                $em_6b = CmpEq %em_st 1
+                $em_6loc = MaskOr $em_6a $em_6b
+                If $em_6loc
+                  %em_st = 1
+                Else
+                  %em_st = 3
+                  %em_tld = 0
+                End
+                %prev_alnum = 1
+                Br 3
+              End
+              # Case 7: uppercase 'A'..'Z'
+              $q1_7 = CmpEq %q_st 1
+              If $q1_7
+                %q_st = 2
+              End
+              %ph_st = 99
+              $ord_7a = CmpEq %ord_st 0
+              $ord_7b = CmpEq %ord_st 1
+              $ord_7start = MaskOr $ord_7a $ord_7b
+              If $ord_7start
+                %ord_st = 2
+                %ord_lc = 1
+                %ord_dc = 0
+              Else
+                $ord_7c = CmpEq %ord_st 2
+                If $ord_7c
+                  %ord_lc = Add %ord_lc 1
+                  $lc_ov = CmpGt %ord_lc 5
+                  If $lc_ov
+                    %ord_st = 99
+                  End
+                Else
+                  %ord_st = 99
+                End
+              End
+              # Email transition on letter
+              $em_7a = CmpEq %em_st 0
+              $em_7b = CmpEq %em_st 1
+              $em_7loc = MaskOr $em_7a $em_7b
+              If $em_7loc
+                %em_st = 1
+              Else
+                $em_7c = CmpEq %em_st 4
+                If $em_7c
+                  %em_st = 5
+                  %em_tld = 1
+                Else
+                  $em_7d = CmpEq %em_st 5
+                  If $em_7d
+                    %em_tld = Add %em_tld 1
+                  Else
+                    %em_st = 3
+                  End
+                End
+              End
+              %prev_alnum = 1
+              Br 2
+            End
+            # Case 8: lowercase 'a'..'z'
+            $q1_8 = CmpEq %q_st 1
+            If $q1_8
+              %q_st = 2
+            End
+            %ph_st = 99
+            %ord_st = 99
+            $em_8a = CmpEq %em_st 0
+            $em_8b = CmpEq %em_st 1
+            $em_8loc = MaskOr $em_8a $em_8b
+            If $em_8loc
+              %em_st = 1
+            Else
+              $em_8c = CmpEq %em_st 4
+              If $em_8c
+                %em_st = 5
+                %em_tld = 1
+              Else
+                $em_8d = CmpEq %em_st 5
+                If $em_8d
+                  %em_tld = Add %em_tld 1
+                Else
+                  %em_st = 3
+                End
+              End
+            End
+            %prev_alnum = 1
+            Br 1
+          End
+          # Case 9: '_' (95) or '-' (45)
+          $q1_9 = CmpEq %q_st 1
+          If $q1_9
+            %q_st = 2
+          End
+          $ph_ok9 = CmpEq %ph_st 10
+          $ph_ok9b = CmpEq %ph_st 31
+          $ph_m9 = MaskOr $ph_ok9 $ph_ok9b
+          If $ph_m9
+            Return 1
+          End
+          %ph_st = 0
+          $ord_ok9 = CmpEq %ord_st 3
+          $ord_dc9 = CmpLt %ord_dc 4
+          $ord_ge9 = MaskNot $ord_dc9
+          $ord_m9 = MaskAnd $ord_ok9 $ord_ge9
+          If $ord_m9
+            Return 1
+          End
+          %ord_st = 0
+          %ord_lc = 0
+          %ord_dc = 0
+          $is_dash = CmpEq %ch 45
+          If $is_dash
+            $em_9a = CmpEq %em_st 0
+            $em_9b = CmpEq %em_st 1
+            $em_9loc = MaskOr $em_9a $em_9b
+            If $em_9loc
+              %em_st = 1
+            Else
+              $em_9d = CmpEq %em_st 3
+              $em_9e = CmpEq %em_st 5
+              $em_9dom = MaskOr $em_9d $em_9e
+              If $em_9dom
+                %em_st = 3
+                %em_tld = 0
+              Else
+                %em_st = 0
+                %em_tld = 0
+              End
+            End
+          Else
+            $em_ok9 = CmpEq %em_st 5
+            $em_tl9 = CmpLt %em_tld 2
+            $em_ge9 = MaskNot $em_tl9
+            $em_m9 = MaskAnd $em_ok9 $em_ge9
+            If $em_m9
+              Return 1
+            End
+            $em_9u0 = CmpEq %em_st 0
+            $em_9u1 = CmpEq %em_st 1
+            $em_9uloc = MaskOr $em_9u0 $em_9u1
+            If $em_9uloc
+              %em_st = 1
+            Else
+              %em_st = 0
+              %em_tld = 0
+            End
+          End
+          %prev_alnum = 0
+        End
+
+        %pos = Add %pos 1
+        %inner = Add %inner 1
+        Br 0
+      End
+    End
+
+    %outer = Add %outer 1
+    Br 0
+  End
+End
+
+# Finalize EOS boundary matches for Pass 1
+$ph_eof0 = CmpEq %ph_st 10
+$ph_eof1 = CmpEq %ph_st 31
+$ph_eof = MaskOr $ph_eof0 $ph_eof1
+If $ph_eof
+  Return 1
+End
+$ord_eof0 = CmpEq %ord_st 3
+$ord_eof1 = CmpLt %ord_dc 4
+$ord_eof2 = MaskNot $ord_eof1
+$ord_eof = MaskAnd $ord_eof0 $ord_eof2
+If $ord_eof
+  Return 1
+End
+$em_eof0 = CmpEq %em_st 5
+$em_eof1 = CmpLt %em_tld 2
+$em_eof2 = MaskNot $em_eof1
+$em_eof = MaskAnd $em_eof0 $em_eof2
+If $em_eof
+  Return 1
+End
+
+# Pass 2: Linear scan over normalized scratch_b for Rule 2 (TEMPORAL_HISTORY_INTENT)
+%pos = %norm_off
+%end = Add %norm_off %norm_len
+%outer = 0
+
+Block
+  Loop proof=1
+    $no_ok = CmpLt %pos %end
+    $no_no = MaskNot $no_ok
+    BrIf $no_no 1
+    $no_lim = CmpLt %outer 1025
+    $no_nl = MaskNot $no_lim
+    BrIf $no_nl 1
+    %inner = 0
+
+    Block
+      Loop proof=2
+        $ni_ok = CmpLt %pos %end
+        $ni_no = MaskNot $ni_ok
+        BrIf $ni_no 1
+        $ni_lim = CmpLt %inner 1024
+        $ni_nl = MaskNot $ni_lim
+        BrIf $ni_nl 1
+
+        $nb_u8 = RegionLoad u8x1 1 %pos
+        %ch = Cast $nb_u8
+
+        # 't' (116): "truoc day", "thang truoc"
+        $is_t = CmpEq %ch 116
+        If $is_t
+          $mt1 = Call 1(%pos, %end, KW_TRUOC_DAY.off, KW_TRUOC_DAY.len)
+          $m1_hit = CmpEq $mt1 1
+          If $m1_hit
+            Return 2
+          End
+          $mt2 = Call 1(%pos, %end, KW_THANG_TRUOC.off, KW_THANG_TRUOC.len)
+          $m2_hit = CmpEq $mt2 1
+          If $m2_hit
+            Return 2
+          End
+        End
+
+        # 'l' (108): "luc truoc", "lich su", "last year", "last month"
+        $is_l = CmpEq %ch 108
+        If $is_l
+          $ml1 = Call 1(%pos, %end, KW_LUC_TRUOC.off, KW_LUC_TRUOC.len)
+          $ml1_h = CmpEq $ml1 1
+          If $ml1_h
+            Return 2
+          End
+          $ml2 = Call 1(%pos, %end, KW_LICH_SU.off, KW_LICH_SU.len)
+          $ml2_h = CmpEq $ml2 1
+          If $ml2_h
+            Return 2
+          End
+          $ml3 = Call 1(%pos, %end, KW_LAST_YEAR.off, KW_LAST_YEAR.len)
+          $ml3_h = CmpEq $ml3 1
+          If $ml3_h
+            Return 2
+          End
+          $ml4 = Call 1(%pos, %end, KW_LAST_MONTH.off, KW_LAST_MONTH.len)
+          $ml4_h = CmpEq $ml4 1
+          If $ml4_h
+            Return 2
+          End
+        End
+
+        # 'n' (110): "nam ngoai"
+        $is_n = CmpEq %ch 110
+        If $is_n
+          $mn1 = Call 1(%pos, %end, KW_NAM_NGOAI.off, KW_NAM_NGOAI.len)
+          $mn1_h = CmpEq $mn1 1
+          If $mn1_h
+            Return 2
+          End
+        End
+
+        # 'h' (104): "hoi thang ", "history"
+        $is_h = CmpEq %ch 104
+        If $is_h
+          $mh1 = Call 1(%pos, %end, KW_HOI_THANG.off, KW_HOI_THANG.len)
+          $mh1_h = CmpEq $mh1 1
+          If $mh1_h
+            Return 2
+          End
+          $mh2 = Call 1(%pos, %end, KW_HISTORY.off, KW_HISTORY.len)
+          $mh2_h = CmpEq $mh2 1
+          If $mh2_h
+            Return 2
+          End
+        End
+
+        # 'c' (99): word-bounded "cu" (e.g., "dia chi cu", not "cung"/"custom")
+        $is_c = CmpEq %ch 99
+        If $is_c
+          $p_c1 = Add %pos 1
+          $has_c1 = CmpLt $p_c1 %end
+          If $has_c1
+            $c1_u8 = RegionLoad u8x1 1 $p_c1
+            $c1_i = Cast $c1_u8
+            $is_u = CmpEq $c1_i 117
+            If $is_u
+              # Check left word boundary
+              %cls = 1
+              $has_prev = CmpGt %pos %norm_off
+              If $has_prev
+                $pp = Sub %pos 1
+                $pb_u8 = RegionLoad u8x1 1 $pp
+                $pb_i = Cast $pb_u8
+                $pa = Call 0($pb_i)
+                $pa_1 = CmpEq $pa 1
+                If $pa_1
+                  %cls = 0
+                End
+              End
+              # Check right word boundary
+              $ok_l = CmpEq %cls 1
+              If $ok_l
+                $p_c2 = Add %pos 2
+                $has_next = CmpLt $p_c2 %end
+                If $has_next
+                  $nb2_u8 = RegionLoad u8x1 1 $p_c2
+                  $nb2_i = Cast $nb2_u8
+                  $na = Call 0($nb2_i)
+                  $na_1 = CmpEq $na 1
+                  If $na_1
+                    %cls = 0
+                  End
+                End
+              End
+              $ok_cu = CmpEq %cls 1
+              If $ok_cu
+                Return 2
+              End
+            End
+          End
+        End
+
+        # 'b' (98): "before"
+        $is_b = CmpEq %ch 98
+        If $is_b
+          $mb1 = Call 1(%pos, %end, KW_BEFORE.off, KW_BEFORE.len)
+          $mb1_h = CmpEq $mb1 1
+          If $mb1_h
+            Return 2
+          End
+        End
+
+        # 'i' (105): "in 202"
+        $is_i = CmpEq %ch 105
+        If $is_i
+          $mi1 = Call 1(%pos, %end, KW_IN_202.off, KW_IN_202.len)
+          $mi1_h = CmpEq $mi1 1
+          If $mi1_h
+            Return 2
+          End
+        End
+
+        # 'p' (112): "previously"
+        $is_p = CmpEq %ch 112
+        If $is_p
+          $mp1 = Call 1(%pos, %end, KW_PREVIOUSLY.off, KW_PREVIOUSLY.len)
+          $mp1_h = CmpEq $mp1 1
+          If $mp1_h
+            Return 2
+          End
+        End
+
+        # 'u' (117): "used to"
+        $is_u0 = CmpEq %ch 117
+        If $is_u0
+          $mu1 = Call 1(%pos, %end, KW_USED_TO.off, KW_USED_TO.len)
+          $mu1_h = CmpEq $mu1 1
+          If $mu1_h
+            Return 2
+          End
+        End
+
+        %pos = Add %pos 1
+        %inner = Add %inner 1
+        Br 0
+      End
+    End
+
+    %outer = Add %outer 1
+    Br 0
+  End
+End
+
+Return 0
+End
+
+output $fn_cls
