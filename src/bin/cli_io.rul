@@ -185,6 +185,7 @@ data seg 0 {
   N_HK_STOP = "nepd hook on-stop"
   V_CL_PRE = "{\"hooks\":[{\"type\":\"command\",\"command\":\""
   V_CL_DB = " --db "
+  V_CL_FMT = " --format claude"
   V_CL_T5 = "\",\"timeout\":5}]}"
   V_CL_T10 = "\",\"timeout\":10}]}"
   V_LIFE_0 = "{\"enabled\":true,\"SessionStart\":[{\"type\":\"command\",\"command\":\"nepd hook session-start"
@@ -441,6 +442,9 @@ proof auto rule=func_sig target=63 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=64 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=65 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=66 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=67 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=68 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=69 lo=3 hi=i64,i64,i64 witness=i64
 
 # Imported function region effects
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -512,6 +516,9 @@ func_region_effect func=63 slots=4,12 pre=owned post=owned
 func_region_effect func=64 slot=4 pre=owned post=owned
 func_region_effect func=65 slots=0,12 pre=owned post=owned
 func_region_effect func=66 slot=12 pre=owned post=owned
+func_region_effect func=67 slots=0,5 pre=owned post=owned
+func_region_effect func=68 slot=0 pre=owned post=owned
+func_region_effect func=69 slot=0 pre=owned post=owned
 
 # Func 33: sext32(v)
 Func 33
@@ -1459,6 +1466,7 @@ local %rc = 14
 local %ts = 15
 local %tbl = 16
 local %kind = 17
+local %ml = 18
 
 %dry = BitAnd %flags 1
 %is_http = ShrU %flags 1
@@ -1474,6 +1482,7 @@ If $f51_hf
   %i = 0
   %skip = 0
   %tbl = 0
+  %ml = 0
   Block
     Loop
       $f51_lt = CmpLt %i %flen
@@ -1514,7 +1523,12 @@ If $f51_hf
           Br 0
         End
       End
-      %kind = Call 65(%ts, %le)
+      %kind = 0
+      $f51_plain = CmpEq %ml 0
+      If $f51_plain
+        %kind = Call 65(%ts, %le)
+      End
+      %ml = Call 69(%ls, %le, %ml)
       $f51_b0c = CmpEq %kind 0
       If $f51_b0c
       Else
@@ -1556,6 +1570,10 @@ If $f51_hf
       End
       Br 0
     End
+  End
+  $f51_open = CmpGt %ml 0
+  If $f51_open
+    Return -2
   End
 End
 
@@ -1948,6 +1966,7 @@ If $f54_c0
   # SessionStart
   %rpos = Call 35(V_CL_PRE.off, V_CL_PRE.len, 0)
   %rpos = Call 35(N_HK_SS.off, N_HK_SS.len, %rpos)
+  %rpos = Call 35(V_CL_FMT.off, V_CL_FMT.len, %rpos)
   If $f54_hcdb
     %rpos = Call 35(V_CL_DB.off, V_CL_DB.len, %rpos)
     %rpos = Call 37(OFF_SQ, %sq_len, %rpos)
@@ -1981,6 +2000,7 @@ If $f54_c0
   # UserPromptSubmit
   %rpos = Call 35(V_CL_PRE.off, V_CL_PRE.len, 0)
   %rpos = Call 35(N_HK_PRE.off, N_HK_PRE.len, %rpos)
+  %rpos = Call 35(V_CL_FMT.off, V_CL_FMT.len, %rpos)
   If $f54_hcdb
     %rpos = Call 35(V_CL_DB.off, V_CL_DB.len, %rpos)
     %rpos = Call 37(OFF_SQ, %sq_len, %rpos)
@@ -2014,6 +2034,7 @@ If $f54_c0
   # Stop
   %rpos = Call 35(V_CL_PRE.off, V_CL_PRE.len, 0)
   %rpos = Call 35(N_HK_STOP.off, N_HK_STOP.len, %rpos)
+  %rpos = Call 35(V_CL_FMT.off, V_CL_FMT.len, %rpos)
   If $f54_hcdb
     %rpos = Call 35(V_CL_DB.off, V_CL_DB.len, %rpos)
     %rpos = Call 37(OFF_SQ, %sq_len, %rpos)
@@ -4940,27 +4961,19 @@ Else
               If $f62_exact
                 %mng = 1
               Else
-                %sj = 0
-                Block
-                  Loop
-                    $f62_dl = CmpLt %sj V_CL_DB.len
-                    $f62_dd = MaskNot $f62_dl
-                    BrIf $f62_dd 1
-                    $f62_dp = Add %end %sj
-                    $f62_db = RegionLoad u8x1 0 $f62_dp
-                    $f62_dq = Add V_CL_DB.off %sj
-                    $f62_dr = ConstDataLoad u8x1 0 $f62_dq
-                    $f62_dc = Cast $f62_db
-                    $f62_de = Cast $f62_dr
-                    $f62_df = CmpEq $f62_dc $f62_de
-                    $f62_dg = MaskNot $f62_df
-                    BrIf $f62_dg 1
-                    %sj = Add %sj 1
-                    Br 0
-                  End
-                End
-                $f62_dbm = CmpEq %sj V_CL_DB.len
-                If $f62_dbm
+                # " --<flag>" after the needle: still a NEP hook command
+                $f62_n1 = Add %end 1
+                $f62_n2 = Add %end 2
+                $f62_b1 = RegionLoad u8x1 0 $f62_n1
+                $f62_b2 = RegionLoad u8x1 0 $f62_n2
+                $f62_c1 = Cast $f62_b1
+                $f62_c2 = Cast $f62_b2
+                $f62_sp0 = CmpEq $f62_tc 32
+                $f62_d1 = CmpEq $f62_c1 45
+                $f62_d2 = CmpEq $f62_c2 45
+                $f62_dd2 = MaskAnd $f62_d1 $f62_d2
+                $f62_flag = MaskAnd $f62_sp0 $f62_dd2
+                If $f62_flag
                   %mng = 1
                 End
               End
@@ -5007,13 +5020,13 @@ Else
               End
               $f62_pre = Add OFF_VAL V_CL_PRE.len
               $f62_from = Sub $f62_pre 1
-              $f62_upto = Add %cend 1
-              $f62_clen = Sub $f62_upto $f62_from
+              $f62_clen = Sub %cend $f62_from
               %pos = Call 48(0, $f62_qp, 0)
               %pos = Call 36($f62_from, $f62_clen, %pos)
-              $f62_after = Add %end 1
-              $f62_rest = Sub %flen $f62_after
-              %pos = Call 48($f62_after, $f62_rest, %pos)
+              $f62_t0 = Add %si %nlen
+              %pos = Call 67($f62_t0, %end, %pos)
+              $f62_rest = Sub %flen %end
+              %pos = Call 48(%end, $f62_rest, %pos)
               $f62_wd = CmpEq %dry 0
               If $f62_wd
                 %rc = Call 46(OFF_TARGET, %plen, %pos, MODE_PRIVATE)
@@ -5132,6 +5145,10 @@ local %hdr = 5
 local %arr = 6
 local %ch = 7
 local %emit = 8
+local %esc = 9
+local %eq = 10
+%esc = 0
+%eq = 0
 %i = %ts
 %n = 0
 %inq = 0
@@ -5164,9 +5181,6 @@ Block
     $f65_lt = CmpLt %i %le
     $f65_dn = MaskNot $f65_lt
     BrIf $f65_dn 1
-    $f65_room = CmpLt %n 32
-    $f65_full = MaskNot $f65_room
-    BrIf $f65_full 1
     $f65_b = RegionLoad u8x1 0 %i
     %ch = Cast $f65_b
     %i = Add %i 1
@@ -5184,6 +5198,24 @@ Block
       End
       $f65_dot = CmpEq %ch 46
       If $f65_dot
+        %ch = 1
+      End
+      # A basic-string key may spell "nep" with \u/\U/\x escapes: remember it and refuse below
+      $f65_basic = CmpEq %inq 34
+      $f65_isbs = CmpEq %ch 92
+      $f65_bsl = MaskAnd $f65_basic $f65_isbs
+      If $f65_bsl
+        $f65_nxb = RegionLoad u8x1 0 %i
+        $f65_nxc = Cast $f65_nxb
+        $f65_u1 = CmpEq $f65_nxc 117
+        $f65_u2 = CmpEq $f65_nxc 85
+        $f65_u3 = CmpEq $f65_nxc 120
+        $f65_u12 = MaskOr $f65_u1 $f65_u2
+        $f65_u = MaskOr $f65_u12 $f65_u3
+        If $f65_u
+          %esc = 1
+        End
+        %i = Add %i 1
         %ch = 1
       End
     Else
@@ -5208,15 +5240,35 @@ Block
     End
     $f65_em = CmpEq %emit 1
     If $f65_em
-      $f65_o = Cast u8x1 %ch
-      RegionStore u8x1 12 %n $f65_o
-      %n = Add %n 1
+      $f65_room = CmpLt %n 32
+      If $f65_room
+        $f65_o = Cast u8x1 %ch
+        RegionStore u8x1 12 %n $f65_o
+        %n = Add %n 1
+      End
       $f65_t1 = CmpEq %ch 93
       $f65_t2 = CmpEq %inq 0
       $f65_stop = MaskAnd $f65_t1 $f65_t2
       BrIf $f65_stop 2
+      $f65_iseq = CmpEq %ch 61
+      $f65_noq = CmpEq %inq 0
+      $f65_nohdr = CmpEq %hdr 0
+      $f65_e1 = MaskAnd $f65_iseq $f65_noq
+      $f65_e2 = MaskAnd $f65_e1 $f65_nohdr
+      If $f65_e2
+        %eq = 1
+        Br 3
+      End
     End
     Br 0
+  End
+End
+$f65_isesc = CmpEq %esc 1
+If $f65_isesc
+  $f65_keyline = Add %hdr %eq
+  $f65_kl = CmpGt $f65_keyline 0
+  If $f65_kl
+    Return 6
   End
 End
 $f65_ih = CmpEq %hdr 1
@@ -5286,3 +5338,245 @@ Block
   End
 End
 End 1
+
+# Func 67: append_extra_args(t0, end, pos) -> pos. json.src[t0..end) is the raw (JSON-escaped) argument tail
+# of an existing NEP hook command. Every shell word except the NEP-owned "--db <v>" / "--format <v>" pairs is
+# copied back byte for byte (e.g. a user-added --server).
+Func 67
+local %t0 = 0
+local %end = 1
+local %pos = 2
+local %i = 3
+local %ws = 4
+local %q = 5
+local %ch = 6
+local %adv = 7
+local %drop = 8
+local %wl = 9
+local %cut = 10
+%i = %t0
+%ws = %t0
+%q = 0
+%drop = 0
+Block
+  Loop
+    $f67_over = CmpGt %i %end
+    BrIf $f67_over 1
+    %adv = 1
+    %cut = 0
+    $f67_at = CmpEq %i %end
+    If $f67_at
+      %cut = 1
+    Else
+      $f67_b = RegionLoad u8x1 0 %i
+      %ch = Cast $f67_b
+      $f67_esc = CmpEq %ch 92
+      If $f67_esc
+        $f67_i1 = Add %i 1
+        $f67_b1 = RegionLoad u8x1 0 $f67_i1
+        %ch = Cast $f67_b1
+        %adv = 2
+      End
+      $f67_q0 = CmpEq %q 0
+      If $f67_q0
+        $f67_sp = CmpEq %ch 32
+        If $f67_sp
+          %cut = 1
+        End
+        $f67_sq = CmpEq %ch 39
+        $f67_dq = CmpEq %ch 34
+        $f67_open = MaskOr $f67_sq $f67_dq
+        If $f67_open
+          %q = %ch
+        End
+        # shell backslash: the next byte is literal
+        $f67_bs = CmpEq %ch 92
+        If $f67_bs
+          $f67_nx = Add %i %adv
+          $f67_nb = RegionLoad u8x1 0 $f67_nx
+          $f67_nc = Cast $f67_nb
+          %adv = Add %adv 1
+          $f67_ne = CmpEq $f67_nc 92
+          If $f67_ne
+            %adv = Add %adv 1
+          End
+        End
+      Else
+        $f67_cl = CmpEq %ch %q
+        If $f67_cl
+          %q = 0
+        Else
+          $f67_in_d = CmpEq %q 34
+          $f67_bs2 = CmpEq %ch 92
+          $f67_skip = MaskAnd $f67_in_d $f67_bs2
+          If $f67_skip
+            $f67_nx2 = Add %i %adv
+            $f67_nb2 = RegionLoad u8x1 0 $f67_nx2
+            $f67_nc2 = Cast $f67_nb2
+            %adv = Add %adv 1
+            $f67_ne2 = CmpEq $f67_nc2 92
+            If $f67_ne2
+              %adv = Add %adv 1
+            End
+          End
+        End
+      End
+    End
+    $f67_c = CmpEq %cut 1
+    If $f67_c
+      %wl = Sub %i %ws
+      $f67_has = CmpGt %wl 0
+      If $f67_has
+        $f67_pend = CmpEq %drop 1
+        If $f67_pend
+          %drop = 0
+        Else
+          $f67_dbo = Add V_CL_DB.off 1
+          $f67_fmo = Add V_CL_FMT.off 1
+          $f67_isdb = Call 68(%ws, %wl, $f67_dbo, 4)
+          $f67_isfm = Call 68(%ws, %wl, $f67_fmo, 8)
+          $f67_own = Add $f67_isdb $f67_isfm
+          $f67_o = CmpGt $f67_own 0
+          If $f67_o
+            %drop = 1
+          Else
+            # copy the preceding space together with the word
+            $f67_from = Sub %ws 1
+            $f67_len = Add %wl 1
+            %pos = Call 48($f67_from, $f67_len, %pos)
+          End
+        End
+      End
+      %ws = Add %i 1
+    End
+    %i = Add %i %adv
+    Br 0
+  End
+End
+End %pos
+
+# Func 68: src_word_eq(src_off, src_len, data_off, data_len) -> 1 when json.src word equals the constant
+Func 68
+local %so = 0
+local %sl = 1
+local %do = 2
+local %dl = 3
+local %i = 4
+$f68_len = CmpEq %sl %dl
+$f68_nlen = MaskNot $f68_len
+If $f68_nlen
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $f68_lt = CmpLt %i %dl
+    $f68_dn = MaskNot $f68_lt
+    BrIf $f68_dn 1
+    $f68_sp = Add %so %i
+    $f68_dp = Add %do %i
+    $f68_a = RegionLoad u8x1 0 $f68_sp
+    $f68_b = ConstDataLoad u8x1 0 $f68_dp
+    $f68_x = Cast $f68_a
+    $f68_y = Cast $f68_b
+    $f68_eq = CmpEq $f68_x $f68_y
+    $f68_ne = MaskNot $f68_eq
+    If $f68_ne
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 69: toml_ml_state(ls, le, ml) -> ml. Tracks whether a multi-line string is open after the line
+# (0 = none, 34 = """, 39 = ''').
+Func 69
+local %ls = 0
+local %le = 1
+local %ml = 2
+local %i = 3
+local %ch = 4
+local %run = 5
+local %in = 6
+%i = %ls
+%in = 0
+Block
+  Loop
+    $f69_lt = CmpLt %i %le
+    $f69_dn = MaskNot $f69_lt
+    BrIf $f69_dn 1
+    $f69_b = RegionLoad u8x1 0 %i
+    %ch = Cast $f69_b
+    # length of the quote run starting here
+    %run = 0
+    $f69_dq = CmpEq %ch 34
+    $f69_sq = CmpEq %ch 39
+    $f69_q = MaskOr $f69_dq $f69_sq
+    If $f69_q
+      Block
+        Loop
+          $f69_rp = Add %i %run
+          $f69_rl = CmpLt $f69_rp %le
+          $f69_rd = MaskNot $f69_rl
+          BrIf $f69_rd 1
+          $f69_rb = RegionLoad u8x1 0 $f69_rp
+          $f69_rc = Cast $f69_rb
+          $f69_same = CmpEq $f69_rc %ch
+          $f69_diff = MaskNot $f69_same
+          BrIf $f69_diff 1
+          %run = Add %run 1
+          Br 0
+        End
+      End
+    End
+    $f69_bs = CmpEq %ch 92
+    $f69_inml = CmpGt %ml 0
+    If $f69_inml
+      $f69_basic = CmpEq %ml 34
+      $f69_esc = MaskAnd $f69_bs $f69_basic
+      If $f69_esc
+        %i = Add %i 1
+      Else
+        $f69_mine = CmpEq %ch %ml
+        $f69_three = CmpGt %run 2
+        $f69_close = MaskAnd $f69_mine $f69_three
+        If $f69_close
+          %ml = 0
+          $f69_skipc = Sub %run 1
+          %i = Add %i $f69_skipc
+        End
+      End
+    Else
+      $f69_ins = CmpGt %in 0
+      If $f69_ins
+        $f69_b34 = CmpEq %in 34
+        $f69_esc2 = MaskAnd $f69_bs $f69_b34
+        If $f69_esc2
+          %i = Add %i 1
+        Else
+          $f69_end = CmpEq %ch %in
+          If $f69_end
+            %in = 0
+          End
+        End
+      Else
+        $f69_hash = CmpEq %ch 35
+        BrIf $f69_hash 3
+        If $f69_q
+          $f69_t = CmpGt %run 2
+          If $f69_t
+            %ml = %ch
+            %i = Add %i 2
+          Else
+            %in = %ch
+          End
+        End
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %ml

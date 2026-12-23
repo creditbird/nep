@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "nepd hook session-start",
+            "command": "nepd hook session-start --format claude",
             "timeout": 5
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "nepd hook pre-invocation",
+            "command": "nepd hook pre-invocation --format claude",
             "timeout": 5
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "nepd hook on-stop",
+            "command": "nepd hook on-stop --format claude",
             "timeout": 10
           }
         ]

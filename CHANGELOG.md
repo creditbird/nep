@@ -7,10 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `nepd hook --format claude|codex` selects the Claude Code or Codex output format (default `agy`, also `NEP_HOOK_FORMAT`).
+
 ### Changed
 - Sq8 fast-scan is off by default (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`); it stays available as an opt-in.
 
 ### Fixed
+- `nepd connect claude-code` writes `--format claude` in its hook commands and upgrades older NEP hooks in place, keeping user-added arguments.
+- `nepd connect codex` leaves multi-line TOML strings alone and refuses keys spelled with `\u` escapes.
 - `nepd hook on-stop`: a failed `--server` forward no longer corrupts the inline message saved locally, and reports HTTP status, SSRF block, bad URL or unreachable (claude/codex: `systemMessage`).
 - Tool-result lines no longer cut the user prompt out of the last turn.
 - PII is scanned before truncation and also on `session_id` / `entity_id`.

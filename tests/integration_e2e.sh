@@ -4346,7 +4346,7 @@ for q_db in q_dbs + [None, q_dbs[0]]:
     agy = json.load(open(os.path.join(q_home, ".gemini", "antigravity", "hooks.json"), encoding="utf-8"))
     for ev, mode in q_events:
         cmds = [h["command"] for g in cfg["hooks"][ev] for h in g["hooks"]]
-        want = ["nepd", "hook", mode] + extra
+        want = ["nepd", "hook", mode, "--format", "claude"] + extra
         if ev == "Stop":
             # a user command that merely mentions the hook is left untouched and not duplicated
             assert cmds == [q_user_cmd], cmds
@@ -4361,6 +4361,59 @@ for q_db in q_dbs + [None, q_dbs[0]]:
         assert hr.returncode == 0, (cmd, hr.returncode, hr.stderr)
         assert not [n for n in os.listdir(q_work) if n.startswith("INJ")], os.listdir(q_work)
 print("    PASS: #15 hook --db shell-quoted (space ; $() ' ` \") and updated on rerun; user hook kept")
+
+# --- #15 R3: hooks written by connect claude-code speak Claude Code's format ---
+def settings_cmds(home):
+    cfg = json.load(open(os.path.join(home, ".claude", "settings.json"), encoding="utf-8"))
+    return {ev: [h["command"] for g in cfg["hooks"][ev] for h in g["hooks"]] for ev, _ in q_events}
+
+def run_hook(cmd, home, payload):
+    r = subprocess.run(["sh", "-c", cmd], input=json.dumps(payload), capture_output=True, text=True, timeout=20,
+                       env=dict(os.environ, HOME=home, PATH=q_path))
+    assert r.returncode == 0, (cmd, r.returncode, r.stderr)
+    return json.loads(r.stdout)
+
+cc_home = os.path.join(reg_dir, "r3_cc_home")
+os.makedirs(cc_home)
+cc_db = os.path.join(reg_dir, "r3 cc.db")
+run_cli("connect", "claude-code", "--db", cc_db, env={"HOME": cc_home})
+cc = settings_cmds(cc_home)
+cc_tr = os.path.join(cc_home, "tr.jsonl")
+with open(cc_tr, "w", encoding="utf-8") as f:
+    for role, text in (("user", "Remember the release codename heliotrope-42."), ("assistant", "Noted heliotrope-42.")):
+        f.write(json.dumps({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}}) + "\n")
+base = {"session_id": "r3-s1", "cwd": "/repo/r3-demo", "transcript_path": cc_tr}
+stop = run_hook(cc["Stop"][0], cc_home, dict(base, hook_event_name="Stop", stop_hook_active=False))
+assert "injectSteps" not in stop and "decision" not in stop, stop
+con = sqlite3.connect(cc_db)
+assert con.execute("SELECT COUNT(*) FROM memories WHERE fact_text LIKE '%heliotrope-42%'").fetchone()[0] >= 1
+con.close()
+run_cli("save", "repo_r3-demo", "The release codename heliotrope-42 ships on Friday", "--tier", "core", "--db", cc_db)
+for ev, extra_in in (("UserPromptSubmit", {"prompt": "what is heliotrope-42?"}), ("SessionStart", {"source": "startup"})):
+    out = run_hook(cc[ev][0], cc_home, dict(base, hook_event_name=ev, **extra_in))
+    assert "injectSteps" not in out, (ev, out)
+    assert out["hookSpecificOutput"]["hookEventName"] == ev and "heliotrope-42" in out["hookSpecificOutput"]["additionalContext"], (ev, out)
+
+# Upgrade: hooks without --format (and with user-added args) are rewritten, not duplicated
+up_home = os.path.join(reg_dir, "r3_up_home")
+os.makedirs(os.path.join(up_home, ".claude"))
+old_cmds = {"SessionStart": "nepd hook session-start",
+            "UserPromptSubmit": "nepd hook pre-invocation --db '/old dir/o.db' --server http://127.0.0.1:1 --entity \"my ent\"",
+            "Stop": "nepd hook on-stop --server 'http://s:1/a b' --db /old.db --format agy >> /tmp/x\\ y.log"}
+with open(os.path.join(up_home, ".claude", "settings.json"), "w", encoding="utf-8") as f:
+    json.dump({"hooks": {ev: [{"hooks": [{"type": "command", "command": c}]}] for ev, c in old_cmds.items()}}, f)
+kept = {"SessionStart": [], "UserPromptSubmit": ["--server", "http://127.0.0.1:1", "--entity", "my ent"],
+        "Stop": ["--server", "http://s:1/a b", ">>", "/tmp/x y.log"]}
+for _ in range(2):
+    run_cli("connect", "claude-code", "--db", cc_db, env={"HOME": up_home})
+    got = settings_cmds(up_home)
+    for ev, mode in q_events:
+        assert len(got[ev]) == 1, (ev, got[ev])
+        assert shlex.split(got[ev][0]) == ["nepd", "hook", mode, "--format", "claude", "--db", cc_db] + kept[ev], (ev, got[ev])
+tpl = json.load(open(os.path.join(repo_root, "plugins/nep/templates/claude-code/settings.json"), encoding="utf-8"))
+for ev, mode in q_events:
+    assert tpl["hooks"][ev][0]["hooks"][0]["command"] == "nepd hook %s --format claude" % mode, tpl
+print("    PASS: #15 Claude Code hooks: Stop saves, pre hooks return hookSpecificOutput; old hooks upgraded, user args kept")
 
 # --- #15 agy SKILL.md write failure must fail-closed ---
 agy_ro_home = os.path.join(reg_dir, "r2_agy_ro")
@@ -4387,6 +4440,7 @@ def toml_case(idx, text, expect_ok):
         assert r.returncode == 0, (text, r.stderr)
         srv = tomllib.loads(out)["mcp_servers"]
         assert srv["nep"].get("command") != "z" and cli_db in srv["nep"]["args"], (text, out)
+        assert tomllib.loads(out).get("x") == tomllib.loads(text).get("x"), (text, out)
         for name in ("keep", "nep2", "a.nep"):
             if name in tomllib.loads(text).get("mcp_servers", {}):
                 assert srv[name] == tomllib.loads(text)["mcp_servers"][name], (text, out)
@@ -4398,6 +4452,10 @@ toml_ok = (
     "[ 'mcp_servers' . 'nep' ] # old\ncommand = \"z\"\n",
     '[mcp_servers."a.nep"]\ncommand = "k"\n[mcp_servers.nep2]\ncommand = "k"\n',
     '[mcp_servers]\nkeep.command = "k"\n',
+    'x = """\n[mcp_servers.nep]\nkeep=1\n"""\n[z]\nq=1\n',
+    "x = '''\n[mcp_servers.nep]\n'''\n[mcp_servers.keep]\ncommand = \"k\"\n",
+    'x = """a \\""" still\n[mcp_servers.nep]\n""" # """\n[mcp_servers.nep]\ncommand = "z"\n',
+    '[projects."C:\\\\work\\\\x"]\nq = "\\u0041"\n',
 )
 toml_refuse = (
     'mcp_servers.nep.command = "z"\n',
@@ -4407,6 +4465,8 @@ toml_refuse = (
     '[mcp_servers]\nnep = { command = "z" }\n',
     '[mcp_servers]\n"nep".command = "z"\n',
     '[[mcp_servers.nep]]\ncommand = "z"\n',
+    '[mcp_servers."\\u006eep"]\ncommand = "z"\n',
+    'mcp_servers."\\u006e\\u0065\\u0070".command = "z"\n',
 )
 for i, t in enumerate(toml_ok):
     toml_case(i, t, True)

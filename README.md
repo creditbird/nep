@@ -131,6 +131,8 @@ A ready-made plugin manifest lives in [`plugins/nep/`](plugins/nep/). Hooks read
 - `nepd hook pre-invocation` — injects relevant `<recalled_memories>` as an ephemeral turn message.
 - `nepd hook on-stop` — ingests completed transcript turns through the PII guardrails.
 
+Hooks print Antigravity (`agy`) JSON by default. Claude Code needs `--format claude` and Codex `--format codex` (or `NEP_HOOK_FORMAT`). `nepd connect claude-code` writes `--format claude` for you; run it again to upgrade hooks written without it.
+
 ## HTTP API & CLI
 
 | Endpoint / Command | Purpose |
