@@ -502,7 +502,7 @@ func_region_effect func=52 slots=4..=9 pre=owned post=owned
 func_region_effect func=53 slots=2..=25,27..=30 pre=owned post=owned
 func_region_effect func=54 slots=2..=10,16,19,25,27,29,30 pre=owned post=owned
 func_region_effect func=55 slots=2..=10,16,25,27,29 pre=owned post=owned
-func_region_effect func=56 slots=2..=10,16,25,27,29 pre=owned post=owned
+func_region_effect func=56 slots=2..=10,16,25,27,29,30 pre=owned post=owned
 func_region_effect func=57 slots=0..=40 pre=owned post=owned
 func_region_effect func=58 slots=0,2..=40 pre=owned post=owned
 func_region_effect func=59 slot=27 pre=owned post=owned
@@ -1262,7 +1262,9 @@ local %nlen = 26
 local %rmode = 27
 local %mbase = 28
 local %erc = 29
+local %qdn = 30
 
+%qdn = 0
 %boff = RegionLoad i64x1 6 META_BODY_OFF
 %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
 %mbase = Mul %slot CONN_META_STRIDE
@@ -1534,7 +1536,44 @@ If $f46_chk_emb
           Br 0
         End
       End
-      $f46_qpkt = Add 24 %qlen
+      # --- WAVE4: append entity + tenant after the query (optional Qdrant search); [20..24) = ent_len | tid_len<<16 ---
+      $wq_th = Shl %tid_len 16
+      $wq_pk = BitOr %elen $wq_th
+      Call 63(20, $wq_pk)
+      %i = 0
+      Block
+        Loop
+          $wq_el = CmpLt %i %elen
+          $wq_ed = MaskNot $wq_el
+          BrIf $wq_ed 1
+          $wq_esp = Add OFF_ENT %i
+          $wq_eb = RegionLoad u8x1 11 $wq_esp
+          $wq_edp0 = Add 24 %qlen
+          $wq_edp = Add $wq_edp0 %i
+          RegionStore u8x1 30 $wq_edp $wq_eb
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      %i = 0
+      Block
+        Loop
+          $wq_tl = CmpLt %i %tid_len
+          $wq_td = MaskNot $wq_tl
+          BrIf $wq_td 1
+          $wq_tsp = Add TP_TID_OFF %i
+          $wq_tb = RegionLoad u8x1 29 $wq_tsp
+          $wq_tdp0 = Add 24 %qlen
+          $wq_tdp1 = Add $wq_tdp0 %elen
+          $wq_tdp = Add $wq_tdp1 %i
+          RegionStore u8x1 30 $wq_tdp $wq_tb
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      $wq_p0 = Add 24 %qlen
+      $wq_p1 = Add $wq_p0 %elen
+      $f46_qpkt = Add $wq_p1 %tid_len
       %erc = Call debounce::try_enqueue($f46_qpkt)
       $f46_qok = CmpEq %erc 0
       If $f46_qok
@@ -1559,6 +1598,21 @@ $f46_ns = SysClockGettime CLOCK_REALTIME
 %now_sec = Div $f46_ns 1000000000
 $f46_sh = Shl %top_k 16
 %packed = BitOr %q_dim $f46_sh
+# --- WAVE4: Qdrant hit list handed over by the async worker (replay only): count in nep.top_k[511] -> packed bits 32.. ---
+$wq_rd = CmpEq %skip_emb 1
+If $wq_rd
+  %qdn = RegionLoad i64x1 23 511
+End
+RegionStore i64x1 23 511 0
+$wq_qpos = CmpGt %q_dim 0
+$wq_qn1 = CmpGt %qdn 0
+$wq_qn2 = CmpLt %qdn 65
+$wq_qa = MaskAnd $wq_qn1 $wq_qn2
+$wq_qok = MaskAnd $wq_qa $wq_qpos
+If $wq_qok
+  $wq_qsh = Shl %qdn 32
+  %packed = BitOr %packed $wq_qsh
+End
 
 %resp_len = Call nep_repo::recall(%elen, %qlen, %packed, %now_sec)
 $f46_err = CmpLt %resp_len 0
@@ -3507,6 +3561,39 @@ Call 67(OP_INVALIDATE, %req_id, $f49_plen, %tid_len)
 %erc = Call writer_worker::try_enqueue(%wp)
 $f49_qok = CmpEq %erc 0
 If $f49_qok
+  # --- WAVE4: best-effort Qdrant is_active=false (op 7 -> async worker); never affects the response ---
+  %i = 0
+  Block
+    Loop
+      $wd_zl = CmpLt %i 24
+      $wd_zd = MaskNot $wd_zl
+      BrIf $wd_zd 1
+      $wd_z = Cast u8x1 0
+      RegionStore u8x1 30 %i $wd_z
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $wd_op = Cast u8x1 7
+  RegionStore u8x1 30 0 $wd_op
+  Call 61(8, %mid)
+  Call 63(16, %tid_len)
+  %i = 0
+  Block
+    Loop
+      $wd_tl = CmpLt %i %tid_len
+      $wd_td = MaskNot $wd_tl
+      BrIf $wd_td 1
+      $wd_tsp = Add TP_TID_OFF %i
+      $wd_tb = RegionLoad u8x1 29 $wd_tsp
+      $wd_tdp = Add 24 %i
+      RegionStore u8x1 30 $wd_tdp $wd_tb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $wd_len = Add 24 %tid_len
+  Call debounce::try_enqueue($wd_len)
   $f49_m1 = Add %mbase 1
   $f49_m3 = Add %mbase 3
   $f49_m4 = Add %mbase 4
@@ -5033,6 +5120,8 @@ local %http_st = 24
 local %has_more = 25
 local %queued = 26
 local %final_dim = 27
+local %qd_off = 28
+local %qd_n = 29
 
 # Drain 8-byte eventfd counter
 SysRead %deb_evfd 1 0 8
@@ -5199,6 +5288,8 @@ Block
         If $f72_is_qe
           # Async recall query embedding completed on Worker 4 (status=dim, err_or_fl=blob_len, [32..]=0x03 f64 blob)
           %final_dim = 0
+          %qd_n = 0
+          RegionStore i64x1 23 511 0
           $f72_d0 = CmpGt %status 0
           $f72_d1 = CmpGt %status MAX_VEC_DIM
           $f72_d1ok = MaskNot $f72_d1
@@ -5245,6 +5336,48 @@ Block
                 End
               End
               %final_dim = $f72_ddim
+              # --- WAVE4: Qdrant hits follow the blob: [qn][(id, score*1e6) * qn] -> nep.top_k[511], [512..], [576..] ---
+              $wq_a0 = Add 32 %err_or_fl
+              $wq_a1 = Add $wq_a0 7
+              $wq_a2 = Div $wq_a1 8
+              %qd_off = Mul $wq_a2 8
+              $wq_c0 = Add %qd_off 8
+              $wq_c1 = CmpGt $wq_c0 DEB_PKT_CAP
+              $wq_c1ok = MaskNot $wq_c1
+              If $wq_c1ok
+                %qd_n = Call 60(%qd_off)
+                $wq_n0 = CmpLt %qd_n 1
+                $wq_n1 = CmpGt %qd_n 64
+                $wq_n2 = Mul %qd_n 16
+                $wq_n3 = Add $wq_c0 $wq_n2
+                $wq_n4 = CmpGt $wq_n3 DEB_PKT_CAP
+                $wq_n01 = MaskOr $wq_n0 $wq_n1
+                $wq_nbad = MaskOr $wq_n01 $wq_n4
+                If $wq_nbad
+                  %qd_n = 0
+                End
+              End
+              %i = 0
+              Block
+                Loop
+                  $wq_hlt = CmpLt %i %qd_n
+                  $wq_hdn = MaskNot $wq_hlt
+                  BrIf $wq_hdn 1
+                  $wq_h0 = Mul %i 16
+                  $wq_h1 = Add $wq_c0 $wq_h0
+                  $wq_hid0 = Call 60($wq_h1)
+                  $wq_hid = BitAnd $wq_hid0 4294967295
+                  $wq_h2 = Add $wq_h1 8
+                  $wq_hsc = Call 60($wq_h2)
+                  $wq_ip = Add 512 %i
+                  $wq_sp = Add 576 %i
+                  RegionStore i64x1 23 $wq_ip $wq_hid
+                  RegionStore i64x1 23 $wq_sp $wq_hsc
+                  %i = Add %i 1
+                  Br 0
+                End
+              End
+              RegionStore i64x1 23 511 %qd_n
             End
           End
 

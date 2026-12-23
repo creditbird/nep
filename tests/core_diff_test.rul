@@ -64,8 +64,16 @@ import func nep_codec::check_ipv6_ssrf 31
 import func nep_codec::validate_url_ssrf 32
 import func nep_codec::parse_llm_extract_json 33
 import func nep_codec::parse_embed_json 34
+import func nep_codec::brk_allow 35
+import func nep_codec::brk_open_until 36
+import func nep_codec::brk_clamp 37
+import func nep_codec::qd_encode_search 38
+import func nep_codec::qd_encode_upsert 39
+import func nep_codec::qd_encode_deactivate 40
+import func nep_codec::qd_parse_search 41
+import func nep_codec::qd_point_id 42
 
-export func nep_test::main 56
+export func nep_test::main 65
 
 proof 1 rule=loop_bound target=0 lo=0 hi=512 witness=0
 proof 2 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
@@ -116,21 +124,21 @@ proof 44 rule=func_sig target=sha256::init lo=0 hi=0 witness=i64
 proof 45 rule=func_sig target=sha256::digest_hex lo=3 hi=i64,i64,i64 witness=i64
 
 # Local test helper & suite function signatures (28..43)
-proof 46 rule=func_sig target=35 lo=3 hi=i64,i64,i64 witness=i64
-proof 47 rule=func_sig target=36 lo=3 hi=i64,i64,i64 witness=i64
-proof 48 rule=func_sig target=37 lo=3 hi=i64,i64,i64 witness=i64
-proof 49 rule=func_sig target=38 lo=3 hi=i64,i64,i64 witness=i64
-proof 50 rule=func_sig target=39 lo=0 hi=0 witness=i64
-proof 51 rule=func_sig target=40 lo=0 hi=0 witness=i64
-proof 52 rule=func_sig target=41 lo=0 hi=0 witness=i64
-proof 53 rule=func_sig target=42 lo=0 hi=0 witness=i64
-proof 54 rule=func_sig target=43 lo=0 hi=0 witness=i64
-proof 55 rule=func_sig target=44 lo=3 hi=i64,i64,i64 witness=i64
-proof 56 rule=func_sig target=45 lo=3 hi=i64,i64,i64 witness=i64
-proof 57 rule=func_sig target=46 lo=3 hi=i64,i64,i64 witness=i64
-proof 58 rule=func_sig target=47 lo=3 hi=i64,i64,i64 witness=i64
-proof 59 rule=func_sig target=48 lo=0 hi=0 witness=i64
-proof 60 rule=func_sig target=49 lo=0 hi=0 witness=i64
+proof 46 rule=func_sig target=43 lo=3 hi=i64,i64,i64 witness=i64
+proof 47 rule=func_sig target=44 lo=3 hi=i64,i64,i64 witness=i64
+proof 48 rule=func_sig target=45 lo=3 hi=i64,i64,i64 witness=i64
+proof 49 rule=func_sig target=46 lo=3 hi=i64,i64,i64 witness=i64
+proof 50 rule=func_sig target=47 lo=0 hi=0 witness=i64
+proof 51 rule=func_sig target=48 lo=0 hi=0 witness=i64
+proof 52 rule=func_sig target=49 lo=0 hi=0 witness=i64
+proof 53 rule=func_sig target=50 lo=0 hi=0 witness=i64
+proof 54 rule=func_sig target=51 lo=0 hi=0 witness=i64
+proof 55 rule=func_sig target=52 lo=3 hi=i64,i64,i64 witness=i64
+proof 56 rule=func_sig target=53 lo=3 hi=i64,i64,i64 witness=i64
+proof 57 rule=func_sig target=54 lo=3 hi=i64,i64,i64 witness=i64
+proof 58 rule=func_sig target=55 lo=3 hi=i64,i64,i64 witness=i64
+proof 59 rule=func_sig target=56 lo=0 hi=0 witness=i64
+proof 60 rule=func_sig target=57 lo=0 hi=0 witness=i64
 proof 61 rule=func_sig target=nep_test::main lo=0 hi=0 witness=i64
 proof 62 rule=loop_bound target=0 lo=0 hi=4096 witness=0
 proof 63 rule=region_decl target=16 lo=0 hi=4194304 witness=u8:plain
@@ -144,12 +152,21 @@ proof 70 rule=func_sig target=nep_codec::check_ipv6_ssrf lo=1 hi=i64 witness=i64
 proof 71 rule=func_sig target=nep_codec::validate_url_ssrf lo=3 hi=i64,i64,i64 witness=i64
 proof 72 rule=func_sig target=nep_codec::parse_llm_extract_json lo=2 hi=i64,i64 witness=i64
 proof 73 rule=func_sig target=nep_codec::parse_embed_json lo=1 hi=i64 witness=i64
-proof 74 rule=func_sig target=50 lo=3 hi=i64,i64,i64 witness=i64
-proof 75 rule=func_sig target=51 lo=1 hi=i64 witness=i64
-proof 76 rule=func_sig target=52 lo=0 hi=0 witness=i64
-proof 77 rule=func_sig target=53 lo=0 hi=0 witness=i64
-proof 78 rule=func_sig target=54 lo=0 hi=0 witness=i64
-proof 79 rule=func_sig target=55 lo=0 hi=0 witness=i64
+proof 80 rule=func_sig target=nep_codec::brk_allow lo=2 hi=i64,i64 witness=i64
+proof 81 rule=func_sig target=nep_codec::brk_open_until lo=3 hi=i64,i64,i64 witness=i64
+proof 82 rule=func_sig target=nep_codec::brk_clamp lo=2 hi=i64,i64 witness=i64
+proof 83 rule=func_sig target=nep_codec::qd_encode_search lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 84 rule=func_sig target=nep_codec::qd_encode_upsert lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 85 rule=func_sig target=nep_codec::qd_encode_deactivate lo=1 hi=i64 witness=i64
+proof 86 rule=func_sig target=nep_codec::qd_parse_search lo=1 hi=i64 witness=i64
+proof 87 rule=func_sig target=nep_codec::qd_point_id lo=3 hi=i64,i64,i64 witness=i64
+proof 88 rule=func_sig target=64 lo=0 hi=0 witness=i64
+proof 74 rule=func_sig target=58 lo=3 hi=i64,i64,i64 witness=i64
+proof 75 rule=func_sig target=59 lo=1 hi=i64 witness=i64
+proof 76 rule=func_sig target=60 lo=0 hi=0 witness=i64
+proof 77 rule=func_sig target=61 lo=0 hi=0 witness=i64
+proof 78 rule=func_sig target=62 lo=0 hi=0 witness=i64
+proof 79 rule=func_sig target=63 lo=0 hi=0 witness=i64
 
 # Imported function region effects (exact match)
 func_region_effect func=nep_vn::init slots=0,1 pre=owned post=owned
@@ -182,21 +199,21 @@ func_region_effect func=sha256::init slots=12..=15 pre=owned post=owned
 func_region_effect func=sha256::digest_hex slots=12,14,15 pre=owned post=owned
 
 # Local function region effects
-func_region_effect func=35 slots=0 pre=owned post=owned
-func_region_effect func=36 slots=1 pre=owned post=owned
-func_region_effect func=37 slots=1 pre=owned post=owned
-func_region_effect func=38 slots=8 pre=owned post=owned
-func_region_effect func=39 slots=0,1 pre=owned post=owned
-func_region_effect func=40 slots=0,1 pre=owned post=owned
-func_region_effect func=41 slots=0,2,3,4 pre=owned post=owned
-func_region_effect func=42 slots=5,6,7 pre=owned post=owned
-func_region_effect func=43 slots=0,1,8 pre=owned post=owned
-func_region_effect func=44 slots=9 pre=owned post=owned
-func_region_effect func=45 slots=10 pre=owned post=owned
-func_region_effect func=46 slots=12 pre=owned post=owned
-func_region_effect func=47 slots=14 pre=owned post=owned
-func_region_effect func=48 slots=9..=11 pre=owned post=owned
-func_region_effect func=49 slots=12,14,15 pre=owned post=owned
+func_region_effect func=43 slots=0 pre=owned post=owned
+func_region_effect func=44 slots=1 pre=owned post=owned
+func_region_effect func=45 slots=1 pre=owned post=owned
+func_region_effect func=46 slots=8 pre=owned post=owned
+func_region_effect func=47 slots=0,1 pre=owned post=owned
+func_region_effect func=48 slots=0,1 pre=owned post=owned
+func_region_effect func=49 slots=0,2,3,4 pre=owned post=owned
+func_region_effect func=50 slots=5,6,7 pre=owned post=owned
+func_region_effect func=51 slots=0,1,8 pre=owned post=owned
+func_region_effect func=52 slots=9 pre=owned post=owned
+func_region_effect func=53 slots=10 pre=owned post=owned
+func_region_effect func=54 slots=12 pre=owned post=owned
+func_region_effect func=55 slots=14 pre=owned post=owned
+func_region_effect func=56 slots=9..=11 pre=owned post=owned
+func_region_effect func=57 slots=12,14,15 pre=owned post=owned
 func_region_effect func=json::init slots=16..=19 pre=owned post=owned
 func_region_effect func=nep_codec::validate_tenant_id slot=0 pre=owned post=owned
 func_region_effect func=nep_codec::check_ipv4_ssrf slot=none pre=owned post=owned
@@ -204,12 +221,21 @@ func_region_effect func=nep_codec::check_ipv6_ssrf slot=0 pre=owned post=owned
 func_region_effect func=nep_codec::validate_url_ssrf slots=0,1 pre=owned post=owned
 func_region_effect func=nep_codec::parse_llm_extract_json slots=0,1,16..=19 pre=owned post=owned
 func_region_effect func=nep_codec::parse_embed_json slots=3,16..=19 pre=owned post=owned
-func_region_effect func=50 slot=16 pre=owned post=owned
-func_region_effect func=51 slot=1 pre=owned post=owned
-func_region_effect func=52 slot=0 pre=owned post=owned
-func_region_effect func=53 slots=0,1 pre=owned post=owned
-func_region_effect func=54 slots=0,1,16..=19 pre=owned post=owned
-func_region_effect func=55 slots=3,16..=19 pre=owned post=owned
+func_region_effect func=nep_codec::brk_allow slot=none pre=owned post=owned
+func_region_effect func=nep_codec::brk_open_until slot=none pre=owned post=owned
+func_region_effect func=nep_codec::brk_clamp slot=none pre=owned post=owned
+func_region_effect func=nep_codec::qd_encode_search slots=0,1,3 pre=owned post=owned
+func_region_effect func=nep_codec::qd_encode_upsert slots=0,1,3 pre=owned post=owned
+func_region_effect func=nep_codec::qd_encode_deactivate slot=1 pre=owned post=owned
+func_region_effect func=nep_codec::qd_parse_search slots=1,3,16..=19 pre=owned post=owned
+func_region_effect func=nep_codec::qd_point_id slot=0 pre=owned post=owned
+func_region_effect func=58 slot=16 pre=owned post=owned
+func_region_effect func=59 slot=1 pre=owned post=owned
+func_region_effect func=60 slot=0 pre=owned post=owned
+func_region_effect func=61 slots=0,1 pre=owned post=owned
+func_region_effect func=62 slots=0,1,16..=19 pre=owned post=owned
+func_region_effect func=63 slots=3,16..=19 pre=owned post=owned
+func_region_effect func=64 slots=0,1,3,16..=19 pre=owned post=owned
 func_region_effect func=nep_test::main slots=0..=19 pre=owned post=owned
 
 data seg 0 {
@@ -372,10 +398,23 @@ data seg 0 {
   URL_BLK_T64 = "http://[::ffff:0:169.254.169.254]/"
   URL_BLK_N64A = "http://[64:ff9b::169.254.169.254]/"
   URL_BLK_N64B = "http://[64:ff9b:1::169.254.169.254]/"
+
+  # Wave 4 Qdrant / breaker fixtures
+  QD_ENT = "ent1"
+  QD_TEN = "acme"
+  QD_SEARCH_EXP = "{\"vector\":[0.5000000,-0.2500000,0.1250000],\"limit\":10,\"with_payload\":false,\"filter\":{\"must\":[{\"key\":\"entity_id\",\"match\":{\"value\":\"ent1\"}},{\"key\":\"is_active\",\"match\":{\"value\":true}},{\"key\":\"tenant_id\",\"match\":{\"value\":\"acme\"}}]}}"
+  QD_SEARCH0_EXP = "{\"vector\":[0.5000000,-0.2500000],\"limit\":5,\"with_payload\":false,\"filter\":{\"must\":[{\"key\":\"entity_id\",\"match\":{\"value\":\"ent1\"}},{\"key\":\"is_active\",\"match\":{\"value\":true}}]}}"
+  QD_UPSERT_EXP = "{\"points\":[{\"id\":5043312154158039047,\"vector\":[0.5000000,-0.2500000,0.1250000],\"payload\":{\"entity_id\":\"ent1\",\"is_active\":true,\"tenant_id\":\"acme\"}}]}"
+  QD_DEACT_EXP = "{\"payload\":{\"is_active\":false},\"points\":[5043312154158039047]}"
+  QD_RES_JSON = "{\"result\":[{\"id\":4294967297,\"version\":3,\"score\":0.75},{\"id\":0,\"score\":0.9},{\"id\":42,\"score\":-0.5},{\"id\":77}],\"status\":\"ok\",\"time\":0.001}"
+  QD_RES_EMPTY = "{\"result\":[],\"status\":\"ok\"}"
+  QD_RES_BAD1 = "{\"result\":5}"
+  QD_RES_BAD2 = "[1,2]"
+  QD_REC_EXP = hex "0100000001000000b0710b00000000002a00000000000000e05ef8ffffffffff"
 }
 
 # Func 28: copy_seg_to_a(seg_off, seg_len, dst_off) -> seg_len
-Func 35
+Func 43
 local %so = 0
 local %sl = 1
 local %do = 2
@@ -398,7 +437,7 @@ Return %sl
 End
 
 # Func 29: copy_seg_to_b(seg_off, seg_len, dst_off) -> seg_len
-Func 36
+Func 44
 local %so = 0
 local %sl = 1
 local %do = 2
@@ -421,7 +460,7 @@ Return %sl
 End
 
 # Func 30: eq_b_seg(b_off, seg_off, len) -> 1 | 0
-Func 37
+Func 45
 local %bo = 0
 local %so = 1
 local %ln = 2
@@ -449,7 +488,7 @@ Return 1
 End
 
 # Func 31: eq_xml_seg(x_off, seg_off, len) -> 1 | 0
-Func 38
+Func 46
 local %xo = 0
 local %so = 1
 local %ln = 2
@@ -479,15 +518,15 @@ End
 # ============================================================================
 # Suite 1 (Func 32): vietnamese.rul tests (5 tests -> returns 5 or -id)
 # ============================================================================
-Func 39
+Func 47
 local %pass = 0
 %pass = 0
 
 # T1: ASCII uppercase -> lowercase
-_ = Call 35(ASCII_IN.off, ASCII_IN.len, 0)
+_ = Call 43(ASCII_IN.off, ASCII_IN.len, 0)
 $t1_n = Call nep_vn::normalize(0, ASCII_IN.len, 0)
 $t1_okl = CmpEq $t1_n ASCII_EXP.len
-$t1_okb = Call 37(0, ASCII_EXP.off, ASCII_EXP.len)
+$t1_okb = Call 45(0, ASCII_EXP.off, ASCII_EXP.len)
 $t1_eqb = CmpEq $t1_okb 1
 $t1_ok = MaskAnd $t1_okl $t1_eqb
 $t1_bad = MaskNot $t1_ok
@@ -497,10 +536,10 @@ End
 %pass = Add %pass 1
 
 # T2: Vietnamese NFC sentence with d-stroke and diacritics
-_ = Call 35(VN_NFC_IN.off, VN_NFC_IN.len, 0)
+_ = Call 43(VN_NFC_IN.off, VN_NFC_IN.len, 0)
 $t2_n = Call nep_vn::normalize(0, VN_NFC_IN.len, 0)
 $t2_okl = CmpEq $t2_n VN_NFC_EXP.len
-$t2_okb = Call 37(0, VN_NFC_EXP.off, VN_NFC_EXP.len)
+$t2_okb = Call 45(0, VN_NFC_EXP.off, VN_NFC_EXP.len)
 $t2_eqb = CmpEq $t2_okb 1
 $t2_ok = MaskAnd $t2_okl $t2_eqb
 $t2_bad = MaskNot $t2_ok
@@ -510,10 +549,10 @@ End
 %pass = Add %pass 1
 
 # T3: Representative NFC vowels across U+00C0..FF, U+0102..1B0 (incl d/D), U+1EA0..1EF9
-_ = Call 35(VN_ALL_IN.off, VN_ALL_IN.len, 0)
+_ = Call 43(VN_ALL_IN.off, VN_ALL_IN.len, 0)
 $t3_n = Call nep_vn::normalize(0, VN_ALL_IN.len, 0)
 $t3_okl = CmpEq $t3_n VN_ALL_EXP.len
-$t3_okb = Call 37(0, VN_ALL_EXP.off, VN_ALL_EXP.len)
+$t3_okb = Call 45(0, VN_ALL_EXP.off, VN_ALL_EXP.len)
 $t3_eqb = CmpEq $t3_okb 1
 $t3_ok = MaskAnd $t3_okl $t3_eqb
 $t3_bad = MaskNot $t3_ok
@@ -523,10 +562,10 @@ End
 %pass = Add %pass 1
 
 # T4: NFD combining marks U+0300..U+036F stripped cleanly
-_ = Call 35(VN_NFD_IN.off, VN_NFD_IN.len, 0)
+_ = Call 43(VN_NFD_IN.off, VN_NFD_IN.len, 0)
 $t4_n = Call nep_vn::normalize(0, VN_NFD_IN.len, 0)
 $t4_okl = CmpEq $t4_n VN_NFD_EXP.len
-$t4_okb = Call 37(0, VN_NFD_EXP.off, VN_NFD_EXP.len)
+$t4_okb = Call 45(0, VN_NFD_EXP.off, VN_NFD_EXP.len)
 $t4_eqb = CmpEq $t4_okb 1
 $t4_ok = MaskAnd $t4_okl $t4_eqb
 $t4_bad = MaskNot $t4_ok
@@ -539,7 +578,7 @@ End
 $t5_e1 = Call nep_vn::normalize(-1, 4, 0)
 $t5_e2 = Call nep_vn::normalize(0, -1, 0)
 $t5_e3 = Call nep_vn::normalize(1048570, 10, 0)
-_ = Call 35(ASCII_IN.off, ASCII_IN.len, 0)
+_ = Call 43(ASCII_IN.off, ASCII_IN.len, 0)
 $t5_e4 = Call nep_vn::normalize(0, 16, 1048570)
 $t5_c1 = CmpEq $t5_e1 -1
 $t5_c2 = CmpEq $t5_e2 -1
@@ -555,15 +594,15 @@ End
 %pass = Add %pass 1
 
 # T25: Complete 134 Vietnamese NFC vowels + d-stroke + non-VN 2/3/4-byte UTF-8 passthrough
-_ = Call 35(VN134_IN.off, VN134_IN.len, 0)
+_ = Call 43(VN134_IN.off, VN134_IN.len, 0)
 $t25_n = Call nep_vn::normalize(0, VN134_IN.len, 0)
 $t25_ok1 = CmpEq $t25_n VN134_EXP.len
-$t25_eq1 = Call 37(0, VN134_EXP.off, VN134_EXP.len)
+$t25_eq1 = Call 45(0, VN134_EXP.off, VN134_EXP.len)
 $t25_ok2 = CmpEq $t25_eq1 1
-_ = Call 35(UTF8_PASS.off, UTF8_PASS.len, 0)
+_ = Call 43(UTF8_PASS.off, UTF8_PASS.len, 0)
 $t25_n2 = Call nep_vn::normalize(0, UTF8_PASS.len, 0)
 $t25_ok3 = CmpEq $t25_n2 UTF8_PASS.len
-$t25_eq2 = Call 37(0, UTF8_PASS.off, UTF8_PASS.len)
+$t25_eq2 = Call 45(0, UTF8_PASS.off, UTF8_PASS.len)
 $t25_ok4 = CmpEq $t25_eq2 1
 $t25_a = MaskAnd $t25_ok1 $t25_ok2
 $t25_b = MaskAnd $t25_ok3 $t25_ok4
@@ -580,14 +619,14 @@ End
 # ============================================================================
 # Suite 2 (Func 33): router.rul tests (7 tests -> returns 7 or -id)
 # ============================================================================
-Func 40
+Func 48
 local %pass = 0
 %pass = 0
 
 # T6: Quoted phrase -> 1; empty quotes -> 0
-_ = Call 35(RT_QUOTED.off, RT_QUOTED.len, 0)
+_ = Call 43(RT_QUOTED.off, RT_QUOTED.len, 0)
 $t6_r1 = Call nep_router::classify(0, RT_QUOTED.len, 0, 0)
-_ = Call 35(RT_EMPTY_Q.off, RT_EMPTY_Q.len, 0)
+_ = Call 43(RT_EMPTY_Q.off, RT_EMPTY_Q.len, 0)
 $t6_r2 = Call nep_router::classify(0, RT_EMPTY_Q.len, 0, 0)
 $t6_c1 = CmpEq $t6_r1 1
 $t6_c2 = CmpEq $t6_r2 0
@@ -599,13 +638,13 @@ End
 %pass = Add %pass 1
 
 # T7: VN phone 0\d{9} and +84\d{9} + boundary rejections
-_ = Call 35(RT_PH_VN.off, RT_PH_VN.len, 0)
+_ = Call 43(RT_PH_VN.off, RT_PH_VN.len, 0)
 $t7_r1 = Call nep_router::classify(0, RT_PH_VN.len, 0, 0)
-_ = Call 35(RT_PH_84.off, RT_PH_84.len, 0)
+_ = Call 43(RT_PH_84.off, RT_PH_84.len, 0)
 $t7_r2 = Call nep_router::classify(0, RT_PH_84.len, 0, 0)
-_ = Call 35(RT_PH_BAD1.off, RT_PH_BAD1.len, 0)
+_ = Call 43(RT_PH_BAD1.off, RT_PH_BAD1.len, 0)
 $t7_r3 = Call nep_router::classify(0, RT_PH_BAD1.len, 0, 0)
-_ = Call 35(RT_PH_BAD2.off, RT_PH_BAD2.len, 0)
+_ = Call 43(RT_PH_BAD2.off, RT_PH_BAD2.len, 0)
 $t7_r4 = Call nep_router::classify(0, RT_PH_BAD2.len, 0, 0)
 $t7_c1 = CmpEq $t7_r1 1
 $t7_c2 = CmpEq $t7_r2 1
@@ -621,13 +660,13 @@ End
 %pass = Add %pass 1
 
 # T8: Order codes #?[A-Z]{2,5}\d{4,} + rejections
-_ = Call 35(RT_ORD_1.off, RT_ORD_1.len, 0)
+_ = Call 43(RT_ORD_1.off, RT_ORD_1.len, 0)
 $t8_r1 = Call nep_router::classify(0, RT_ORD_1.len, 0, 0)
-_ = Call 35(RT_ORD_2.off, RT_ORD_2.len, 0)
+_ = Call 43(RT_ORD_2.off, RT_ORD_2.len, 0)
 $t8_r2 = Call nep_router::classify(0, RT_ORD_2.len, 0, 0)
-_ = Call 35(RT_ORD_BAD1.off, RT_ORD_BAD1.len, 0)
+_ = Call 43(RT_ORD_BAD1.off, RT_ORD_BAD1.len, 0)
 $t8_r3 = Call nep_router::classify(0, RT_ORD_BAD1.len, 0, 0)
-_ = Call 35(RT_ORD_BAD2.off, RT_ORD_BAD2.len, 0)
+_ = Call 43(RT_ORD_BAD2.off, RT_ORD_BAD2.len, 0)
 $t8_r4 = Call nep_router::classify(0, RT_ORD_BAD2.len, 0, 0)
 $t8_c1 = CmpEq $t8_r1 1
 $t8_c2 = CmpEq $t8_r2 1
@@ -643,11 +682,11 @@ End
 %pass = Add %pass 1
 
 # T9: Emails + rejection
-_ = Call 35(RT_EMAIL_1.off, RT_EMAIL_1.len, 0)
+_ = Call 43(RT_EMAIL_1.off, RT_EMAIL_1.len, 0)
 $t9_r1 = Call nep_router::classify(0, RT_EMAIL_1.len, 0, 0)
-_ = Call 35(RT_EMAIL_2.off, RT_EMAIL_2.len, 0)
+_ = Call 43(RT_EMAIL_2.off, RT_EMAIL_2.len, 0)
 $t9_r2 = Call nep_router::classify(0, RT_EMAIL_2.len, 0, 0)
-_ = Call 35(RT_EMAIL_BAD.off, RT_EMAIL_BAD.len, 0)
+_ = Call 43(RT_EMAIL_BAD.off, RT_EMAIL_BAD.len, 0)
 $t9_r3 = Call nep_router::classify(0, RT_EMAIL_BAD.len, 0, 0)
 $t9_c1 = CmpEq $t9_r1 1
 $t9_c2 = CmpEq $t9_r2 1
@@ -661,19 +700,19 @@ End
 %pass = Add %pass 1
 
 # T10: Temporal history intent keywords -> 2
-_ = Call 36(RT_TMP_1.off, RT_TMP_1.len, 0)
+_ = Call 44(RT_TMP_1.off, RT_TMP_1.len, 0)
 $t10_r1 = Call nep_router::classify(0, 0, 0, RT_TMP_1.len)
-_ = Call 36(RT_TMP_2.off, RT_TMP_2.len, 0)
+_ = Call 44(RT_TMP_2.off, RT_TMP_2.len, 0)
 $t10_r2 = Call nep_router::classify(0, 0, 0, RT_TMP_2.len)
-_ = Call 36(RT_TMP_3.off, RT_TMP_3.len, 0)
+_ = Call 44(RT_TMP_3.off, RT_TMP_3.len, 0)
 $t10_r3 = Call nep_router::classify(0, 0, 0, RT_TMP_3.len)
-_ = Call 36(RT_TMP_4.off, RT_TMP_4.len, 0)
+_ = Call 44(RT_TMP_4.off, RT_TMP_4.len, 0)
 $t10_r4 = Call nep_router::classify(0, 0, 0, RT_TMP_4.len)
-_ = Call 36(RT_TMP_5.off, RT_TMP_5.len, 0)
+_ = Call 44(RT_TMP_5.off, RT_TMP_5.len, 0)
 $t10_r5 = Call nep_router::classify(0, 0, 0, RT_TMP_5.len)
-_ = Call 36(RT_TMP_6.off, RT_TMP_6.len, 0)
+_ = Call 44(RT_TMP_6.off, RT_TMP_6.len, 0)
 $t10_r6 = Call nep_router::classify(0, 0, 0, RT_TMP_6.len)
-_ = Call 36(RT_TMP_7.off, RT_TMP_7.len, 0)
+_ = Call 44(RT_TMP_7.off, RT_TMP_7.len, 0)
 $t10_r7 = Call nep_router::classify(0, 0, 0, RT_TMP_7.len)
 $t10_c1 = CmpEq $t10_r1 2
 $t10_c2 = CmpEq $t10_r2 2
@@ -695,14 +734,14 @@ End
 %pass = Add %pass 1
 
 # T11: Word-boundary guard for "cu" & default hybrid -> 0
-_ = Call 35(RT_HYB_1.off, RT_HYB_1.len, 0)
-_ = Call 36(RT_HYB_1.off, RT_HYB_1.len, 0)
+_ = Call 43(RT_HYB_1.off, RT_HYB_1.len, 0)
+_ = Call 44(RT_HYB_1.off, RT_HYB_1.len, 0)
 $t11_r1 = Call nep_router::classify(0, RT_HYB_1.len, 0, RT_HYB_1.len)
-_ = Call 35(RT_HYB_2.off, RT_HYB_2.len, 0)
-_ = Call 36(RT_HYB_2.off, RT_HYB_2.len, 0)
+_ = Call 43(RT_HYB_2.off, RT_HYB_2.len, 0)
+_ = Call 44(RT_HYB_2.off, RT_HYB_2.len, 0)
 $t11_r2 = Call nep_router::classify(0, RT_HYB_2.len, 0, RT_HYB_2.len)
-_ = Call 35(RT_HYB_3.off, RT_HYB_3.len, 0)
-_ = Call 36(RT_HYB_3.off, RT_HYB_3.len, 0)
+_ = Call 43(RT_HYB_3.off, RT_HYB_3.len, 0)
+_ = Call 44(RT_HYB_3.off, RT_HYB_3.len, 0)
 $t11_r3 = Call nep_router::classify(0, RT_HYB_3.len, 0, RT_HYB_3.len)
 $t11_c1 = CmpEq $t11_r1 0
 $t11_c2 = CmpEq $t11_r2 0
@@ -728,22 +767,22 @@ End
 %pass = Add %pass 1
 
 # T26: Remaining 7 temporal keywords (14/14 coverage) + Rule 1 priority over Rule 2
-_ = Call 36(RT_TMP_8.off, RT_TMP_8.len, 0)
+_ = Call 44(RT_TMP_8.off, RT_TMP_8.len, 0)
 $t26_r1 = Call nep_router::classify(0, 0, 0, RT_TMP_8.len)
-_ = Call 36(RT_TMP_9.off, RT_TMP_9.len, 0)
+_ = Call 44(RT_TMP_9.off, RT_TMP_9.len, 0)
 $t26_r2 = Call nep_router::classify(0, 0, 0, RT_TMP_9.len)
-_ = Call 36(RT_TMP_10.off, RT_TMP_10.len, 0)
+_ = Call 44(RT_TMP_10.off, RT_TMP_10.len, 0)
 $t26_r3 = Call nep_router::classify(0, 0, 0, RT_TMP_10.len)
-_ = Call 36(RT_TMP_11.off, RT_TMP_11.len, 0)
+_ = Call 44(RT_TMP_11.off, RT_TMP_11.len, 0)
 $t26_r4 = Call nep_router::classify(0, 0, 0, RT_TMP_11.len)
-_ = Call 36(RT_TMP_12.off, RT_TMP_12.len, 0)
+_ = Call 44(RT_TMP_12.off, RT_TMP_12.len, 0)
 $t26_r5 = Call nep_router::classify(0, 0, 0, RT_TMP_12.len)
-_ = Call 36(RT_TMP_13.off, RT_TMP_13.len, 0)
+_ = Call 44(RT_TMP_13.off, RT_TMP_13.len, 0)
 $t26_r6 = Call nep_router::classify(0, 0, 0, RT_TMP_13.len)
-_ = Call 36(RT_TMP_14.off, RT_TMP_14.len, 0)
+_ = Call 44(RT_TMP_14.off, RT_TMP_14.len, 0)
 $t26_r7 = Call nep_router::classify(0, 0, 0, RT_TMP_14.len)
 # Rule 1 (quoted raw) must win over Rule 2 (temporal norm)
-_ = Call 35(RT_QUOTED.off, RT_QUOTED.len, 0)
+_ = Call 43(RT_QUOTED.off, RT_QUOTED.len, 0)
 $t26_r8 = Call nep_router::classify(0, RT_QUOTED.len, 0, RT_TMP_14.len)
 $t26_c1 = CmpEq $t26_r1 2
 $t26_c2 = CmpEq $t26_r2 2
@@ -772,7 +811,7 @@ End
 # ============================================================================
 # Suite 3 (Func 34): vector_simd.rul tests (6 tests -> returns 6 or -id)
 # ============================================================================
-Func 41
+Func 49
 local %pass = 0
 local %i = 1
 %pass = 0
@@ -1217,7 +1256,7 @@ End
 # ============================================================================
 # Suite 4 (Func 35): scorer.rul tests (6 tests -> returns 6 or -id)
 # ============================================================================
-Func 42
+Func 50
 local %pass = 0
 local %ema_w = 1
 local %ema_i = 2
@@ -1617,22 +1656,22 @@ End
 # ============================================================================
 # Suite 5 (Func 36): guardrails.rul tests (3 tests -> returns 3 or -id)
 # ============================================================================
-Func 43
+Func 51
 local %pass = 0
 local %pos = 1
 local %esc_start = 2
 %pass = 0
 
 # T22: check_luhn (valid hyphen, valid space, bad check, too short, non-digit, bad bounds)
-_ = Call 35(CC_VALID_H.off, CC_VALID_H.len, 0)
+_ = Call 43(CC_VALID_H.off, CC_VALID_H.len, 0)
 $t22_r1 = Call nep_guard::check_luhn(0, CC_VALID_H.len)
-_ = Call 35(CC_VALID_S.off, CC_VALID_S.len, 0)
+_ = Call 43(CC_VALID_S.off, CC_VALID_S.len, 0)
 $t22_r2 = Call nep_guard::check_luhn(0, CC_VALID_S.len)
-_ = Call 35(CC_BAD_CHK.off, CC_BAD_CHK.len, 0)
+_ = Call 43(CC_BAD_CHK.off, CC_BAD_CHK.len, 0)
 $t22_r3 = Call nep_guard::check_luhn(0, CC_BAD_CHK.len)
-_ = Call 35(CC_SHORT.off, CC_SHORT.len, 0)
+_ = Call 43(CC_SHORT.off, CC_SHORT.len, 0)
 $t22_r4 = Call nep_guard::check_luhn(0, CC_SHORT.len)
-_ = Call 35(CC_ALPHA.off, CC_ALPHA.len, 0)
+_ = Call 43(CC_ALPHA.off, CC_ALPHA.len, 0)
 $t22_r5 = Call nep_guard::check_luhn(0, CC_ALPHA.len)
 $t22_r6 = Call nep_guard::check_luhn(-1, 16)
 $t22_c1 = CmpEq $t22_r1 1
@@ -1653,25 +1692,25 @@ End
 %pass = Add %pass 1
 
 # T23: scan_pii (clean, API keys, Luhn CC, OTP/password, combined bitmask 7)
-_ = Call 35(PII_CLEAN.off, PII_CLEAN.len, 0)
+_ = Call 43(PII_CLEAN.off, PII_CLEAN.len, 0)
 $t23_r0 = Call nep_guard::scan_pii(0, PII_CLEAN.len)
-_ = Call 35(PII_SK.off, PII_SK.len, 0)
+_ = Call 43(PII_SK.off, PII_SK.len, 0)
 $t23_r1 = Call nep_guard::scan_pii(0, PII_SK.len)
-_ = Call 35(PII_AIZA.off, PII_AIZA.len, 0)
+_ = Call 43(PII_AIZA.off, PII_AIZA.len, 0)
 $t23_r2 = Call nep_guard::scan_pii(0, PII_AIZA.len)
-_ = Call 35(PII_GHP.off, PII_GHP.len, 0)
+_ = Call 43(PII_GHP.off, PII_GHP.len, 0)
 $t23_r3 = Call nep_guard::scan_pii(0, PII_GHP.len)
-_ = Call 35(PII_XOXB.off, PII_XOXB.len, 0)
+_ = Call 43(PII_XOXB.off, PII_XOXB.len, 0)
 $t23_r4 = Call nep_guard::scan_pii(0, PII_XOXB.len)
-_ = Call 35(PII_AKIA.off, PII_AKIA.len, 0)
+_ = Call 43(PII_AKIA.off, PII_AKIA.len, 0)
 $t23_r5 = Call nep_guard::scan_pii(0, PII_AKIA.len)
-_ = Call 35(PII_CC.off, PII_CC.len, 0)
+_ = Call 43(PII_CC.off, PII_CC.len, 0)
 $t23_r6 = Call nep_guard::scan_pii(0, PII_CC.len)
-_ = Call 35(PII_OTP.off, PII_OTP.len, 0)
+_ = Call 43(PII_OTP.off, PII_OTP.len, 0)
 $t23_r7 = Call nep_guard::scan_pii(0, PII_OTP.len)
-_ = Call 35(PII_PASS.off, PII_PASS.len, 0)
+_ = Call 43(PII_PASS.off, PII_PASS.len, 0)
 $t23_r8 = Call nep_guard::scan_pii(0, PII_PASS.len)
-_ = Call 35(PII_ALL.off, PII_ALL.len, 0)
+_ = Call 43(PII_ALL.off, PII_ALL.len, 0)
 $t23_r9 = Call nep_guard::scan_pii(0, PII_ALL.len)
 $t23_c0 = CmpEq $t23_r0 0
 $t23_c1 = CmpEq $t23_r1 1
@@ -1701,15 +1740,15 @@ End
 # T24: xml_begin + xml_append_raw_tag (0..9 + bad 10) + xml_escape_append (<>&"')
 %pos = Call nep_guard::xml_begin()
 $t24_ok0 = CmpEq %pos XML_HDR_EXP.len
-$t24_eq0 = Call 38(0, XML_HDR_EXP.off, XML_HDR_EXP.len)
+$t24_eq0 = Call 46(0, XML_HDR_EXP.off, XML_HDR_EXP.len)
 $t24_ok1 = CmpEq $t24_eq0 1
 %pos = Call nep_guard::xml_append_raw_tag(0, %pos)
 %esc_start = %pos
-_ = Call 35(XML_IN.off, XML_IN.len, 0)
+_ = Call 43(XML_IN.off, XML_IN.len, 0)
 %pos = Call nep_guard::xml_escape_append(0, XML_IN.len, %pos)
 $t24_esc_len = Sub %pos %esc_start
 $t24_ok2 = CmpEq $t24_esc_len XML_EXP.len
-$t24_eq1 = Call 38(%esc_start, XML_EXP.off, XML_EXP.len)
+$t24_eq1 = Call 46(%esc_start, XML_EXP.off, XML_EXP.len)
 $t24_ok3 = CmpEq $t24_eq1 1
 # Append tags 1..9 sequentially to exercise full BrTable
 %pos = Call nep_guard::xml_append_raw_tag(1, %pos)
@@ -1736,22 +1775,22 @@ End
 %pass = Add %pass 1
 
 # T29: Extended PII markers (gho_, xoxb-, mat khau, UTF-8, pin:, secret=, false positives) + XML overflow
-_ = Call 35(PII_GHO.off, PII_GHO.len, 0)
+_ = Call 43(PII_GHO.off, PII_GHO.len, 0)
 $t29_r1 = Call nep_guard::scan_pii(0, PII_GHO.len)
-_ = Call 35(PII_XOXB_D.off, PII_XOXB_D.len, 0)
+_ = Call 43(PII_XOXB_D.off, PII_XOXB_D.len, 0)
 $t29_r2 = Call nep_guard::scan_pii(0, PII_XOXB_D.len)
-_ = Call 35(PII_MK_A.off, PII_MK_A.len, 0)
+_ = Call 43(PII_MK_A.off, PII_MK_A.len, 0)
 $t29_r3 = Call nep_guard::scan_pii(0, PII_MK_A.len)
-_ = Call 35(PII_MK_U.off, PII_MK_U.len, 0)
+_ = Call 43(PII_MK_U.off, PII_MK_U.len, 0)
 $t29_r4 = Call nep_guard::scan_pii(0, PII_MK_U.len)
-_ = Call 35(PII_PIN.off, PII_PIN.len, 0)
+_ = Call 43(PII_PIN.off, PII_PIN.len, 0)
 $t29_r5 = Call nep_guard::scan_pii(0, PII_PIN.len)
-_ = Call 35(PII_SEC.off, PII_SEC.len, 0)
+_ = Call 43(PII_SEC.off, PII_SEC.len, 0)
 $t29_r6 = Call nep_guard::scan_pii(0, PII_SEC.len)
-_ = Call 35(PII_FP.off, PII_FP.len, 0)
+_ = Call 43(PII_FP.off, PII_FP.len, 0)
 $t29_r7 = Call nep_guard::scan_pii(0, PII_FP.len)
 $t29_r8 = Call nep_guard::scan_pii(-1, 5)
-_ = Call 35(XML_IN.off, XML_IN.len, 0)
+_ = Call 43(XML_IN.off, XML_IN.len, 0)
 $t29_xov = Call nep_guard::xml_escape_append(0, XML_IN.len, 2097150)
 $t29_xbd = Call nep_guard::xml_escape_append(-1, 5, 0)
 $t29_c1 = CmpEq $t29_r1 1
@@ -1780,13 +1819,13 @@ End
 %pass = Add %pass 1
 
 # T30 (N1 regression): Luhn scan with trailing expiry year / leading digits vs invalid 20-digit spans
-_ = Call 35(N1_CC_EXPIRY.off, N1_CC_EXPIRY.len, 0)
+_ = Call 43(N1_CC_EXPIRY.off, N1_CC_EXPIRY.len, 0)
 $t30_r1 = Call nep_guard::scan_pii(0, N1_CC_EXPIRY.len)
-_ = Call 35(N1_CC_LEAD_TRAIL.off, N1_CC_LEAD_TRAIL.len, 0)
+_ = Call 43(N1_CC_LEAD_TRAIL.off, N1_CC_LEAD_TRAIL.len, 0)
 $t30_r2 = Call nep_guard::scan_pii(0, N1_CC_LEAD_TRAIL.len)
-_ = Call 35(N1_BAD_20_SPACED.off, N1_BAD_20_SPACED.len, 0)
+_ = Call 43(N1_BAD_20_SPACED.off, N1_BAD_20_SPACED.len, 0)
 $t30_r3 = Call nep_guard::scan_pii(0, N1_BAD_20_SPACED.len)
-_ = Call 35(N1_BAD_20_CONTIG.off, N1_BAD_20_CONTIG.len, 0)
+_ = Call 43(N1_BAD_20_CONTIG.off, N1_BAD_20_CONTIG.len, 0)
 $t30_r4 = Call nep_guard::scan_pii(0, N1_BAD_20_CONTIG.len)
 $t30_c1 = CmpEq $t30_r1 2
 $t30_c2 = CmpEq $t30_r2 2
@@ -1802,10 +1841,10 @@ End
 %pass = Add %pass 1
 
 # T31 (N2 regression): XML 1.0 C0 control bytes (0x00,0x07,0x08,0x0B,0x0C,0x0E,0x1F) & DEL -> 0x20, TAB/LF/CR kept
-_ = Call 35(XML_CTRL_IN.off, XML_CTRL_IN.len, 0)
+_ = Call 43(XML_CTRL_IN.off, XML_CTRL_IN.len, 0)
 %pos = Call nep_guard::xml_escape_append(0, XML_CTRL_IN.len, 0)
 $t31_c1 = CmpEq %pos XML_CTRL_EXP.len
-$t31_eq = Call 38(0, XML_CTRL_EXP.off, XML_CTRL_EXP.len)
+$t31_eq = Call 46(0, XML_CTRL_EXP.off, XML_CTRL_EXP.len)
 $t31_c2 = CmpEq $t31_eq 1
 $t31_ok = MaskAnd $t31_c1 $t31_c2
 $t31_bad = MaskNot $t31_ok
@@ -1822,7 +1861,7 @@ End
 # ============================================================================
 
 # Func 37: copy_seg_to_iso(seg_off, seg_len, dst_off) -> seg_len
-Func 44
+Func 52
 local %so = 0
 local %sl = 1
 local %do = 2
@@ -1845,7 +1884,7 @@ Return %sl
 End
 
 # Func 38: eq_iso_out_seg(out_off, seg_off, len) -> 1 | 0
-Func 45
+Func 53
 local %oo = 0
 local %so = 1
 local %ln = 2
@@ -1873,7 +1912,7 @@ Return 1
 End
 
 # Func 39: copy_seg_to_sha_msg(seg_off, seg_len, dst_off) -> seg_len
-Func 46
+Func 54
 local %so = 0
 local %sl = 1
 local %do = 2
@@ -1896,7 +1935,7 @@ Return %sl
 End
 
 # Func 40: eq_sha_out_seg(out_off, seg_off, len) -> 1 | 0
-Func 47
+Func 55
 local %oo = 0
 local %so = 1
 local %ln = 2
@@ -1924,27 +1963,27 @@ Return 1
 End
 
 # Suite 6 (Func 41): time_iso tests (1 test -> returns 1 or -34)
-Func 48
+Func 56
 local %pass = 0
 %pass = 0
 
 # T34: parse UTC Z, +07:00, leap 2024-02-29, reject 2026-02-29, format_sec round-trip
-_ = Call 44(ISO_UTC.off, ISO_UTC.len, 0)
+_ = Call 52(ISO_UTC.off, ISO_UTC.len, 0)
 $t34_p1 = Call time_iso::parse(0, ISO_UTC.len)
 $t34_s1 = Call time_iso::parsed_sec()
-_ = Call 44(ISO_PLUS7.off, ISO_PLUS7.len, 0)
+_ = Call 52(ISO_PLUS7.off, ISO_PLUS7.len, 0)
 $t34_p2 = Call time_iso::parse(0, ISO_PLUS7.len)
 $t34_s2 = Call time_iso::parsed_sec()
 $t34_f1 = Call time_iso::format_sec($t34_s2)
-$t34_eq1 = Call 45(0, ISO_UTC.off, ISO_UTC.len)
+$t34_eq1 = Call 53(0, ISO_UTC.off, ISO_UTC.len)
 
-_ = Call 44(ISO_LEAP_OK.off, ISO_LEAP_OK.len, 0)
+_ = Call 52(ISO_LEAP_OK.off, ISO_LEAP_OK.len, 0)
 $t34_p3 = Call time_iso::parse(0, ISO_LEAP_OK.len)
 $t34_s3 = Call time_iso::parsed_sec()
 $t34_f3 = Call time_iso::format_sec($t34_s3)
-$t34_eq3 = Call 45(0, ISO_LEAP_OK.off, ISO_LEAP_OK.len)
+$t34_eq3 = Call 53(0, ISO_LEAP_OK.off, ISO_LEAP_OK.len)
 
-_ = Call 44(ISO_LEAP_BAD.off, ISO_LEAP_BAD.len, 0)
+_ = Call 52(ISO_LEAP_BAD.off, ISO_LEAP_BAD.len, 0)
 $t34_p4 = Call time_iso::parse(0, ISO_LEAP_BAD.len)
 
 $t34_c1 = CmpEq $t34_p1 0
@@ -1979,14 +2018,14 @@ Return %pass
 End
 
 # Suite 7 (Func 42): sha256 tests (1 test -> returns 1 or -35)
-Func 49
+Func 57
 local %pass = 0
 %pass = 0
 
 # T35: sha256::digest_hex("abc") FIPS 180-4 exact vector
-_ = Call 46(SHA_ABC_IN.off, SHA_ABC_IN.len, 0)
+_ = Call 54(SHA_ABC_IN.off, SHA_ABC_IN.len, 0)
 $t35_len = Call sha256::digest_hex(0, SHA_ABC_IN.len, 0)
-$t35_eq = Call 47(0, SHA_ABC_EXP.off, SHA_ABC_EXP.len)
+$t35_eq = Call 55(0, SHA_ABC_EXP.off, SHA_ABC_EXP.len)
 $t35_c1 = CmpEq $t35_len 64
 $t35_c2 = CmpEq $t35_eq 1
 $t35_ok = MaskAnd $t35_c1 $t35_c2
@@ -2001,7 +2040,7 @@ End
 
 
 # Func 50: copy_seg_to_json_src(seg_off, seg_len, dst_off) -> seg_len
-Func 50
+Func 58
 local %so = 0
 local %sl = 1
 local %do = 2
@@ -2024,7 +2063,7 @@ Return %sl
 End
 
 # Func 51: load_i64_b(off) -> LE i64 from nep.scratch_b
-Func 51
+Func 59
 local %off = 0
 local %i = 1
 local %acc = 2
@@ -2049,16 +2088,16 @@ Return %acc
 End
 
 # Suite 8 (Func 52): validate_tenant_id tests (2 tests -> returns 2 or -36..-37)
-Func 52
+Func 60
 local %pass = 0
 %pass = 0
 
 # T36: valid tenant IDs
-_ = Call 35(TEN_OK_1.off, TEN_OK_1.len, 0)
+_ = Call 43(TEN_OK_1.off, TEN_OK_1.len, 0)
 $t36_1 = Call nep_codec::validate_tenant_id(0, TEN_OK_1.len)
-_ = Call 35(TEN_OK_2.off, TEN_OK_2.len, 0)
+_ = Call 43(TEN_OK_2.off, TEN_OK_2.len, 0)
 $t36_2 = Call nep_codec::validate_tenant_id(0, TEN_OK_2.len)
-_ = Call 35(TEN_OK_64.off, TEN_OK_64.len, 0)
+_ = Call 43(TEN_OK_64.off, TEN_OK_64.len, 0)
 $t36_3 = Call nep_codec::validate_tenant_id(0, TEN_OK_64.len)
 $t36_c1 = CmpEq $t36_1 1
 $t36_c2 = CmpEq $t36_2 1
@@ -2072,18 +2111,18 @@ End
 %pass = Add %pass 1
 
 # T37: invalid tenant IDs (../etc/passwd, /, \, NUL, empty, 65B, dot)
-_ = Call 35(TEN_BAD_TRAV.off, TEN_BAD_TRAV.len, 0)
+_ = Call 43(TEN_BAD_TRAV.off, TEN_BAD_TRAV.len, 0)
 $t37_1 = Call nep_codec::validate_tenant_id(0, TEN_BAD_TRAV.len)
-_ = Call 35(TEN_BAD_SLASH.off, TEN_BAD_SLASH.len, 0)
+_ = Call 43(TEN_BAD_SLASH.off, TEN_BAD_SLASH.len, 0)
 $t37_2 = Call nep_codec::validate_tenant_id(0, TEN_BAD_SLASH.len)
-_ = Call 35(TEN_BAD_BSLASH.off, TEN_BAD_BSLASH.len, 0)
+_ = Call 43(TEN_BAD_BSLASH.off, TEN_BAD_BSLASH.len, 0)
 $t37_3 = Call nep_codec::validate_tenant_id(0, TEN_BAD_BSLASH.len)
-_ = Call 35(TEN_BAD_NUL.off, TEN_BAD_NUL.len, 0)
+_ = Call 43(TEN_BAD_NUL.off, TEN_BAD_NUL.len, 0)
 $t37_4 = Call nep_codec::validate_tenant_id(0, TEN_BAD_NUL.len)
 $t37_5 = Call nep_codec::validate_tenant_id(0, 0)
-_ = Call 35(TEN_BAD_65.off, TEN_BAD_65.len, 0)
+_ = Call 43(TEN_BAD_65.off, TEN_BAD_65.len, 0)
 $t37_6 = Call nep_codec::validate_tenant_id(0, TEN_BAD_65.len)
-_ = Call 35(TEN_BAD_DOT.off, TEN_BAD_DOT.len, 0)
+_ = Call 43(TEN_BAD_DOT.off, TEN_BAD_DOT.len, 0)
 $t37_7 = Call nep_codec::validate_tenant_id(0, TEN_BAD_DOT.len)
 $t37_sum1 = Add $t37_1 $t37_2
 $t37_sum2 = Add $t37_3 $t37_4
@@ -2102,7 +2141,7 @@ Return %pass
 End
 
 # Suite 9 (Func 53): SSRF IPv4/IPv6/URL tests (4 tests -> returns 4 or -38..-41)
-Func 53
+Func 61
 local %pass = 0
 %pass = 0
 
@@ -2114,19 +2153,19 @@ $t38_v4_m2 = Call nep_codec::check_ipv4_ssrf(2851995649)
 $t38_v4_z1 = Call nep_codec::check_ipv4_ssrf(0)
 $t38_v4_z2 = Call nep_codec::check_ipv4_ssrf(66051)
 
-_ = Call 35(IP6_LO.off, IP6_LO.len, 0)
+_ = Call 43(IP6_LO.off, IP6_LO.len, 0)
 $t38_v6_lo = Call nep_codec::check_ipv6_ssrf(0)
-_ = Call 35(IP6_PUB.off, IP6_PUB.len, 0)
+_ = Call 43(IP6_PUB.off, IP6_PUB.len, 0)
 $t38_v6_pub = Call nep_codec::check_ipv6_ssrf(0)
-_ = Call 35(IP6_MAP_LO.off, IP6_MAP_LO.len, 0)
+_ = Call 43(IP6_MAP_LO.off, IP6_MAP_LO.len, 0)
 $t38_v6_mlo = Call nep_codec::check_ipv6_ssrf(0)
-_ = Call 35(IP6_LL.off, IP6_LL.len, 0)
+_ = Call 43(IP6_LL.off, IP6_LL.len, 0)
 $t38_v6_ll = Call nep_codec::check_ipv6_ssrf(0)
-_ = Call 35(IP6_UNSPEC.off, IP6_UNSPEC.len, 0)
+_ = Call 43(IP6_UNSPEC.off, IP6_UNSPEC.len, 0)
 $t38_v6_un = Call nep_codec::check_ipv6_ssrf(0)
-_ = Call 35(IP6_MAP_META.off, IP6_MAP_META.len, 0)
+_ = Call 43(IP6_MAP_META.off, IP6_MAP_META.len, 0)
 $t38_v6_mm = Call nep_codec::check_ipv6_ssrf(0)
-_ = Call 35(IP6_COMP_META.off, IP6_COMP_META.len, 0)
+_ = Call 43(IP6_COMP_META.off, IP6_COMP_META.len, 0)
 $t38_v6_cm = Call nep_codec::check_ipv6_ssrf(0)
 
 $t38_a0 = CmpEq $t38_v4_lo 0
@@ -2161,30 +2200,30 @@ End
 %pass = Add %pass 1
 
 # T39: validate_url_ssrf allowed URLs + metadata layout
-_ = Call 35(URL_OK_LO.off, URL_OK_LO.len, 0)
+_ = Call 43(URL_OK_LO.off, URL_OK_LO.len, 0)
 $t39_r1 = Call nep_codec::validate_url_ssrf(0, URL_OK_LO.len, 0)
-$t39_s1 = Call 51(0)
-$t39_hl1 = Call 51(16)
-$t39_p1 = Call 51(24)
-$t39_pl1 = Call 51(40)
-$t39_hk1 = Call 51(48)
-$t39_ip1 = Call 51(56)
+$t39_s1 = Call 59(0)
+$t39_hl1 = Call 59(16)
+$t39_p1 = Call 59(24)
+$t39_pl1 = Call 59(40)
+$t39_hk1 = Call 59(48)
+$t39_ip1 = Call 59(56)
 
-_ = Call 35(URL_OK_HTTPS.off, URL_OK_HTTPS.len, 0)
+_ = Call 43(URL_OK_HTTPS.off, URL_OK_HTTPS.len, 0)
 $t39_r2 = Call nep_codec::validate_url_ssrf(0, URL_OK_HTTPS.len, 64)
-$t39_s2 = Call 51(64)
-$t39_p2 = Call 51(88)
-$t39_hk2 = Call 51(112)
+$t39_s2 = Call 59(64)
+$t39_p2 = Call 59(88)
+$t39_hk2 = Call 59(112)
 
-_ = Call 35(URL_OK_LH.off, URL_OK_LH.len, 0)
+_ = Call 43(URL_OK_LH.off, URL_OK_LH.len, 0)
 $t39_r3 = Call nep_codec::validate_url_ssrf(0, URL_OK_LH.len, 128)
-$t39_p3 = Call 51(152)
+$t39_p3 = Call 59(152)
 
-_ = Call 35(URL_OK_V6LO.off, URL_OK_V6LO.len, 0)
+_ = Call 43(URL_OK_V6LO.off, URL_OK_V6LO.len, 0)
 $t39_r4 = Call nep_codec::validate_url_ssrf(0, URL_OK_V6LO.len, 192)
-$t39_hl4 = Call 51(208)
-$t39_p4 = Call 51(216)
-$t39_hk4 = Call 51(240)
+$t39_hl4 = Call 59(208)
+$t39_p4 = Call 59(216)
+$t39_hk4 = Call 59(240)
 
 $t39_c0 = CmpEq $t39_r1 0
 $t39_c1 = CmpEq $t39_s1 1
@@ -2227,29 +2266,29 @@ End
 %pass = Add %pass 1
 
 # T40: validate_url_ssrf SSRF blocks (-2)
-_ = Call 35(URL_BLK_META1.off, URL_BLK_META1.len, 0)
+_ = Call 43(URL_BLK_META1.off, URL_BLK_META1.len, 0)
 $t40_1 = Call nep_codec::validate_url_ssrf(0, URL_BLK_META1.len, 0)
-_ = Call 35(URL_BLK_META2.off, URL_BLK_META2.len, 0)
+_ = Call 43(URL_BLK_META2.off, URL_BLK_META2.len, 0)
 $t40_2 = Call nep_codec::validate_url_ssrf(0, URL_BLK_META2.len, 0)
-_ = Call 35(URL_BLK_ZERO.off, URL_BLK_ZERO.len, 0)
+_ = Call 43(URL_BLK_ZERO.off, URL_BLK_ZERO.len, 0)
 $t40_3 = Call nep_codec::validate_url_ssrf(0, URL_BLK_ZERO.len, 0)
-_ = Call 35(URL_BLK_LL6.off, URL_BLK_LL6.len, 0)
+_ = Call 43(URL_BLK_LL6.off, URL_BLK_LL6.len, 0)
 $t40_4 = Call nep_codec::validate_url_ssrf(0, URL_BLK_LL6.len, 0)
-_ = Call 35(URL_BLK_UNSP6.off, URL_BLK_UNSP6.len, 0)
+_ = Call 43(URL_BLK_UNSP6.off, URL_BLK_UNSP6.len, 0)
 $t40_5 = Call nep_codec::validate_url_ssrf(0, URL_BLK_UNSP6.len, 0)
-_ = Call 35(URL_BLK_MAP6.off, URL_BLK_MAP6.len, 0)
+_ = Call 43(URL_BLK_MAP6.off, URL_BLK_MAP6.len, 0)
 $t40_6 = Call nep_codec::validate_url_ssrf(0, URL_BLK_MAP6.len, 0)
-_ = Call 35(URL_BLK_GMETA.off, URL_BLK_GMETA.len, 0)
+_ = Call 43(URL_BLK_GMETA.off, URL_BLK_GMETA.len, 0)
 $t40_7 = Call nep_codec::validate_url_ssrf(0, URL_BLK_GMETA.len, 0)
-_ = Call 35(URL_BLK_GOOG.off, URL_BLK_GOOG.len, 0)
+_ = Call 43(URL_BLK_GOOG.off, URL_BLK_GOOG.len, 0)
 $t40_8 = Call nep_codec::validate_url_ssrf(0, URL_BLK_GOOG.len, 0)
-_ = Call 35(URL_BLK_DEC.off, URL_BLK_DEC.len, 0)
+_ = Call 43(URL_BLK_DEC.off, URL_BLK_DEC.len, 0)
 $t40_9 = Call nep_codec::validate_url_ssrf(0, URL_BLK_DEC.len, 0)
-_ = Call 35(URL_BLK_HEX.off, URL_BLK_HEX.len, 0)
+_ = Call 43(URL_BLK_HEX.off, URL_BLK_HEX.len, 0)
 $t40_10 = Call nep_codec::validate_url_ssrf(0, URL_BLK_HEX.len, 0)
-_ = Call 35(URL_BLK_OCT.off, URL_BLK_OCT.len, 0)
+_ = Call 43(URL_BLK_OCT.off, URL_BLK_OCT.len, 0)
 $t40_11 = Call nep_codec::validate_url_ssrf(0, URL_BLK_OCT.len, 0)
-_ = Call 35(URL_BLK_3PART.off, URL_BLK_3PART.len, 0)
+_ = Call 43(URL_BLK_3PART.off, URL_BLK_3PART.len, 0)
 $t40_12 = Call nep_codec::validate_url_ssrf(0, URL_BLK_3PART.len, 0)
 
 $t40_c1 = CmpEq $t40_1 -2
@@ -2282,15 +2321,15 @@ End
 %pass = Add %pass 1
 
 # T50 (N1): Extended IMDS & IPv6-translation SSRF blocks (Alibaba, AWS IPv6, RFC 2765, RFC 6052/8215 NAT64)
-_ = Call 35(URL_BLK_ALI.off, URL_BLK_ALI.len, 0)
+_ = Call 43(URL_BLK_ALI.off, URL_BLK_ALI.len, 0)
 $t50_1 = Call nep_codec::validate_url_ssrf(0, URL_BLK_ALI.len, 0)
-_ = Call 35(URL_BLK_AWS6.off, URL_BLK_AWS6.len, 0)
+_ = Call 43(URL_BLK_AWS6.off, URL_BLK_AWS6.len, 0)
 $t50_2 = Call nep_codec::validate_url_ssrf(0, URL_BLK_AWS6.len, 0)
-_ = Call 35(URL_BLK_T64.off, URL_BLK_T64.len, 0)
+_ = Call 43(URL_BLK_T64.off, URL_BLK_T64.len, 0)
 $t50_3 = Call nep_codec::validate_url_ssrf(0, URL_BLK_T64.len, 0)
-_ = Call 35(URL_BLK_N64A.off, URL_BLK_N64A.len, 0)
+_ = Call 43(URL_BLK_N64A.off, URL_BLK_N64A.len, 0)
 $t50_4 = Call nep_codec::validate_url_ssrf(0, URL_BLK_N64A.len, 0)
-_ = Call 35(URL_BLK_N64B.off, URL_BLK_N64B.len, 0)
+_ = Call 43(URL_BLK_N64B.off, URL_BLK_N64B.len, 0)
 $t50_5 = Call nep_codec::validate_url_ssrf(0, URL_BLK_N64B.len, 0)
 $t50_c1 = CmpEq $t50_1 -2
 $t50_c2 = CmpEq $t50_2 -2
@@ -2308,13 +2347,13 @@ End
 %pass = Add %pass 1
 
 # T41: validate_url_ssrf syntax (-1) & port (-3)
-_ = Call 35(URL_BAD_FILE.off, URL_BAD_FILE.len, 0)
+_ = Call 43(URL_BAD_FILE.off, URL_BAD_FILE.len, 0)
 $t41_1 = Call nep_codec::validate_url_ssrf(0, URL_BAD_FILE.len, 0)
-_ = Call 35(URL_BAD_USER.off, URL_BAD_USER.len, 0)
+_ = Call 43(URL_BAD_USER.off, URL_BAD_USER.len, 0)
 $t41_2 = Call nep_codec::validate_url_ssrf(0, URL_BAD_USER.len, 0)
-_ = Call 35(URL_BAD_PORT0.off, URL_BAD_PORT0.len, 0)
+_ = Call 43(URL_BAD_PORT0.off, URL_BAD_PORT0.len, 0)
 $t41_3 = Call nep_codec::validate_url_ssrf(0, URL_BAD_PORT0.len, 0)
-_ = Call 35(URL_BAD_PORT_HI.off, URL_BAD_PORT_HI.len, 0)
+_ = Call 43(URL_BAD_PORT_HI.off, URL_BAD_PORT_HI.len, 0)
 $t41_4 = Call nep_codec::validate_url_ssrf(0, URL_BAD_PORT_HI.len, 0)
 $t41_c1 = CmpEq $t41_1 -1
 $t41_c2 = CmpEq $t41_2 -1
@@ -2333,18 +2372,18 @@ Return %pass
 End
 
 # Suite 10 (Func 54): parse_llm_extract_json tests (4 tests -> returns 4 or -42..-45)
-Func 54
+Func 62
 local %pass = 0
 %pass = 0
 
 # T42: Direct JSON with ADD + SUPERSEDE + edges + summary
-_ = Call 50(LLM_DIRECT.off, LLM_DIRECT.len, 0)
+_ = Call 58(LLM_DIRECT.off, LLM_DIRECT.len, 0)
 $t42_w = Call nep_codec::parse_llm_extract_json(LLM_DIRECT.len, 0)
-$t42_kf = Call 51(0)
-$t42_pf = Call 51(8)
-$t42_hs = Call 51(16)
-$t42_ps = Call 51(24)
-$t42_seq = Call 37(36, LLM_SUM_EXP.off, LLM_SUM_EXP.len)
+$t42_kf = Call 59(0)
+$t42_pf = Call 59(8)
+$t42_hs = Call 59(16)
+$t42_ps = Call 59(24)
+$t42_seq = Call 45(36, LLM_SUM_EXP.off, LLM_SUM_EXP.len)
 # Check fact 0 action(0), tier(0) at offset 36 + 17 = 53
 $t42_a0u = RegionLoad u8x1 1 53
 $t42_t0u = RegionLoad u8x1 1 54
@@ -2373,10 +2412,10 @@ End
 %pass = Add %pass 1
 
 # T43: OpenAI envelope with fenced JSON
-_ = Call 50(LLM_OPENAI.off, LLM_OPENAI.len, 0)
+_ = Call 58(LLM_OPENAI.off, LLM_OPENAI.len, 0)
 $t43_w = Call nep_codec::parse_llm_extract_json(LLM_OPENAI.len, 0)
-$t43_kf = Call 51(0)
-$t43_hs = Call 51(16)
+$t43_kf = Call 59(0)
+$t43_hs = Call 59(16)
 $t43_c0 = CmpGt $t43_w 36
 $t43_c1 = CmpEq $t43_kf 1
 $t43_c2 = CmpEq $t43_hs 1
@@ -2389,10 +2428,10 @@ End
 %pass = Add %pass 1
 
 # T44: Gemini envelope with fenced JSON
-_ = Call 50(LLM_GEMINI.off, LLM_GEMINI.len, 0)
+_ = Call 58(LLM_GEMINI.off, LLM_GEMINI.len, 0)
 $t44_w = Call nep_codec::parse_llm_extract_json(LLM_GEMINI.len, 0)
-$t44_kf = Call 51(0)
-$t44_hs = Call 51(16)
+$t44_kf = Call 59(0)
+$t44_hs = Call 59(16)
 $t44_c0 = CmpGt $t44_w 36
 $t44_c1 = CmpEq $t44_kf 1
 $t44_c2 = CmpEq $t44_hs 0
@@ -2405,12 +2444,12 @@ End
 %pass = Add %pass 1
 
 # T45: Mandatory PII Guardrail (sk-..., Luhn card, edge PII, summary PII all blocked)
-_ = Call 50(LLM_PII.off, LLM_PII.len, 0)
+_ = Call 58(LLM_PII.off, LLM_PII.len, 0)
 $t45_w = Call nep_codec::parse_llm_extract_json(LLM_PII.len, 0)
-$t45_kf = Call 51(0)
-$t45_pf = Call 51(8)
-$t45_hs = Call 51(16)
-$t45_ps = Call 51(24)
+$t45_kf = Call 59(0)
+$t45_pf = Call 59(8)
+$t45_hs = Call 59(16)
+$t45_ps = Call 59(24)
 $t45_c0 = CmpGt $t45_w 36
 $t45_c1 = CmpEq $t45_kf 1
 $t45_c2 = CmpEq $t45_pf 3
@@ -2427,15 +2466,15 @@ End
 %pass = Add %pass 1
 
 # T48 (B1): Direct JWT detection (positive + trailing period + short/malformed negatives)
-_ = Call 35(PII_JWT_OK.off, PII_JWT_OK.len, 0)
+_ = Call 43(PII_JWT_OK.off, PII_JWT_OK.len, 0)
 $t48_1 = Call nep_guard::scan_pii(0, PII_JWT_OK.len)
-_ = Call 35(PII_JWT_DOT.off, PII_JWT_DOT.len, 0)
+_ = Call 43(PII_JWT_DOT.off, PII_JWT_DOT.len, 0)
 $t48_2 = Call nep_guard::scan_pii(0, PII_JWT_DOT.len)
-_ = Call 35(PII_JWT_NO1.off, PII_JWT_NO1.len, 0)
+_ = Call 43(PII_JWT_NO1.off, PII_JWT_NO1.len, 0)
 $t48_3 = Call nep_guard::scan_pii(0, PII_JWT_NO1.len)
-_ = Call 35(PII_JWT_NO2.off, PII_JWT_NO2.len, 0)
+_ = Call 43(PII_JWT_NO2.off, PII_JWT_NO2.len, 0)
 $t48_4 = Call nep_guard::scan_pii(0, PII_JWT_NO2.len)
-_ = Call 35(PII_JWT_NO3.off, PII_JWT_NO3.len, 0)
+_ = Call 43(PII_JWT_NO3.off, PII_JWT_NO3.len, 0)
 $t48_5 = Call nep_guard::scan_pii(0, PII_JWT_NO3.len)
 $t48_b1 = BitAnd $t48_1 1
 $t48_b2 = BitAnd $t48_2 1
@@ -2455,12 +2494,12 @@ End
 %pass = Add %pass 1
 
 # T49 (B1): parse_llm_extract_json blocks JWT in fact, edge, and summary
-_ = Call 50(LLM_PII_JWT.off, LLM_PII_JWT.len, 0)
+_ = Call 58(LLM_PII_JWT.off, LLM_PII_JWT.len, 0)
 $t49_w = Call nep_codec::parse_llm_extract_json(LLM_PII_JWT.len, 0)
-$t49_kf = Call 51(0)
-$t49_pf = Call 51(8)
-$t49_hs = Call 51(16)
-$t49_ps = Call 51(24)
+$t49_kf = Call 59(0)
+$t49_pf = Call 59(8)
+$t49_hs = Call 59(16)
+$t49_ps = Call 59(24)
 $t49_c0 = CmpGt $t49_w 36
 $t49_c1 = CmpEq $t49_kf 1
 $t49_c2 = CmpEq $t49_pf 2
@@ -2480,12 +2519,12 @@ Return %pass
 End
 
 # Suite 11 (Func 55): parse_embed_json tests (2 tests -> returns 2 or -46..-47)
-Func 55
+Func 63
 local %pass = 0
 %pass = 0
 
 # T46: Ollama (/api/embeddings & /api/embed), OpenAI, Gemini exact dyadic float values
-_ = Call 50(EMB_OLLAMA1.off, EMB_OLLAMA1.len, 0)
+_ = Call 58(EMB_OLLAMA1.off, EMB_OLLAMA1.len, 0)
 $t46_d1 = Call nep_codec::parse_embed_json(EMB_OLLAMA1.len)
 $t46_v0 = RegionLoad f64x1 3 0
 $t46_v1 = RegionLoad f64x1 3 1
@@ -2496,7 +2535,7 @@ $t46_e1 = ConstF64 const=-0.25
 $t46_e2 = ConstF64 const=0.125
 $t46_e3 = ConstF64 const=0.0
 
-_ = Call 50(EMB_OLLAMA2.off, EMB_OLLAMA2.len, 0)
+_ = Call 58(EMB_OLLAMA2.off, EMB_OLLAMA2.len, 0)
 $t46_d2 = Call nep_codec::parse_embed_json(EMB_OLLAMA2.len)
 $t46_u0 = RegionLoad f64x1 3 0
 $t46_u1 = RegionLoad f64x1 3 1
@@ -2505,14 +2544,14 @@ $t46_f0 = ConstF64 const=0.25
 $t46_f1 = ConstF64 const=0.75
 $t46_f2 = ConstF64 const=-0.5
 
-_ = Call 50(EMB_OPENAI.off, EMB_OPENAI.len, 0)
+_ = Call 58(EMB_OPENAI.off, EMB_OPENAI.len, 0)
 $t46_d3 = Call nep_codec::parse_embed_json(EMB_OPENAI.len)
 $t46_w0 = RegionLoad f64x1 3 0
 $t46_w1 = RegionLoad f64x1 3 1
 $t46_g0 = ConstF64 const=-1.5
 $t46_g1 = ConstF64 const=2.5
 
-_ = Call 50(EMB_GEMINI.off, EMB_GEMINI.len, 0)
+_ = Call 58(EMB_GEMINI.off, EMB_GEMINI.len, 0)
 $t46_d4 = Call nep_codec::parse_embed_json(EMB_GEMINI.len)
 $t46_z0 = RegionLoad f64x1 3 0
 $t46_z2 = RegionLoad f64x1 3 2
@@ -2554,13 +2593,13 @@ End
 %pass = Add %pass 1
 
 # T47: Invalid embed JSONs rejected (<0)
-_ = Call 50(EMB_BAD1.off, EMB_BAD1.len, 0)
+_ = Call 58(EMB_BAD1.off, EMB_BAD1.len, 0)
 $t47_1 = Call nep_codec::parse_embed_json(EMB_BAD1.len)
-_ = Call 50(EMB_BAD2.off, EMB_BAD2.len, 0)
+_ = Call 58(EMB_BAD2.off, EMB_BAD2.len, 0)
 $t47_2 = Call nep_codec::parse_embed_json(EMB_BAD2.len)
-_ = Call 50(EMB_BAD3.off, EMB_BAD3.len, 0)
+_ = Call 58(EMB_BAD3.off, EMB_BAD3.len, 0)
 $t47_3 = Call nep_codec::parse_embed_json(EMB_BAD3.len)
-_ = Call 50(EMB_BAD4.off, EMB_BAD4.len, 0)
+_ = Call 58(EMB_BAD4.off, EMB_BAD4.len, 0)
 $t47_4 = Call nep_codec::parse_embed_json(EMB_BAD4.len)
 $t47_c1 = CmpLt $t47_1 0
 $t47_c2 = CmpLt $t47_2 0
@@ -2579,7 +2618,145 @@ Return %pass
 End
 
 # ============================================================================
-# Entry point (Func 56): nep_test::main() -> total passed tests (47) | <0
+# Suite 12 (Func 64): Wave 4 breaker state machine + Qdrant codec (5 tests -> returns 5 or -48..-52)
+# ============================================================================
+Func 64
+local %pass = 0
+%pass = 0
+
+# T48: breaker allow / backoff / clamp
+$t48_a1 = Call nep_codec::brk_allow(0, 5)
+$t48_a2 = Call nep_codec::brk_allow(100, 50)
+$t48_a3 = Call nep_codec::brk_allow(100, 100)
+$t48_a4 = Call nep_codec::brk_allow(100, 150)
+$t48_u1 = Call nep_codec::brk_open_until(1000, 30000, 1)
+$t48_u2 = Call nep_codec::brk_open_until(1000, 30000, 2)
+$t48_u3 = Call nep_codec::brk_open_until(1000, 30000, 3)
+$t48_u4 = Call nep_codec::brk_open_until(1000, 30000, 9)
+$t48_u0 = Call nep_codec::brk_open_until(1000, 30000, 0)
+$t48_k1 = Call nep_codec::brk_clamp(2000, 800)
+$t48_k2 = Call nep_codec::brk_clamp(500, 800)
+$t48_k3 = Call nep_codec::brk_clamp(2000, 0)
+$t48_c0 = CmpEq $t48_a1 1
+$t48_c1 = CmpEq $t48_a2 0
+$t48_c2 = CmpEq $t48_a3 1
+$t48_c3 = CmpEq $t48_a4 1
+$t48_c4 = CmpEq $t48_u1 31000
+$t48_c5 = CmpEq $t48_u2 61000
+$t48_c6 = CmpEq $t48_u3 121000
+$t48_c7 = CmpEq $t48_u4 241000
+$t48_c8 = CmpEq $t48_u0 31000
+$t48_c9 = CmpEq $t48_k1 800
+$t48_c10 = CmpEq $t48_k2 500
+$t48_c11 = CmpEq $t48_k3 2000
+$t48_m0 = MaskAnd $t48_c0 $t48_c1
+$t48_m1 = MaskAnd $t48_c2 $t48_c3
+$t48_m2 = MaskAnd $t48_c4 $t48_c5
+$t48_m3 = MaskAnd $t48_c6 $t48_c7
+$t48_m4 = MaskAnd $t48_c8 $t48_c9
+$t48_m5 = MaskAnd $t48_c10 $t48_c11
+$t48_ma = MaskAnd $t48_m0 $t48_m1
+$t48_mb = MaskAnd $t48_m2 $t48_m3
+$t48_mc = MaskAnd $t48_m4 $t48_m5
+$t48_md = MaskAnd $t48_ma $t48_mb
+$t48_ok = MaskAnd $t48_md $t48_mc
+$t48_bad = MaskNot $t48_ok
+If $t48_bad
+  Return -48
+End
+%pass = Add %pass 1
+
+# Shared input: entity "ent1" at scratch_a[0..4), tenant "acme" at [4..8), vec_cand = [0.5, -0.25, 0.125]
+_ = Call 43(QD_ENT.off, QD_ENT.len, 0)
+_ = Call 43(QD_TEN.off, QD_TEN.len, 4)
+$q_v0 = ConstF64 const=0.5
+$q_v1 = ConstF64 const=-0.25
+$q_v2 = ConstF64 const=0.125
+RegionStore f64x1 3 0 $q_v0
+RegionStore f64x1 3 1 $q_v1
+RegionStore f64x1 3 2 $q_v2
+
+# T49: search body (with tenant, and without tenant for dim 2 / limit 5)
+$t49_n1 = Call nep_codec::qd_encode_search(3, 10, 4, 4)
+$t49_e1 = Call 45(0, QD_SEARCH_EXP.off, QD_SEARCH_EXP.len)
+$t49_n2 = Call nep_codec::qd_encode_search(2, 5, 4, 0)
+$t49_e2 = Call 45(0, QD_SEARCH0_EXP.off, QD_SEARCH0_EXP.len)
+$t49_n3 = Call nep_codec::qd_encode_search(0, 5, 4, 0)
+$t49_c0 = CmpEq $t49_n1 QD_SEARCH_EXP.len
+$t49_c1 = CmpEq $t49_e1 1
+$t49_c2 = CmpEq $t49_n2 QD_SEARCH0_EXP.len
+$t49_c3 = CmpEq $t49_e2 1
+$t49_c4 = CmpLt $t49_n3 0
+$t49_m0 = MaskAnd $t49_c0 $t49_c1
+$t49_m1 = MaskAnd $t49_c2 $t49_c3
+$t49_m2 = MaskAnd $t49_m0 $t49_m1
+$t49_ok = MaskAnd $t49_m2 $t49_c4
+$t49_bad = MaskNot $t49_ok
+If $t49_bad
+  Return -49
+End
+%pass = Add %pass 1
+
+# T50: upsert body with deterministic point id
+$t50_pid = Call nep_codec::qd_point_id(4, 4, 7)
+$t50_n = Call nep_codec::qd_encode_upsert($t50_pid, 3, 4, 4)
+$t50_e = Call 45(0, QD_UPSERT_EXP.off, QD_UPSERT_EXP.len)
+$t50_c0 = CmpEq $t50_pid 5043312154158039047
+$t50_c1 = CmpEq $t50_n QD_UPSERT_EXP.len
+$t50_c2 = CmpEq $t50_e 1
+$t50_m0 = MaskAnd $t50_c0 $t50_c1
+$t50_ok = MaskAnd $t50_m0 $t50_c2
+$t50_bad = MaskNot $t50_ok
+If $t50_bad
+  Return -50
+End
+%pass = Add %pass 1
+
+# T51: deactivate body + invalid id rejected
+$t51_n = Call nep_codec::qd_encode_deactivate(5043312154158039047)
+$t51_e = Call 45(0, QD_DEACT_EXP.off, QD_DEACT_EXP.len)
+$t51_z = Call nep_codec::qd_encode_deactivate(0)
+$t51_c0 = CmpEq $t51_n QD_DEACT_EXP.len
+$t51_c1 = CmpEq $t51_e 1
+$t51_c2 = CmpLt $t51_z 0
+$t51_m0 = MaskAnd $t51_c0 $t51_c1
+$t51_ok = MaskAnd $t51_m0 $t51_c2
+$t51_bad = MaskNot $t51_ok
+If $t51_bad
+  Return -51
+End
+%pass = Add %pass 1
+
+# T52: search-result parser (skips id<=0 and entries without score; rejects non-result shapes)
+_ = Call 58(QD_RES_JSON.off, QD_RES_JSON.len, 0)
+$t52_n1 = Call nep_codec::qd_parse_search(QD_RES_JSON.len)
+$t52_e1 = Call 45(0, QD_REC_EXP.off, QD_REC_EXP.len)
+_ = Call 58(QD_RES_EMPTY.off, QD_RES_EMPTY.len, 0)
+$t52_n2 = Call nep_codec::qd_parse_search(QD_RES_EMPTY.len)
+_ = Call 58(QD_RES_BAD1.off, QD_RES_BAD1.len, 0)
+$t52_n3 = Call nep_codec::qd_parse_search(QD_RES_BAD1.len)
+_ = Call 58(QD_RES_BAD2.off, QD_RES_BAD2.len, 0)
+$t52_n4 = Call nep_codec::qd_parse_search(QD_RES_BAD2.len)
+$t52_c0 = CmpEq $t52_n1 2
+$t52_c1 = CmpEq $t52_e1 1
+$t52_c2 = CmpEq $t52_n2 0
+$t52_c3 = CmpLt $t52_n3 0
+$t52_c4 = CmpLt $t52_n4 0
+$t52_m0 = MaskAnd $t52_c0 $t52_c1
+$t52_m1 = MaskAnd $t52_c2 $t52_c3
+$t52_m2 = MaskAnd $t52_m0 $t52_m1
+$t52_ok = MaskAnd $t52_m2 $t52_c4
+$t52_bad = MaskNot $t52_ok
+If $t52_bad
+  Return -52
+End
+%pass = Add %pass 1
+
+Return %pass
+End
+
+# ============================================================================
+# Entry point (Func 65): nep_test::main() -> total passed tests (52) | <0
 # ============================================================================
 $fn_main = Func nep_test::main
 local %total = 0
@@ -2593,49 +2770,49 @@ _ = Call time_iso::init()
 _ = Call sha256::init()
 _ = Call json::init()
 
-$r1 = Call 39()
+$r1 = Call 47()
 $f1 = CmpLt $r1 0
 If $f1
   Return $r1
 End
 %total = Add %total $r1
 
-$r2 = Call 40()
+$r2 = Call 48()
 $f2 = CmpLt $r2 0
 If $f2
   Return $r2
 End
 %total = Add %total $r2
 
-$r3 = Call 41()
+$r3 = Call 49()
 $f3 = CmpLt $r3 0
 If $f3
   Return $r3
 End
 %total = Add %total $r3
 
-$r4 = Call 42()
+$r4 = Call 50()
 $f4 = CmpLt $r4 0
 If $f4
   Return $r4
 End
 %total = Add %total $r4
 
-$r5 = Call 43()
+$r5 = Call 51()
 $f5 = CmpLt $r5 0
 If $f5
   Return $r5
 End
 %total = Add %total $r5
 
-$r6 = Call 48()
+$r6 = Call 56()
 $f6 = CmpLt $r6 0
 If $f6
   Return $r6
 End
 %total = Add %total $r6
 
-$r7 = Call 49()
+$r7 = Call 57()
 $f7 = CmpLt $r7 0
 If $f7
   Return $r7
@@ -2643,33 +2820,40 @@ End
 %total = Add %total $r7
 
 
-$r8 = Call 52()
+$r8 = Call 60()
 $f8 = CmpLt $r8 0
 If $f8
   Return $r8
 End
 %total = Add %total $r8
 
-$r9 = Call 53()
+$r9 = Call 61()
 $f9 = CmpLt $r9 0
 If $f9
   Return $r9
 End
 %total = Add %total $r9
 
-$r10 = Call 54()
+$r10 = Call 62()
 $f10 = CmpLt $r10 0
 If $f10
   Return $r10
 End
 %total = Add %total $r10
 
-$r11 = Call 55()
+$r11 = Call 63()
 $f11 = CmpLt $r11 0
 If $f11
   Return $r11
 End
 %total = Add %total $r11
+
+$r12 = Call 64()
+$f12 = CmpLt $r12 0
+If $f12
+  Return $r12
+End
+%total = Add %total $r12
 
 Return %total
 End

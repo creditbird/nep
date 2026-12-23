@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NEP Waves 1–3: End-to-End Integration, Concurrency Stress, Security & Latency Benchmark Suite
+# NEP Waves 1–4: End-to-End Integration, Concurrency Stress, Security & Latency Benchmark Suite
 # Portable: resolves repository root relative to this script (no hardcoded user paths).
 set -euo pipefail
 
@@ -1989,42 +1989,383 @@ if shutil.which("openssl"):
     crlf_srv = http.server.ThreadingHTTPServer(("127.0.0.1", crlf_port), CrlfSpyHandler)
     threading.Thread(target=crlf_srv.serve_forever, daemon=True).start()
     crlf_db = os.path.join(tmp_dir, "crlf_nep.db")
-    crlf_log = os.path.join(tmp_dir, "nepd_crlf.log")
     crlf_env = dict(os.environ)
     crlf_env["NEP_LLM_API_KEY"] = "good\r\nX-Injected: evil"
-    crlf_proc = subprocess.Popen(
-        [
-            nepd_bin, "serve",
-            "--db", crlf_db,
-            "--listen", f"127.0.0.1:{crlf_nepd_port}",
-            "--llm-provider", "openai",
-            "--llm-url", f"http://127.0.0.1:{crlf_port}/v1/chat/completions",
-            "--llm-model", "gpt-4o-mini",
-        ],
-        stdout=open(crlf_log, "wb"),
-        stderr=subprocess.STDOUT,
-        env=crlf_env,
-    )
+    # Wave 4: the CR/LF key is rejected at startup (rc=2) instead of failing closed per request
     try:
-        wait_health(crlf_nepd_port, crlf_proc, crlf_log)
-        st_cr, _ = hreq(crlf_nepd_port, "POST", "/v1/ingest", json.dumps({
-            "entity_id": "ent_crlf", "session_id": "s1", "raw_content": "crlf key probe", "session_end": True
-        }))
-        assert st_cr == 202, st_cr
-        st_cf, _ = hreq(crlf_nepd_port, "POST", "/v1/flush", "{}")
-        assert st_cf == 200, st_cf
+        crlf_run = subprocess.run(
+            [
+                nepd_bin, "serve",
+                "--db", crlf_db,
+                "--listen", f"127.0.0.1:{crlf_nepd_port}",
+                "--llm-provider", "openai",
+                "--llm-url", f"http://127.0.0.1:{crlf_port}/v1/chat/completions",
+                "--llm-model", "gpt-4o-mini",
+            ],
+            capture_output=True,
+            env=crlf_env,
+            timeout=10,
+        )
+        assert crlf_run.returncode == 2, f"N4: expected rc=2 for CR/LF in NEP_LLM_API_KEY, got {crlf_run.returncode}"
+        assert b"X-Injected" not in crlf_run.stderr and b"good" not in crlf_run.stderr, "N4: key material echoed"
         assert crlf_hits[0] == 0, f"N4 REGRESSION: CRLF in NEP_LLM_API_KEY still sent {crlf_hits[0]} upstream request(s)!"
-        print("    PASS: N4 CRLF in NEP_LLM_API_KEY fails closed (0 upstream requests sent)")
+        print("    PASS: N4 CRLF in NEP_LLM_API_KEY rejected at startup (rc=2, 0 upstream requests, key not echoed)")
     finally:
-        crlf_proc.terminate()
-        try:
-            crlf_proc.wait(timeout=3)
-        except Exception:
-            crlf_proc.kill()
         crlf_srv.shutdown()
         crlf_srv.server_close()
 else:
     print("    SKIP: openssl CLI not installed; skipping HTTPS/TLS CA mock test")
 PYEOF
 
-echo "==> [8/8] All NEP Waves 1–3 E2E integration, concurrency stress, security, TLS, multi-tenant LRU, and benchmark checks PASSED!"
+python3 - "${NEPD_BIN}" "${TMP_DIR}" "${SCHEMA_SQL}" <<'PYEOF'
+# --- WAVE4: QDRANT/BREAKER ---
+import concurrent.futures, http.client, http.server, json, os, socket, sqlite3, struct, subprocess, sys, threading, time
+
+nepd_bin, tmp_dir, schema_sql = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+def wait_health(port, proc, log_path, timeout=4.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            with open(log_path, "r", errors="replace") as f:
+                raise RuntimeError(f"nepd exited early (rc={proc.returncode}): {f.read()}")
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+            c.request("GET", "/health")
+            r = c.getresponse()
+            r.read()
+            c.close()
+            if r.status == 200:
+                return
+        except Exception:
+            time.sleep(0.05)
+    with open(log_path, "r", errors="replace") as f:
+        raise RuntimeError(f"nepd did not become healthy on :{port}: {f.read()}")
+
+def hreq(port, method, path, body=None, headers=None, timeout=10):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    hdrs = dict(headers or {})
+    if body is not None and not isinstance(body, (bytes, bytearray)):
+        body = body.encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    c.request(method, path, body=body, headers=hdrs)
+    r = c.getresponse()
+    raw = r.read()
+    st = r.status
+    c.close()
+    return st, raw
+
+def fnv1a32(s):
+    h = 0x811C9DC5
+    for b in s.encode():
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+def point_id(tenant, mem_id):
+    return ((fnv1a32(tenant) & 0x7FFFFFFF) << 32) | (mem_id & 0xFFFFFFFF)
+
+def blob(vec):
+    n = sum(x * x for x in vec) ** 0.5
+    return b"\x03" + struct.pack("<%dd" % len(vec), *[x / n for x in vec])
+
+V_SHIP = [0.9, 0.4, 0.1, 0.05, 0, 0, 0, 0]
+V_OTHER = [0.05, 0.05, 0.1, 0.9, 0.2, 0, 0, 0]
+
+def seed_db(path):
+    for sfx in ("", "-wal", "-shm"):
+        if os.path.exists(path + sfx):
+            os.remove(path + sfx)
+    con = sqlite3.connect(path)
+    con.executescript(open(schema_sql).read())
+    now = int(time.time())
+    facts = [
+        ("express courier shipping to district 7", V_SHIP),
+        ("standard courier shipping to district 1", V_SHIP),
+        ("customer prefers invoice by email", V_OTHER),
+        ("shipping fee waived for orders above one million", V_OTHER),
+    ]
+    for t, v in facts:
+        con.execute(
+            "INSERT INTO memories(entity_id, fact_text, fact_normalized, tier, access_count, last_accessed_at,"
+            " feedback_weight, created_at, valid_from, valid_until, embedding) VALUES(?,?,?,?,?,?,?,?,?,NULL,?)",
+            ("ent_w4", t, t.lower(), "episodic", 1, now, 0.5, now, "2026-01-01T00:00:00Z", blob(v)))
+    con.commit()
+    con.close()
+
+# ---- (c) CR/LF + qdrant flag validation: exit code 2, key never echoed ----
+for var in ("NEP_LLM_API_KEY", "NEP_EMBED_API_KEY", "NEP_QDRANT_API_KEY"):
+    for bad in ("sk-crlf-probe-111\r\nX-Injected: 1", "sk-lf-probe-222\nmore", "sk-cr-probe-333\rmore"):
+        env = dict(os.environ)
+        env[var] = bad
+        db = os.path.join(tmp_dir, "w4_crlf.db")
+        p = subprocess.run([nepd_bin, "serve", "--db", db, "--listen", "127.0.0.1:%d" % free_port()],
+                           env=env, capture_output=True, timeout=10)
+        assert p.returncode == 2, (var, bad, p.returncode, p.stderr)
+        assert var.encode() in p.stderr, (var, p.stderr)
+        assert b"probe" not in p.stderr and b"probe" not in p.stdout, "key material leaked on output"
+env = dict(os.environ)
+env.pop("NEP_QDRANT_API_KEY", None)
+p = subprocess.run([nepd_bin, "serve", "--db", os.path.join(tmp_dir, "w4_q.db"), "--qdrant-url", "http://127.0.0.1:1"],
+                   env=env, capture_output=True, timeout=10)
+assert p.returncode == 2, ("qdrant-url without collection", p.returncode, p.stderr)
+p = subprocess.run([nepd_bin, "serve", "--db", os.path.join(tmp_dir, "w4_q.db"), "--qdrant-url", "http://169.254.169.254",
+                    "--qdrant-collection", "mem"], env=env, capture_output=True, timeout=10)
+assert p.returncode == 2, ("qdrant SSRF", p.returncode, p.stderr)
+p = subprocess.run([nepd_bin, "serve", "--db", os.path.join(tmp_dir, "w4_q.db"), "--recall-embed-deadline-ms", "5"],
+                   env=env, capture_output=True, timeout=10)
+assert p.returncode == 2, ("deadline range", p.returncode, p.stderr)
+print("    PASS: Wave 4 CR/LF key check (3 keys x CR/LF/CRLF -> rc=2, no key echo), qdrant flag validation (rc=2)")
+
+# ---- (a) hung embedder: deadline + circuit breaker ----
+emb_lock = threading.Lock()
+emb_calls = [0]
+emb_mode = ["hang"]
+release = threading.Event()
+
+class EmbHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(ln)
+        with emb_lock:
+            emb_calls[0] += 1
+            mode = emb_mode[0]
+        if mode == "hang":
+            release.wait(30)
+            return
+        body = json.dumps({"embeddings": [V_SHIP]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+emb_port = free_port()
+emb_srv = http.server.ThreadingHTTPServer(("127.0.0.1", emb_port), EmbHandler)
+emb_srv.daemon_threads = True
+threading.Thread(target=emb_srv.serve_forever, daemon=True).start()
+
+db_a = os.path.join(tmp_dir, "w4_a.db")
+seed_db(db_a)
+port_a = free_port()
+log_a = os.path.join(tmp_dir, "nepd_w4_a.log")
+env = dict(os.environ)
+env["NEP_EMBED_API_KEY"] = ""
+proc_a = subprocess.Popen([
+    nepd_bin, "serve", "--db", db_a, "--listen", f"127.0.0.1:{port_a}",
+    "--embed-provider", "ollama", "--embed-url", f"http://127.0.0.1:{emb_port}/api/embed",
+    "--embed-model", "m", "--embed-codec", "f32",
+    "--recall-embed-deadline-ms", "400", "--breaker-cooldown-ms", "1500",
+    "--connect-timeout-ms", "2000", "--http-timeout-ms", "5000",
+], stdout=open(log_a, "wb"), stderr=subprocess.STDOUT, env=env)
+try:
+    wait_health(port_a, proc_a, log_a)
+    N = 168  # 56 concurrent client connections (< MAX_CONNS=64) x 3 requests each
+    lat = []
+    def one(i):
+        t0 = time.perf_counter()
+        st, raw = hreq(port_a, "POST", "/v1/recall", json.dumps({
+            "entity_id": "ent_w4", "query": "shipping express courier", "top_k": 5}), timeout=15)
+        return st, raw, (time.perf_counter() - t0) * 1000.0
+    t_wall = time.perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=56) as ex:
+        res = list(ex.map(one, range(N)))
+    wall_ms = (time.perf_counter() - t_wall) * 1000.0
+    for st, raw, ms in res:
+        assert st == 200, (st, raw)
+        hits = json.loads(raw)["hits"]
+        assert len(hits) >= 1 and hits[0]["fts_rank"] >= 1 and hits[0]["vec_rank"] == 0, hits
+        lat.append(ms)
+    lat.sort()
+    p50, p95, mx = lat[len(lat) // 2], lat[int(len(lat) * 0.95)], lat[-1]
+    with emb_lock:
+        calls_a = emb_calls[0]
+    # 168 requests x 400 ms serial timeout would be ~67 s; the breaker must collapse that
+    assert wall_ms < 4000.0, f"breaker failed to bound recall latency: wall={wall_ms:.0f}ms"
+    assert calls_a <= 8, f"breaker open but embedder still received {calls_a} calls"
+    st, _ = hreq(port_a, "GET", "/health")
+    assert st == 200
+    # While the breaker is open, recall is immediate FTS5
+    t0 = time.perf_counter()
+    st, raw = hreq(port_a, "POST", "/v1/recall", json.dumps({"entity_id": "ent_w4", "query": "shipping express courier", "top_k": 5}))
+    open_ms = (time.perf_counter() - t0) * 1000.0
+    assert st == 200 and open_ms < 150.0, (st, open_ms)
+    print(f"    PASS: Wave 4 hung embedder: {N} parallel recalls all 200 FTS5 fallback, wall={wall_ms:.0f}ms p50={p50:.0f}ms p95={p95:.0f}ms max={mx:.0f}ms, embedder calls={calls_a}, breaker-open recall={open_ms:.1f}ms, /health 200")
+    # Recovery: embedder healthy again, wait out the cooldown, half-open probe succeeds
+    emb_mode[0] = "fast"
+    release.set()
+    time.sleep(1.8)
+    ok_vec = False
+    for _ in range(5):
+        st, raw = hreq(port_a, "POST", "/v1/recall", json.dumps({"entity_id": "ent_w4", "query": "shipping express courier", "top_k": 5}))
+        assert st == 200
+        hits = json.loads(raw)["hits"]
+        if hits and hits[0]["vec_rank"] >= 1:
+            ok_vec = True
+            break
+        time.sleep(0.4)
+    assert ok_vec, "breaker did not close after cooldown + healthy embedder"
+    print("    PASS: Wave 4 breaker half-open probe recovers (vec_rank >= 1 after cooldown)")
+finally:
+    release.set()
+    proc_a.terminate()
+    try:
+        proc_a.wait(timeout=3)
+    except Exception:
+        proc_a.kill()
+
+# ---- (b) Qdrant adapter ----
+
+qd_lock = threading.Lock()
+qd_log = []
+qd_mode = ["ok"]
+qd_state = {"ids": []}
+
+class QdHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a):
+        pass
+    def _serve(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(ln) if ln else b""
+        with qd_lock:
+            qd_log.append({"method": self.command, "path": self.path, "key": self.headers.get("api-key"), "body": body})
+            mode = qd_mode[0]
+        if mode == "down":
+            out = b'{"status":"err"}'
+            self.send_response(503)
+        elif self.path.startswith("/collections/mem_w4/points/search"):
+            out = json.dumps({"result": [{"id": i, "score": s} for i, s in qd_state["ids"]], "status": "ok"}).encode()
+            self.send_response(200)
+        else:
+            out = b'{"result":{"status":"completed"},"status":"ok"}'
+            self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+    do_POST = _serve
+    do_PUT = _serve
+
+qd_port = free_port()
+qd_srv = http.server.ThreadingHTTPServer(("127.0.0.1", qd_port), QdHandler)
+qd_srv.daemon_threads = True
+threading.Thread(target=qd_srv.serve_forever, daemon=True).start()
+
+emb_mode[0] = "fast"
+db_b = os.path.join(tmp_dir, "w4_b.db")
+seed_db(db_b)
+# Qdrant prefers the 4th memory (shipping fee waived) even though cosine of its blob is low
+target_mem = 4
+qd_state["ids"] = [(point_id("", target_mem), 0.97)]
+port_b = free_port()
+log_b = os.path.join(tmp_dir, "nepd_w4_b.log")
+env = dict(os.environ)
+env["NEP_EMBED_API_KEY"] = ""
+env["NEP_QDRANT_API_KEY"] = "qd-test-key-123"
+proc_b = subprocess.Popen([
+    nepd_bin, "serve", "--db", db_b, "--listen", f"127.0.0.1:{port_b}",
+    "--embed-provider", "ollama", "--embed-url", f"http://127.0.0.1:{emb_port}/api/embed",
+    "--embed-model", "m", "--embed-codec", "f32",
+    "--qdrant-url", f"http://127.0.0.1:{qd_port}", "--qdrant-collection", "mem_w4",
+    "--qdrant-timeout-ms", "500",
+], stdout=open(log_b, "wb"), stderr=subprocess.STDOUT, env=env)
+try:
+    wait_health(port_b, proc_b, log_b)
+    st, raw = hreq(port_b, "POST", "/v1/recall", json.dumps({"entity_id": "ent_w4", "query": "shipping express courier", "top_k": 5}))
+    assert st == 200, (st, raw)
+    hits = json.loads(raw)["hits"]
+    with qd_lock:
+        searches = [e for e in qd_log if e["method"] == "POST" and e["path"].startswith("/collections/mem_w4/points/search")]
+    assert len(searches) == 1, qd_log
+    s = searches[0]
+    assert s["key"] == "qd-test-key-123", "api-key header missing"
+    sb = json.loads(s["body"])
+    sbs = json.dumps(sb)
+    assert len(sb["vector"]) == 8, sb
+    assert "ent_w4" in sbs and "is_active" in sbs and "true" in sbs, sb
+    vec_hits = [h for h in hits if h["vec_rank"] >= 1]
+    assert len(vec_hits) == 1 and "shipping fee waived" in vec_hits[0]["fact_text"], hits
+    assert abs(vec_hits[0]["cosine_sim"] - 0.97) < 0.01, vec_hits[0]
+    print("    PASS: Wave 4 Qdrant recall (api-key header, entity/is_active filter, vec candidates come from Qdrant ids, SQLite stays source of truth)")
+    # Qdrant down -> local fallback (cosine scan on SQLite) still returns vector hits
+    with qd_lock:
+        qd_mode[0] = "down"
+    for _ in range(3):
+        st, raw = hreq(port_b, "POST", "/v1/recall", json.dumps({"entity_id": "ent_w4", "query": "shipping express courier", "top_k": 5}))
+        assert st == 200, (st, raw)
+        hits = json.loads(raw)["hits"]
+        assert len(hits) >= 1 and any(h["vec_rank"] >= 1 and "courier" in h["fact_text"] for h in hits), hits
+    st, _ = hreq(port_b, "GET", "/health")
+    assert st == 200
+    with qd_lock:
+        n_search_down = len([e for e in qd_log if e["method"] == "POST" and "points/search" in e["path"]])
+    assert n_search_down < 1 + 3, f"Qdrant breaker did not stop hammering a failing backend ({n_search_down} searches)"
+    print(f"    PASS: Wave 4 Qdrant outage falls back to local SQLite vectors (200, vec hits kept), backend searches={n_search_down - 1} during outage")
+    # Best-effort mirror: invalidate -> is_active=false payload write
+    with qd_lock:
+        qd_mode[0] = "ok"
+        qd_log.clear()
+    time.sleep(0.1)
+    st, raw = hreq(port_b, "POST", "/v1/invalidate", json.dumps({"entity_id": "ent_w4", "memory_id": 1}))
+    assert st == 200, (st, raw)
+    deadline = time.time() + 3.0
+    deact = None
+    while time.time() < deadline and deact is None:
+        with qd_lock:
+            for e in qd_log:
+                if "points/payload" in e["path"]:
+                    deact = e
+        time.sleep(0.05)
+    assert deact is not None, qd_log
+    assert deact["key"] == "qd-test-key-123"
+    db_ = json.loads(deact["body"])
+    dbs = json.dumps(db_)
+    assert "is_active" in dbs and "false" in dbs and str(point_id("", 1)) in dbs, db_
+    print("    PASS: Wave 4 invalidate mirrors is_active=false to Qdrant (best-effort, api-key header, never blocks the writer)")
+    # Best-effort mirror: extractor writes -> upsert (PUT /points) with entity/is_active payload and 8-dim vector
+    with qd_lock:
+        qd_log.clear()
+    st, raw = hreq(port_b, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_w4",
+        "facts": [{"action": "ADD", "tier": "preference", "fact_text": "Customer wants gift wrapping on courier parcels"}]}))
+    assert st == 202, (st, raw)
+    new_mid = json.loads(raw)["memory_ids"][0]
+    st, _ = hreq(port_b, "POST", "/v1/flush", "{}")
+    assert st == 200
+    deadline = time.time() + 4.0
+    ups = None
+    while time.time() < deadline and ups is None:
+        with qd_lock:
+            for e in qd_log:
+                if e["method"] == "PUT" and e["path"].startswith("/collections/mem_w4/points"):
+                    ups = e
+        time.sleep(0.05)
+    assert ups is not None, qd_log
+    assert ups["key"] == "qd-test-key-123" and "wait=true" in ups["path"], ups
+    ub = json.loads(ups["body"])
+    pt = ub["points"][0]
+    assert len(pt["vector"]) == 8 and pt["payload"]["entity_id"] == "ent_w4" and pt["payload"]["is_active"] is True, ub
+    assert pt["id"] == point_id("", new_mid), (pt["id"], point_id("", new_mid))
+    print("    PASS: Wave 4 write path mirrors new memory to Qdrant (PUT upsert, id scheme, payload entity_id/is_active, best-effort)")
+finally:
+    proc_b.terminate()
+    try:
+        proc_b.wait(timeout=3)
+    except Exception:
+        proc_b.kill()
+    emb_srv.shutdown()
+    qd_srv.shutdown()
+print("    PASS: Wave 4 QDRANT/BREAKER suite")
+PYEOF
+
+echo "==> [8/8] All NEP Waves 1–4 E2E integration, concurrency stress, security, TLS, multi-tenant LRU, circuit breaker, Qdrant adapter, and benchmark checks PASSED!"

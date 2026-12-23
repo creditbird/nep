@@ -24,7 +24,7 @@ NEP separates memory into three tiers with strict capability isolation (`cap NON
      with tiered decay rates (`core: 0.0`, `preference: 0.005`, `episodic: 0.02`, `working: 0.15`).
 4. **Memory Safety Guardrails (`src/core/guardrails.rul`, `cap NONE`)**: Deterministic PII/secret filter (including Luhn card validation and API key prefixes) and XML data-only framing to mitigate indirect prompt injection.
 
-## HTTP API & CLI (Waves 1–3)
+## HTTP API & CLI (Waves 1–4)
 
 | Method / Command | Description |
 | :--- | :--- |
@@ -42,6 +42,26 @@ NEP separates memory into three tiers with strict capability isolation (`cap NON
 - **Sliding-Window Debounce Queue (`src/server/debounce.rul`)**: Two-stage background pipeline (`stdlib/slab.rul`, 64 active sessions × 16 KiB) flushing per `(tenant_id, entity_id, session_id)` on 30 s silence (`--debounce-ms` / `NEP_DEBOUNCE_MS`), 6 messages (`--debounce-max-msgs` / `NEP_DEBOUNCE_MAX_MSGS`), `"session_end": true`, or `POST /v1/flush`, keeping `POST /v1/ingest` under 2 ms.
 - **1-Call 3-in-1 LLM Extractor & HTTP/TLS Embedder (`src/server/extractor.rul`, `src/core/extract_codec.rul`)**: Pure Rul over `stdlib/http_client.rul` + `stdlib/tls.rul` (OpenSSL 3 Memory BIOs) + `stdlib/json_tape.rul`. Supports OpenAI-compatible & Gemini structured JSON extraction (`ADD`/`SUPERSEDE` facts + `edges` + `updated_entity_summary`) and Ollama / OpenAI / Gemini embeddings (`--embed-codec f32|sq8|f64`). Every LLM-produced fact, edge, and summary passes `guardrails.rul` before atomic SQLite commit; API keys and TX buffers are zeroized immediately after send; SSRF + DNS rebinding guards block cloud metadata (`169.254.0.0/16`, `0.0.0.0/8`, `fe80::/10`, `::`) fail-closed with hard connect/read timeouts.
 - **Multi-Tenant SQLite WAL Pool (`src/server/tenant_pool.rul`)**: Pass `--data-dir <dir>` (`NEP_DATA_DIR`) and route tenants via `X-Tenant-Id` header or JSON `tenant_id` (`^[A-Za-z0-9_-]{1,64}$`, path-traversal `400` and symlink `.db`/`-wal`/`-shm` `403` defense) with bounded LRU eviction (`--tenant-pool-size 1..16`, 0 FD leak). Single-file `--db <path>` remains 100% backward-compatible.
+
+### Wave 4 Features: Embedder Circuit Breaker & Optional Qdrant Adapter
+
+- **Per-request embed deadline (`--recall-embed-deadline-ms`, default `800`, range `50..60000`)**: The dedicated recall-embedder worker clamps its connect/read timeouts to this deadline. When the embedder does not answer in time, `POST /v1/recall` degrades to FTS5 (`vec_rank = 0`) instead of waiting for the global HTTP timeout.
+- **Circuit breaker (`--breaker-cooldown-ms`, default `30000`, range `1000..3600000`)**: The first embed failure or timeout opens the breaker. While it is open, recall skips the embedder entirely and answers from FTS5 immediately, so a hung embedder can neither stall the single embed worker nor exhaust the 64 connection slots. After the cooldown one half-open probe is allowed; success closes the breaker, failure re-opens it with exponential backoff (`cooldown << min(failures - 1, 3)`, capped at 8x). `GET /health` is unaffected.
+- **CR/LF key validation**: `NEP_LLM_API_KEY`, `NEP_EMBED_API_KEY` and `NEP_QDRANT_API_KEY` are checked at startup. A value containing `\r` or `\n` aborts with exit code `2` and a message that names only the variable, never its value.
+- **Optional Qdrant REST adapter** (disabled unless both flags are set; implemented on the same `http_client` + `tls` + `json_tape` stack with SSRF guard and key zeroization):
+
+| Flag / env | Meaning |
+| :--- | :--- |
+| `--qdrant-url` / `NEP_QDRANT_URL` | Qdrant REST base URL (`http://` or `https://`; SSRF guard applies). |
+| `--qdrant-collection` / `NEP_QDRANT_COLLECTION` | Collection name (`[A-Za-z0-9_-]`); required together with the URL, otherwise exit code `2`. |
+| `NEP_QDRANT_API_KEY` | Sent as the `api-key` header; never logged. |
+| `--qdrant-timeout-ms` | Per-call timeout for Qdrant requests (default `2000`, range `50..30000`). |
+
+  - **Recall**: after a successful query embedding, `POST /collections/{collection}/points/search` is issued with a filter on `entity_id`, `is_active = true` (and `tenant_id` in multi-tenant mode). The returned memory ids become the vector candidates and their Qdrant scores are used as the cosine signal, then merged with FTS5 by the usual RRF. SQLite remains the source of truth for text, validity windows and scoring.
+  - **Fallback**: a Qdrant error, timeout or non-2xx response falls back to the local SQLite cosine scan for that request; Qdrant has its own circuit breaker (same cooldown) so a dead backend is not hammered.
+  - **Write path** (best-effort, after the SQLite commit, never blocks or fails the writer): new embedded memories are upserted with `PUT /collections/{collection}/points?wait=true`, and `POST /v1/invalidate` sets `is_active = false` through `POST /collections/{collection}/points/payload?wait=true`.
+  - **Point id**: `((fnv1a32(tenant_id) & 0x7FFFFFFF) << 32) | memory_id`, which keeps ids unique across tenants (an empty tenant hashes the empty string).
+  - **Limitations**: only memories written after the adapter is enabled are mirrored (no backfill), and facts created by the LLM extraction path are not mirrored yet; while Qdrant answers, only mirrored memories are vector candidates (other memories stay reachable via FTS5). Create the collection beforehand with a vector size equal to the embedding dimension and cosine distance.
 
 ## Prerequisites
 
