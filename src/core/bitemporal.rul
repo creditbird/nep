@@ -49,6 +49,7 @@ const STMT_UPD_FB = 9
 const STMT_INV_MEM = 10
 const STMT_BUMP_ACCESS = 11
 const STMT_CHECK_WINDOW = 12
+const STMT_UPD_EMB = 13
 
 # 1 exported region (exact frozen ABI)
 export region nep.bt_buf 0
@@ -92,7 +93,7 @@ import func time_iso::format_sec 23
 import func time_iso::parse 24
 import func time_iso::parsed_sec 25
 
-# Exported functions (40..47)
+# Exported functions (40..48)
 export func nep_bitemp::init 40
 export func nep_bitemp::open_db 41
 export func nep_bitemp::close_db 42
@@ -101,6 +102,7 @@ export func nep_bitemp::exec_ingest 44
 export func nep_bitemp::exec_feedback 45
 export func nep_bitemp::exec_invalidate 46
 export func nep_bitemp::exec_bump_access 47
+export func nep_bitemp::exec_update_embedding 48
 
 data seg 0 {
   SQL_PRAGMAS = "PRAGMA temp_store=MEMORY;PRAGMA mmap_size=268435456;PRAGMA cache_size=-64000;"
@@ -123,6 +125,7 @@ data seg 0 {
   Q_INV_MEM = "UPDATE memories SET valid_until=?1 WHERE id=?2 AND entity_id=?3 AND valid_until IS NULL"
   Q_BUMP_ACCESS = "UPDATE memories SET access_count=access_count+1,last_accessed_at=?1 WHERE id=?2 AND entity_id=?3"
   Q_CHECK_WINDOW = "SELECT CASE WHEN unixepoch(valid_from) IS NOT NULL AND unixepoch(?1) < unixepoch(valid_from) THEN -1 ELSE 1 END FROM memories WHERE id=?2 AND entity_id=?3 AND valid_until IS NULL"
+  Q_UPD_EMB = "UPDATE memories SET embedding=?1, embedding_model=?2 WHERE id=?3 AND entity_id=?4"
   ISO_MIDNIGHT_SUFFIX = "T00:00:00Z"
   DEF_SESSION = "default"
   DEF_SOURCE = "chat"
@@ -189,7 +192,7 @@ proof auto rule=func_sig target=37 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=38 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=39 lo=2 hi=i64,i64 witness=i64
 
-# Exported function signatures (40..47)
+# Exported function signatures (40..48)
 proof auto rule=func_sig target=nep_bitemp::init lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep_bitemp::open_db lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_bitemp::close_db lo=0 hi=0 witness=i64
@@ -198,6 +201,7 @@ proof auto rule=func_sig target=nep_bitemp::exec_ingest lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_bitemp::exec_feedback lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_bitemp::exec_invalidate lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_bitemp::exec_bump_access lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_bitemp::exec_update_embedding lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=4 pre=owned post=owned
@@ -252,6 +256,7 @@ func_region_effect func=nep_bitemp::exec_ingest slots=0..=9 pre=owned post=owned
 func_region_effect func=nep_bitemp::exec_feedback slots=0..=4 pre=owned post=owned
 func_region_effect func=nep_bitemp::exec_invalidate slots=0..=4,7..=9 pre=owned post=owned
 func_region_effect func=nep_bitemp::exec_bump_access slots=0..=4 pre=owned post=owned
+func_region_effect func=nep_bitemp::exec_update_embedding slots=0..=4 pre=owned post=owned
 
 # ============================================================================
 # Local Helpers (26..39)
@@ -748,6 +753,12 @@ If $f41_np11
   Return %rc
 End
 %rc = Call 33(Q_CHECK_WINDOW.off, Q_CHECK_WINDOW.len, STMT_CHECK_WINDOW)
+$f41_p12 = CmpEq %rc 0
+$f41_np12 = MaskNot $f41_p12
+If $f41_np12
+  Return %rc
+End
+%rc = Call 33(Q_UPD_EMB.off, Q_UPD_EMB.len, STMT_UPD_EMB)
 End %rc
 
 # Func 42: nep_bitemp::close_db() -> rc
@@ -2116,7 +2127,7 @@ Call 31(200, ERR_OK, 32)
 End 0
 
 # Func 47: nep_bitemp::exec_bump_access(pkt_len) -> 0 on success | -http_status on error
-$fn_bump = Func nep_bitemp::exec_bump_access
+Func nep_bitemp::exec_bump_access
 local %pkt_len = 0
 local %pos = 1
 local %now_sec = 2
@@ -2231,4 +2242,132 @@ Call 30(BT_PAY_OFF, %bumped)
 Call 31(200, ERR_OK, 8)
 End 0
 
-output $fn_bump
+# Func 48: nep_bitemp::exec_update_embedding(pkt_len) -> 0 on success | -http_status on error
+# Payload in nep.bt_buf[0..pkt_len):
+#   memory_id(i64 LE) | ent_len(u16 LE) + ent_bytes | emb_len(u32 LE) + emb_blob | model_len(u16 LE) + model_bytes
+$fn_upd_emb = Func nep_bitemp::exec_update_embedding
+local %pkt_len = 0
+local %pos = 1
+local %mid = 2
+local %ent_off = 3
+local %ent_len = 4
+local %emb_off = 5
+local %emb_len = 6
+local %mod_off = 7
+local %mod_len = 8
+local %rc = 9
+local %ch = 10
+
+$f48_p0 = CmpLt %pkt_len 18
+$f48_p1 = CmpGt %pkt_len BT_IN_MAX
+$f48_pbad = MaskOr $f48_p0 $f48_p1
+If $f48_pbad
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+
+%mid = Call 28(0)
+$f48_mbad = CmpLt %mid 1
+If $f48_mbad
+  Call 31(400, ERR_MEM_ID, 0)
+  Return -400
+End
+
+%ent_len = Call 26(8)
+%ent_off = 10
+$f48_el0 = CmpLt %ent_len 1
+$f48_el1 = CmpGt %ent_len 256
+%pos = Add 10 %ent_len
+$f48_en = Add %pos 4
+$f48_eo = CmpGt $f48_en %pkt_len
+$f48_eb0 = MaskOr $f48_el0 $f48_el1
+$f48_ebad = MaskOr $f48_eb0 $f48_eo
+If $f48_ebad
+  Call 31(400, ERR_MEM_ID, 0)
+  Return -400
+End
+
+%emb_len = Call 27(%pos)
+%pos = Add %pos 4
+%emb_off = %pos
+$f48_bl0 = CmpLt %emb_len 1
+$f48_bl1 = CmpGt %emb_len BT_IN_MAX
+$f48_bb0 = MaskOr $f48_bl0 $f48_bl1
+If $f48_bb0
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+$f48_be = Add %pos %emb_len
+$f48_bn = Add $f48_be 2
+$f48_bo = CmpGt $f48_bn %pkt_len
+If $f48_bo
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+$f48_tagb = RegionLoad u8x1 0 %emb_off
+$f48_tag = Cast $f48_tagb
+$f48_tbad = CmpGt $f48_tag 3
+If $f48_tbad
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+%pos = $f48_be
+
+%mod_len = Call 26(%pos)
+%pos = Add %pos 2
+%mod_off = %pos
+$f48_ml1 = CmpGt %mod_len 128
+$f48_me = Add %pos %mod_len
+$f48_mo = CmpGt $f48_me %pkt_len
+$f48_mb = MaskOr $f48_ml1 $f48_mo
+If $f48_mb
+  Call 31(400, ERR_FACTS, 0)
+  Return -400
+End
+
+%rc = Call 32(SQL_BEGIN.off, SQL_BEGIN.len)
+$f48_bok = CmpEq %rc 0
+$f48_bbad = MaskNot $f48_bok
+If $f48_bbad
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+Call sqlitx::reset(STMT_UPD_EMB)
+Call sqlitx::clear_bindings(STMT_UPD_EMB)
+Call 35(STMT_UPD_EMB, 1, %emb_off, %emb_len)
+$f48_hasm = CmpGt %mod_len 0
+If $f48_hasm
+  Call 34(STMT_UPD_EMB, 2, %mod_off, %mod_len)
+Else
+  Call sqlitx::bind_null(STMT_UPD_EMB, 2)
+End
+Call sqlitx::bind_int64(STMT_UPD_EMB, 3, %mid)
+Call 34(STMT_UPD_EMB, 4, %ent_off, %ent_len)
+
+%rc = Call sqlitx::step(STMT_UPD_EMB)
+Call sqlitx::reset(STMT_UPD_EMB)
+$f48_sok = CmpEq %rc SQLITE_DONE
+$f48_sbad = MaskNot $f48_sok
+If $f48_sbad
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+%ch = Call sqlitx::changes()
+
+%rc = Call 32(SQL_COMMIT.off, SQL_COMMIT.len)
+$f48_cmok = CmpEq %rc 0
+$f48_cmbad = MaskNot $f48_cmok
+If $f48_cmbad
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
+Call 30(BT_PAY_OFF, %ch)
+Call 31(200, ERR_OK, 8)
+End 0
+
+output $fn_upd_emb

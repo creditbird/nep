@@ -1,0 +1,1486 @@
+# NEP Wave 3: Multi-Tenant SQLite Connection Pool with LRU Eviction & Symlink Defense
+# Capability: cap FS_READ|FS_WRITE|CLOCK|FFI|DIVERGE (2 new regions: nep.tp_meta, nep.tp_buf)
+#
+# nep.tp_buf layout (slot 1, u8:plain, 16384 B):
+#   [0..4096)      : data_dir input & canonicalized path
+#   [4096..8192)   : single_db path
+#   [8192..9216)   : 16 * 64 B tenant_id table
+#   [9216..13312)  : full DB path builder <data_dir>/<tenant_id>.db + NUL (also -wal, -shm, realpath target)
+#   [13312..13376) : incoming tenant_id input buffer (max 64 B; caller writes here before select_*)
+#   [13376..16384) : stat / errno / scratch
+#
+# nep.tp_meta layout (slot 0, i64:plain, 4096 i64s):
+#   [0] = mode (0=single-db, 1=data-dir)
+#   [1] = role (0=reader, 1=writer)
+#   [2] = active_slot (-1 or 0..15)
+#   [3] = lru_tick
+#   [4] = data_dir_len
+#   [5] = single_db_len
+#   [6] = open_count
+#   [7] = evict_count
+#   [8] = max_pool_size (1..=16, default 16)
+#   Slot s in 0..16, base = 64 + s * 72:
+#     [base+0]       = in_use (0 or 1)
+#     [base+1]       = last_tick
+#     [base+2]       = tid_len
+#     [base+8..+72)  = saved sqlitx.handles[0..64]
+
+cap FS_READ|FS_WRITE|CLOCK|FFI|DIVERGE
+default fg=1 pol=simd
+
+const TP_META_CAP = 4096
+const TP_BUF_CAP = 16384
+const PATH_MAX = 4096
+const MAX_POOL_SLOTS = 16
+const SLOT_META_BASE = 64
+const SLOT_META_STRIDE = 72
+const SLOT_HANDLES_OFF = 8
+const SQLITX_HANDLES_LEN = 64
+
+const META_MODE = 0
+const META_ROLE = 1
+const META_ACTIVE = 2
+const META_TICK = 3
+const META_DIR_LEN = 4
+const META_SINGLE_LEN = 5
+const META_OPEN_CNT = 6
+const META_EVICT_CNT = 7
+const META_MAX_POOL = 8
+
+const OFF_DATA_DIR = 0
+const OFF_SINGLE_DB = 4096
+const OFF_TID_TABLE = 8192
+const OFF_FULL_PATH = 9216
+const OFF_IN_TID = 13312
+const OFF_STAT_BUF = 13376
+const OFF_STAT_MODE = 13400
+const OFF_ERRNO_BUF = 13520
+
+# Linux x86_64 glibc constants
+const AT_FDCWD = -100
+const AT_SYMLINK_NOFOLLOW = 256
+const O_RDONLY = 0
+const O_NOFOLLOW = 131072
+const O_CLOEXEC = 524288
+const OPEN_NOFOLLOW_FLAGS = 655360
+const MKDIR_MODE = 488
+const ENOENT = 2
+const ELOOP = 40
+const STAT_SIZE = 144
+const S_IFMT = 61440
+const S_IFDIR = 16384
+const S_IFREG = 32768
+const S_IFLNK = 40960
+
+# 2 exported regions owned by this module
+export region nep.tp_meta 0
+export region nep.tp_buf 1
+
+# 7 imported regions (exact frozen ABI)
+import region nep.scratch_a 2
+import region nep.hit_text 3
+import region nep.bt_buf 4
+import region sqlitx.handles 5
+import region sqlitx.sql 6
+import region sqlitx.buf 7
+import region sqlitx.null 8
+
+# Imported functions (0..3)
+import func nep_codec::validate_tenant_id 0
+import func sqlitx::close 1
+import func nep_repo::open_db 2
+import func nep_bitemp::open_db 3
+
+# Exported functions (16..23)
+export func tenant_pool::init 16
+export func tenant_pool::configure_single 17
+export func tenant_pool::configure_dir 18
+export func tenant_pool::select_reader 19
+export func tenant_pool::select_writer 20
+export func tenant_pool::close_all 21
+export func tenant_pool::stats_open 22
+export func tenant_pool::stats_evictions 23
+
+# libc FFI imports (worker_safe=true)
+ffi 0 lib="libc.so.6" sym="mkdir" params=ptr_nul,i64 ret=i64 worker_safe=true
+ffi 1 lib="libc.so.6" sym="realpath" params=ptr_nul,ptr_mut ret=i64 worker_safe=true
+ffi 2 lib="libc.so.6" sym="openat" params=i64,ptr_nul,i64,i64 ret=i64 worker_safe=true
+ffi 3 lib="libc.so.6" sym="close" params=i64 ret=i64 worker_safe=true
+ffi 4 lib="libc.so.6" sym="fstatat" params=i64,ptr_nul,ptr_mut,i64 ret=i64 worker_safe=true
+ffi 5 lib="libc.so.6" sym="__errno_location" params=none ret=i64 worker_safe=true
+ffi 6 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
+
+data seg 0 {
+  DEF_TENANT = "default"
+  EXT_DB = ".db"
+  EXT_WAL = "-wal"
+  EXT_SHM = "-shm"
+}
+
+# Region declarations (2 exported + 7 imported, all Plain lo=0)
+proof auto rule=region_decl target=0 lo=0 hi=TP_META_CAP witness=i64:plain
+proof auto rule=region_decl target=1 lo=0 hi=TP_BUF_CAP witness=u8:plain
+proof auto rule=region_decl target=2 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=3 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=5 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=6 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=7 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=8 lo=0 hi=16 witness=u8:plain
+
+# Imported function signatures (0..3)
+proof auto rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=2 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=3 lo=1 hi=i64 witness=i64
+
+# Local helper signatures (4..15)
+proof auto rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=5 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=6 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=7 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=8 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=9 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=10 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=11 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=12 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=13 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=14 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=15 lo=2 hi=i64,i64 witness=i64
+
+# Exported function signatures (16..23)
+proof auto rule=func_sig target=tenant_pool::init lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=tenant_pool::configure_single lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=tenant_pool::configure_dir lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=tenant_pool::select_reader lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=tenant_pool::select_writer lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=tenant_pool::close_all lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=tenant_pool::stats_open lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=tenant_pool::stats_evictions lo=0 hi=0 witness=i64
+
+# Imported function region effects (exact match with exporters)
+func_region_effect func=0 slot=2 pre=owned post=owned
+func_region_effect func=1 slot=5 pre=owned post=owned
+func_region_effect func=2 slots=3,5..=8 pre=owned post=owned
+func_region_effect func=3 slots=4..=8 pre=owned post=owned
+
+# Local helper region effects (4..15)
+func_region_effect func=4 slot=1 pre=owned post=owned
+func_region_effect func=5 slot=1 pre=owned post=owned
+func_region_effect func=6 slots=0,5 pre=owned post=owned
+func_region_effect func=7 slots=0,5 pre=owned post=owned
+func_region_effect func=8 slot=5 pre=owned post=owned
+func_region_effect func=9 slot=0 pre=owned post=owned
+func_region_effect func=10 slots=1,2 pre=owned post=owned
+func_region_effect func=11 slots=0,1 pre=owned post=owned
+func_region_effect func=12 slots=0,5 pre=owned post=owned
+func_region_effect func=13 slots=1,2 pre=owned post=owned
+func_region_effect func=14 slots=0..=2 pre=owned post=owned
+func_region_effect func=15 slots=0,1 pre=owned post=owned
+
+# Exported function region effects (exact frozen ABI)
+func_region_effect func=tenant_pool::init slots=0,1 pre=owned post=owned
+func_region_effect func=tenant_pool::configure_single slots=0,1 pre=owned post=owned
+func_region_effect func=tenant_pool::configure_dir slots=0..=2 pre=owned post=owned
+func_region_effect func=tenant_pool::select_reader slots=0..=3,5..=8 pre=owned post=owned
+func_region_effect func=tenant_pool::select_writer slots=0..=2,4..=8 pre=owned post=owned
+func_region_effect func=tenant_pool::close_all slots=0,5 pre=owned post=owned
+func_region_effect func=tenant_pool::stats_open slot=0 pre=owned post=owned
+func_region_effect func=tenant_pool::stats_evictions slot=0 pre=owned post=owned
+
+# ============================================================================
+# Local Helpers (4..15)
+# ============================================================================
+
+# Func 4: load_u32_buf(off) -> i64 (u32 LE from nep.tp_buf)
+Func 4
+local %off = 0
+$h4_p1 = Add %off 1
+$h4_p2 = Add %off 2
+$h4_p3 = Add %off 3
+$h4_b0 = RegionLoad u8x1 1 %off
+$h4_b1 = RegionLoad u8x1 1 $h4_p1
+$h4_b2 = RegionLoad u8x1 1 $h4_p2
+$h4_b3 = RegionLoad u8x1 1 $h4_p3
+$h4_v0 = Cast $h4_b0
+$h4_v1 = Cast $h4_b1
+$h4_v2 = Cast $h4_b2
+$h4_v3 = Cast $h4_b3
+$h4_s1 = Shl $h4_v1 8
+$h4_s2 = Shl $h4_v2 16
+$h4_s3 = Shl $h4_v3 24
+$h4_a = BitOr $h4_v0 $h4_s1
+$h4_b = BitOr $h4_s2 $h4_s3
+$h4_r = BitOr $h4_a $h4_b
+End $h4_r
+
+# Func 5: read_errno() -> errno (i32 as i64) or -1
+Func 5
+local %ptr = 0
+local %err = 1
+%ptr = FfiCall i64x1 a=5 b=none c=none d=none
+$h5_z = CmpEq %ptr 0
+If $h5_z
+  Return -1
+End
+$h5_off = ConstI64 OFF_ERRNO_BUF
+$h5_len = ConstI64 4
+$h5_dst = FfiBuf i64x1 a=1 b=ptr_mut c=$h5_off d=$h5_len
+$h5_src = LocalGet 0
+FfiCall i64x1 a=6 b=$h5_dst c=$h5_src d=$h5_len
+%err = Call 4(OFF_ERRNO_BUF)
+End %err
+
+# Func 6: save_handles(slot) -> 0
+Func 6
+local %slot = 0
+local %base = 1
+local %i = 2
+$h6_sm = Mul %slot SLOT_META_STRIDE
+$h6_sb = Add SLOT_META_BASE $h6_sm
+%base = Add $h6_sb SLOT_HANDLES_OFF
+%i = 0
+Block
+  Loop
+    $h6_lt = CmpLt %i SQLITX_HANDLES_LEN
+    $h6_dn = MaskNot $h6_lt
+    BrIf $h6_dn 1
+    $h6_v = RegionLoad i64x1 5 %i
+    $h6_dp = Add %base %i
+    RegionStore i64x1 0 $h6_dp $h6_v
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 7: load_handles(slot) -> 0
+Func 7
+local %slot = 0
+local %base = 1
+local %i = 2
+$h7_sm = Mul %slot SLOT_META_STRIDE
+$h7_sb = Add SLOT_META_BASE $h7_sm
+%base = Add $h7_sb SLOT_HANDLES_OFF
+%i = 0
+Block
+  Loop
+    $h7_lt = CmpLt %i SQLITX_HANDLES_LEN
+    $h7_dn = MaskNot $h7_lt
+    BrIf $h7_dn 1
+    $h7_sp = Add %base %i
+    $h7_v = RegionLoad i64x1 0 $h7_sp
+    RegionStore i64x1 5 %i $h7_v
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 8: zero_handles() -> 0
+Func 8
+local %i = 0
+%i = 0
+Block
+  Loop
+    $h8_lt = CmpLt %i SQLITX_HANDLES_LEN
+    $h8_dn = MaskNot $h8_lt
+    BrIf $h8_dn 1
+    RegionStore i64x1 5 %i 0
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 9: clear_slot(slot) -> 0
+Func 9
+local %slot = 0
+local %base = 1
+local %i = 2
+$h9_sm = Mul %slot SLOT_META_STRIDE
+%base = Add SLOT_META_BASE $h9_sm
+%i = 0
+Block
+  Loop
+    $h9_lt = CmpLt %i SLOT_META_STRIDE
+    $h9_dn = MaskNot $h9_lt
+    BrIf $h9_dn 1
+    $h9_dp = Add %base %i
+    RegionStore i64x1 0 $h9_dp 0
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 10: validate_tid(tid_len) -> 1 if valid, else 0
+# Copies nep.tp_buf[OFF_IN_TID..+tid_len] to nep.scratch_a[0..tid_len] and validates.
+Func 10
+local %tlen = 0
+local %i = 1
+$h10_lo = CmpLt %tlen 1
+$h10_hi = CmpGt %tlen 64
+$h10_bad = MaskOr $h10_lo $h10_hi
+If $h10_bad
+  Return 0
+End
+$h10_cur = RegionLen 2
+$h10_sm = CmpLt $h10_cur 64
+If $h10_sm
+  $h10_d = Sub 64 $h10_cur
+  RegionGrow 2 $h10_d
+End
+%i = 0
+Block
+  Loop
+    $h10_lt = CmpLt %i %tlen
+    $h10_dn = MaskNot $h10_lt
+    BrIf $h10_dn 1
+    $h10_sp = Add OFF_IN_TID %i
+    $h10_b = RegionLoad u8x1 1 $h10_sp
+    RegionStore u8x1 2 %i $h10_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h10_ok = Call nep_codec::validate_tenant_id(0, %tlen)
+End $h10_ok
+
+# Func 11: find_slot(tid_len) -> slot index (0..max_pool-1) or -1
+Func 11
+local %tlen = 0
+local %maxp = 1
+local %s = 2
+local %base = 3
+local %in_use = 4
+local %slen = 5
+local %i = 6
+local %eq = 7
+
+%maxp = RegionLoad i64x1 0 META_MAX_POOL
+%s = 0
+Block
+  Loop
+    $h11_lt = CmpLt %s %maxp
+    $h11_dn = MaskNot $h11_lt
+    BrIf $h11_dn 1
+
+    $h11_sm = Mul %s SLOT_META_STRIDE
+    %base = Add SLOT_META_BASE $h11_sm
+    %in_use = RegionLoad i64x1 0 %base
+    $h11_live = CmpEq %in_use 1
+    If $h11_live
+      $h11_lp = Add %base 2
+      %slen = RegionLoad i64x1 0 $h11_lp
+      $h11_leq = CmpEq %slen %tlen
+      If $h11_leq
+        %eq = 1
+        %i = 0
+        $h11_tbase0 = Mul %s 64
+        $h11_tbase = Add OFF_TID_TABLE $h11_tbase0
+        Block
+          Loop
+            $h11_lt2 = CmpLt %i %tlen
+            $h11_dn2 = MaskNot $h11_lt2
+            BrIf $h11_dn2 1
+            $h11_p0 = Add $h11_tbase %i
+            $h11_p1 = Add OFF_IN_TID %i
+            $h11_b0 = RegionLoad u8x1 1 $h11_p0
+            $h11_b1 = RegionLoad u8x1 1 $h11_p1
+            $h11_c0 = Cast $h11_b0
+            $h11_c1 = Cast $h11_b1
+            $h11_eb = CmpEq $h11_c0 $h11_c1
+            $h11_nb = MaskNot $h11_eb
+            If $h11_nb
+              %eq = 0
+              Br 2
+            End
+            %i = Add %i 1
+            Br 0
+          End
+        End
+        $h11_hit = CmpEq %eq 1
+        If $h11_hit
+          Return %s
+        End
+      End
+    End
+
+    %s = Add %s 1
+    Br 0
+  End
+End
+End -1
+
+# Func 12: alloc_or_evict_slot() -> slot index (0..max_pool-1)
+# Caller must have already saved active_slot handles if active_slot >= 0.
+Func 12
+local %maxp = 0
+local %s = 1
+local %base = 2
+local %in_use = 3
+local %victim = 4
+local %min_tick = 5
+local %tick = 6
+
+%maxp = RegionLoad i64x1 0 META_MAX_POOL
+%s = 0
+Block
+  Loop
+    $h12_lt = CmpLt %s %maxp
+    $h12_dn = MaskNot $h12_lt
+    BrIf $h12_dn 1
+    $h12_sm = Mul %s SLOT_META_STRIDE
+    %base = Add SLOT_META_BASE $h12_sm
+    %in_use = RegionLoad i64x1 0 %base
+    $h12_free = CmpEq %in_use 0
+    If $h12_free
+      Return %s
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+
+# Pool full: select LRU victim with minimum last_tick across 0..max_pool
+%victim = 0
+$h12_t0p = Add SLOT_META_BASE 1
+%min_tick = RegionLoad i64x1 0 $h12_t0p
+%s = 1
+Block
+  Loop
+    $h12_lt2 = CmpLt %s %maxp
+    $h12_dn2 = MaskNot $h12_lt2
+    BrIf $h12_dn2 1
+    $h12_sm2 = Mul %s SLOT_META_STRIDE
+    %base = Add SLOT_META_BASE $h12_sm2
+    $h12_tp = Add %base 1
+    %tick = RegionLoad i64x1 0 $h12_tp
+    $h12_less = CmpLt %tick %min_tick
+    If $h12_less
+      %min_tick = %tick
+      %victim = %s
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+
+# Close victim SQLite connection & finalize all prepared statements
+Call 7(%victim)
+Call sqlitx::close()
+Call 8()
+Call 9(%victim)
+
+$h12_oc = RegionLoad i64x1 0 META_OPEN_CNT
+$h12_oc_pos = CmpGt $h12_oc 0
+If $h12_oc_pos
+  $h12_oc1 = Sub $h12_oc 1
+  RegionStore i64x1 0 META_OPEN_CNT $h12_oc1
+End
+$h12_ec = RegionLoad i64x1 0 META_EVICT_CNT
+$h12_ec1 = Add $h12_ec 1
+RegionStore i64x1 0 META_EVICT_CNT $h12_ec1
+End %victim
+
+# Func 13: check_path_no_symlink(plen, do_open_check) -> 0 (safe) | -403 (symlink/unsafe)
+# Path bytes are in nep.tp_buf[OFF_FULL_PATH..OFF_FULL_PATH+plen).
+Func 13
+local %plen = 0
+local %do_open = 1
+local %i = 2
+local %rc = 3
+local %st_mode = 4
+local %err = 5
+local %fd = 6
+
+$h13_lo = CmpLt %plen 1
+$h13_hi = CmpGt %plen 4094
+$h13_bad = MaskOr $h13_lo $h13_hi
+If $h13_bad
+  Return -403
+End
+
+$h13_cur = RegionLen 2
+$h13_sm = CmpLt $h13_cur PATH_MAX
+If $h13_sm
+  $h13_d = Sub PATH_MAX $h13_cur
+  RegionGrow 2 $h13_d
+End
+
+%i = 0
+Block
+  Loop
+    $h13_lt = CmpLt %i %plen
+    $h13_dn = MaskNot $h13_lt
+    BrIf $h13_dn 1
+    $h13_sp = Add OFF_FULL_PATH %i
+    $h13_b = RegionLoad u8x1 1 $h13_sp
+    $h13_c = Cast $h13_b
+    $h13_is0 = CmpEq $h13_c 0
+    If $h13_is0
+      Return -403
+    End
+    RegionStore u8x1 2 %i $h13_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h13_nul = Cast u8x1 0
+RegionStore u8x1 2 %plen $h13_nul
+
+# fstatat(AT_FDCWD, nep.scratch_a, nep.tp_buf[OFF_STAT_BUF..+144], AT_SYMLINK_NOFOLLOW)
+$h13_atcwd = ConstI64 AT_FDCWD
+$h13_atnf = ConstI64 AT_SYMLINK_NOFOLLOW
+$h13_z0 = ConstI64 0
+$h13_nlen = Add %plen 1
+$h13_soff = ConstI64 OFF_STAT_BUF
+$h13_ssz = ConstI64 STAT_SIZE
+RegionLease u8x1 a=2 b=0
+$h13_pbuf = FfiBuf i64x1 a=2 b=ptr_nul c=$h13_z0 d=$h13_nlen
+$h13_sbuf = FfiBuf i64x1 a=1 b=ptr_mut c=$h13_soff d=$h13_ssz
+CallArg i64x1 proof=1 a=$h13_atnf b=none c=none
+%rc = FfiCall i64x1 a=4 b=$h13_atcwd c=$h13_pbuf d=$h13_sbuf
+RegionEndLease u8x1 a=2 b=0
+
+$h13_ok = CmpEq %rc 0
+If $h13_ok
+  %st_mode = Call 4(OFF_STAT_MODE)
+  $h13_ft = BitAnd %st_mode S_IFMT
+  $h13_reg = CmpEq $h13_ft S_IFREG
+  $h13_notreg = MaskNot $h13_reg
+  If $h13_notreg
+    Return -403
+  End
+
+  # Optional openat(O_RDONLY|O_NOFOLLOW|O_CLOEXEC) defense-in-depth on existing .db
+  $h13_want_o = CmpEq %do_open 1
+  If $h13_want_o
+    $h13_oflags = ConstI64 OPEN_NOFOLLOW_FLAGS
+    $h13_omode = ConstI64 0
+    RegionLease u8x1 a=2 b=0
+    $h13_obuf = FfiBuf i64x1 a=2 b=ptr_nul c=$h13_z0 d=$h13_nlen
+    CallArg i64x1 proof=1 a=$h13_omode b=none c=none
+    %fd = FfiCall i64x1 a=2 b=$h13_atcwd c=$h13_obuf d=$h13_oflags
+    RegionEndLease u8x1 a=2 b=0
+    $h13_fok = CmpLt %fd 0
+    If $h13_fok
+      %err = Call 5()
+      $h13_oeno = CmpEq %err ENOENT
+      $h13_onot = MaskNot $h13_oeno
+      If $h13_onot
+        Return -403
+      End
+    Else
+      $h13_cfd = LocalGet 6
+      FfiCall i64x1 a=3 b=$h13_cfd c=none d=none
+    End
+  End
+  Return 0
+End
+
+%err = Call 5()
+$h13_eno = CmpEq %err ENOENT
+If $h13_eno
+  Return 0
+End
+End -403
+
+# Func 14: build_and_check_db_path(tid_len) -> full_path_len (>0) or -403 / -500
+# Builds <canonical_data_dir>/<tenant_id>.db at nep.tp_buf[OFF_FULL_PATH..] and verifies
+# .db, .db-wal, and .db-shm are never symlinks or non-regular files.
+Func 14
+local %tlen = 0
+local %dlen = 1
+local %pos = 2
+local %i = 3
+local %plen = 4
+local %rc = 5
+
+%dlen = RegionLoad i64x1 0 META_DIR_LEN
+$h14_d0 = CmpLt %dlen 1
+$h14_d1 = CmpGt %dlen 3800
+$h14_dbad = MaskOr $h14_d0 $h14_d1
+If $h14_dbad
+  Return -500
+End
+
+# Copy canonical data_dir
+%pos = 0
+%i = 0
+Block
+  Loop
+    $h14_lt = CmpLt %i %dlen
+    $h14_dn = MaskNot $h14_lt
+    BrIf $h14_dn 1
+    $h14_b = RegionLoad u8x1 1 %i
+    $h14_dp = Add OFF_FULL_PATH %pos
+    RegionStore u8x1 1 $h14_dp $h14_b
+    %pos = Add %pos 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Append '/' unless canonical data_dir ends with '/'
+$h14_lastp = Sub %dlen 1
+$h14_lastb = RegionLoad u8x1 1 $h14_lastp
+$h14_lastc = Cast $h14_lastb
+$h14_issl = CmpEq $h14_lastc 47
+$h14_nosl = MaskNot $h14_issl
+If $h14_nosl
+  $h14_sl = Cast u8x1 47
+  $h14_slp = Add OFF_FULL_PATH %pos
+  RegionStore u8x1 1 $h14_slp $h14_sl
+  %pos = Add %pos 1
+End
+
+# Append tenant_id
+%i = 0
+Block
+  Loop
+    $h14_lt2 = CmpLt %i %tlen
+    $h14_dn2 = MaskNot $h14_lt2
+    BrIf $h14_dn2 1
+    $h14_sp2 = Add OFF_IN_TID %i
+    $h14_b2 = RegionLoad u8x1 1 $h14_sp2
+    $h14_dp2 = Add OFF_FULL_PATH %pos
+    RegionStore u8x1 1 $h14_dp2 $h14_b2
+    %pos = Add %pos 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Append ".db"
+%i = 0
+Block
+  Loop
+    $h14_lt3 = CmpLt %i EXT_DB.len
+    $h14_dn3 = MaskNot $h14_lt3
+    BrIf $h14_dn3 1
+    $h14_sp3 = Add EXT_DB.off %i
+    $h14_b3 = ConstDataLoad u8x1 0 $h14_sp3
+    $h14_dp3 = Add OFF_FULL_PATH %pos
+    RegionStore u8x1 1 $h14_dp3 $h14_b3
+    %pos = Add %pos 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+%plen = %pos
+$h14_nul = Cast u8x1 0
+$h14_np = Add OFF_FULL_PATH %plen
+RegionStore u8x1 1 $h14_np $h14_nul
+
+# Check <path>.db
+%rc = Call 13(%plen, 1)
+$h14_bad1 = CmpLt %rc 0
+If $h14_bad1
+  Return %rc
+End
+
+# Check <path>.db-wal
+%i = 0
+Block
+  Loop
+    $h14_lt4 = CmpLt %i EXT_WAL.len
+    $h14_dn4 = MaskNot $h14_lt4
+    BrIf $h14_dn4 1
+    $h14_sp4 = Add EXT_WAL.off %i
+    $h14_b4 = ConstDataLoad u8x1 0 $h14_sp4
+    $h14_p4 = Add %plen %i
+    $h14_dp4 = Add OFF_FULL_PATH $h14_p4
+    RegionStore u8x1 1 $h14_dp4 $h14_b4
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h14_wlen = Add %plen EXT_WAL.len
+%rc = Call 13($h14_wlen, 0)
+$h14_bad2 = CmpLt %rc 0
+If $h14_bad2
+  RegionStore u8x1 1 $h14_np $h14_nul
+  Return %rc
+End
+
+# Check <path>.db-shm
+%i = 0
+Block
+  Loop
+    $h14_lt5 = CmpLt %i EXT_SHM.len
+    $h14_dn5 = MaskNot $h14_lt5
+    BrIf $h14_dn5 1
+    $h14_sp5 = Add EXT_SHM.off %i
+    $h14_b5 = ConstDataLoad u8x1 0 $h14_sp5
+    $h14_p5 = Add %plen %i
+    $h14_dp5 = Add OFF_FULL_PATH $h14_p5
+    RegionStore u8x1 1 $h14_dp5 $h14_b5
+    %i = Add %i 1
+    Br 0
+  End
+End
+$h14_slen = Add %plen EXT_SHM.len
+%rc = Call 13($h14_slen, 0)
+RegionStore u8x1 1 $h14_np $h14_nul
+$h14_bad3 = CmpLt %rc 0
+If $h14_bad3
+  Return %rc
+End
+
+End %plen
+
+# Func 15: store_slot_meta(slot, tid_len) -> 0
+Func 15
+local %slot = 0
+local %tlen = 1
+local %base = 2
+local %tbase = 3
+local %tick = 4
+local %i = 5
+
+$h15_t0 = Mul %slot 64
+%tbase = Add OFF_TID_TABLE $h15_t0
+%i = 0
+Block
+  Loop
+    $h15_lt = CmpLt %i %tlen
+    $h15_dn = MaskNot $h15_lt
+    BrIf $h15_dn 1
+    $h15_sp = Add OFF_IN_TID %i
+    $h15_dp = Add %tbase %i
+    $h15_b = RegionLoad u8x1 1 $h15_sp
+    RegionStore u8x1 1 $h15_dp $h15_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$h15_old_t = RegionLoad i64x1 0 META_TICK
+%tick = Add $h15_old_t 1
+RegionStore i64x1 0 META_TICK %tick
+
+$h15_sm = Mul %slot SLOT_META_STRIDE
+%base = Add SLOT_META_BASE $h15_sm
+RegionStore i64x1 0 %base 1
+$h15_p1 = Add %base 1
+RegionStore i64x1 0 $h15_p1 %tick
+$h15_p2 = Add %base 2
+RegionStore i64x1 0 $h15_p2 %tlen
+
+RegionStore i64x1 0 META_ACTIVE %slot
+$h15_oc = RegionLoad i64x1 0 META_OPEN_CNT
+$h15_oc1 = Add $h15_oc 1
+RegionStore i64x1 0 META_OPEN_CNT $h15_oc1
+End 0
+
+# ============================================================================
+# Exported Functions (16..23)
+# ============================================================================
+
+# Func 20: tenant_pool::init(role, max_pool) -> 0 | -22
+Func tenant_pool::init
+local %role = 0
+local %maxp = 1
+
+$f20_r0 = CmpEq %role 0
+$f20_r1 = CmpEq %role 1
+$f20_rok = MaskOr $f20_r0 $f20_r1
+$f20_rbad = MaskNot $f20_rok
+If $f20_rbad
+  Return -22
+End
+
+$f20_mp0 = CmpLt %maxp 1
+If $f20_mp0
+  %maxp = MAX_POOL_SLOTS
+End
+$f20_mp1 = CmpGt %maxp MAX_POOL_SLOTS
+If $f20_mp1
+  %maxp = MAX_POOL_SLOTS
+End
+
+RegionNew i64x1 0 TP_META_CAP
+RegionNew u8x1 1 TP_BUF_CAP
+RegionStore i64x1 0 META_MODE 0
+RegionStore i64x1 0 META_ROLE %role
+RegionStore i64x1 0 META_ACTIVE -1
+RegionStore i64x1 0 META_TICK 0
+RegionStore i64x1 0 META_DIR_LEN 0
+RegionStore i64x1 0 META_SINGLE_LEN 0
+RegionStore i64x1 0 META_OPEN_CNT 0
+RegionStore i64x1 0 META_EVICT_CNT 0
+RegionStore i64x1 0 META_MAX_POOL %maxp
+End 0
+
+# Func 21: tenant_pool::configure_single(path_len) -> 0 | -22
+# Caller writes single_db path into nep.tp_buf[4096..4096+path_len).
+Func tenant_pool::configure_single
+local %plen = 0
+local %i = 1
+
+$f21_lo = CmpLt %plen 1
+$f21_hi = CmpGt %plen 3900
+$f21_bad = MaskOr $f21_lo $f21_hi
+If $f21_bad
+  Return -22
+End
+
+%i = 0
+Block
+  Loop
+    $f21_lt = CmpLt %i %plen
+    $f21_dn = MaskNot $f21_lt
+    BrIf $f21_dn 1
+    $f21_p = Add OFF_SINGLE_DB %i
+    $f21_b = RegionLoad u8x1 1 $f21_p
+    $f21_c = Cast $f21_b
+    $f21_is0 = CmpEq $f21_c 0
+    If $f21_is0
+      Return -22
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f21_nul = Cast u8x1 0
+$f21_np = Add OFF_SINGLE_DB %plen
+RegionStore u8x1 1 $f21_np $f21_nul
+RegionStore i64x1 0 META_MODE 0
+RegionStore i64x1 0 META_SINGLE_LEN %plen
+End 0
+
+# Func 22: tenant_pool::configure_dir(dir_len) -> 0 | <0
+# Caller writes data_dir path into nep.tp_buf[0..dir_len).
+Func tenant_pool::configure_dir
+local %dlen = 0
+local %i = 1
+local %ret = 2
+local %rlen = 3
+local %rc = 4
+local %st_mode = 5
+
+$f22_lo = CmpLt %dlen 1
+$f22_hi = CmpGt %dlen 3800
+$f22_bad = MaskOr $f22_lo $f22_hi
+If $f22_bad
+  Return -22
+End
+
+$f22_cur = RegionLen 2
+$f22_sm = CmpLt $f22_cur PATH_MAX
+If $f22_sm
+  $f22_d = Sub PATH_MAX $f22_cur
+  RegionGrow 2 $f22_d
+End
+
+%i = 0
+Block
+  Loop
+    $f22_lt = CmpLt %i %dlen
+    $f22_dn = MaskNot $f22_lt
+    BrIf $f22_dn 1
+    $f22_b = RegionLoad u8x1 1 %i
+    $f22_c = Cast $f22_b
+    $f22_is0 = CmpEq $f22_c 0
+    If $f22_is0
+      Return -22
+    End
+    RegionStore u8x1 2 %i $f22_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f22_nul = Cast u8x1 0
+RegionStore u8x1 2 %dlen $f22_nul
+
+# Best-effort mkdir(path, 0750), ignoring EEXIST (realpath + fstatat verify result)
+$f22_z0 = ConstI64 0
+$f22_nlen = Add %dlen 1
+$f22_mmode = ConstI64 MKDIR_MODE
+RegionLease u8x1 a=2 b=0
+$f22_mp = FfiBuf i64x1 a=2 b=ptr_nul c=$f22_z0 d=$f22_nlen
+FfiCall i64x1 a=0 b=$f22_mp c=$f22_mmode d=none
+RegionEndLease u8x1 a=2 b=0
+
+# Canonicalize via realpath into nep.tp_buf[OFF_FULL_PATH..+4096]
+$f22_foff = ConstI64 OFF_FULL_PATH
+$f22_pmax = ConstI64 PATH_MAX
+RegionLease u8x1 a=2 b=0
+$f22_rin = FfiBuf i64x1 a=2 b=ptr_nul c=$f22_z0 d=$f22_nlen
+$f22_rout = FfiBuf i64x1 a=1 b=ptr_mut c=$f22_foff d=$f22_pmax
+%ret = FfiCall i64x1 a=1 b=$f22_rin c=$f22_rout d=none
+RegionEndLease u8x1 a=2 b=0
+
+$f22_rfail = CmpEq %ret 0
+If $f22_rfail
+  Return -2
+End
+
+# Compute resolved canonical path length
+%rlen = 0
+Block
+  Loop
+    $f22_lt2 = CmpLt %rlen PATH_MAX
+    $f22_dn2 = MaskNot $f22_lt2
+    BrIf $f22_dn2 1
+    $f22_rp = Add OFF_FULL_PATH %rlen
+    $f22_rb = RegionLoad u8x1 1 $f22_rp
+    $f22_rc = Cast $f22_rb
+    $f22_rz = CmpEq $f22_rc 0
+    If $f22_rz
+      Br 2
+    End
+    %rlen = Add %rlen 1
+    Br 0
+  End
+End
+
+$f22_rl0 = CmpLt %rlen 1
+$f22_rl1 = CmpGt %rlen 3800
+$f22_rlb = MaskOr $f22_rl0 $f22_rl1
+If $f22_rlb
+  Return -36
+End
+
+# Copy canonical path to nep.scratch_a[0..rlen+1) and verify via fstatat(AT_SYMLINK_NOFOLLOW) -> S_IFDIR
+%i = 0
+Block
+  Loop
+    $f22_lt3 = CmpLt %i %rlen
+    $f22_dn3 = MaskNot $f22_lt3
+    BrIf $f22_dn3 1
+    $f22_sp3 = Add OFF_FULL_PATH %i
+    $f22_b3 = RegionLoad u8x1 1 $f22_sp3
+    RegionStore u8x1 2 %i $f22_b3
+    %i = Add %i 1
+    Br 0
+  End
+End
+RegionStore u8x1 2 %rlen $f22_nul
+
+$f22_atcwd = ConstI64 AT_FDCWD
+$f22_atnf = ConstI64 AT_SYMLINK_NOFOLLOW
+$f22_rnlen = Add %rlen 1
+$f22_soff = ConstI64 OFF_STAT_BUF
+$f22_ssz = ConstI64 STAT_SIZE
+RegionLease u8x1 a=2 b=0
+$f22_sp = FfiBuf i64x1 a=2 b=ptr_nul c=$f22_z0 d=$f22_rnlen
+$f22_sb = FfiBuf i64x1 a=1 b=ptr_mut c=$f22_soff d=$f22_ssz
+CallArg i64x1 proof=1 a=$f22_atnf b=none c=none
+%rc = FfiCall i64x1 a=4 b=$f22_atcwd c=$f22_sp d=$f22_sb
+RegionEndLease u8x1 a=2 b=0
+
+$f22_stbad = CmpEq %rc 0
+$f22_sterr = MaskNot $f22_stbad
+If $f22_sterr
+  Return -2
+End
+
+%st_mode = Call 4(OFF_STAT_MODE)
+$f22_ft = BitAnd %st_mode S_IFMT
+$f22_isdir = CmpEq $f22_ft S_IFDIR
+$f22_notdir = MaskNot $f22_isdir
+If $f22_notdir
+  Return -20
+End
+
+# Store canonical path in nep.tp_buf[0..rlen) + NUL
+%i = 0
+Block
+  Loop
+    $f22_lt4 = CmpLt %i %rlen
+    $f22_dn4 = MaskNot $f22_lt4
+    BrIf $f22_dn4 1
+    $f22_sp4 = Add OFF_FULL_PATH %i
+    $f22_b4 = RegionLoad u8x1 1 $f22_sp4
+    RegionStore u8x1 1 %i $f22_b4
+    %i = Add %i 1
+    Br 0
+  End
+End
+RegionStore u8x1 1 %rlen $f22_nul
+
+RegionStore i64x1 0 META_MODE 1
+RegionStore i64x1 0 META_DIR_LEN %rlen
+End 0
+
+# Func 23: tenant_pool::select_reader(tid_len) -> 0 | -400 | -403 | -500
+# Caller writes tenant_id bytes into nep.tp_buf[13312..13312+tid_len) (or tid_len=0).
+Func tenant_pool::select_reader
+local %tlen = 0
+local %mode = 1
+local %active = 2
+local %slot = 3
+local %plen = 4
+local %rc = 5
+local %i = 6
+local %tick = 7
+
+$f23_tlo = CmpLt %tlen 0
+$f23_thi = CmpGt %tlen 64
+$f23_tbad = MaskOr $f23_tlo $f23_thi
+If $f23_tbad
+  Return -400
+End
+
+%mode = RegionLoad i64x1 0 META_MODE
+%active = RegionLoad i64x1 0 META_ACTIVE
+
+# Single-DB mode (mode == 0)
+$f23_is0 = CmpEq %mode 0
+If $f23_is0
+  $f23_hast = CmpGt %tlen 0
+  If $f23_hast
+    $f23_vok = Call 10(%tlen)
+    $f23_v1 = CmpEq $f23_vok 1
+    $f23_vbad = MaskNot $f23_v1
+    If $f23_vbad
+      Return -400
+    End
+  End
+
+  $f23_s0u = RegionLoad i64x1 0 SLOT_META_BASE
+  $f23_u1 = CmpEq $f23_s0u 1
+  $f23_a0 = CmpEq %active 0
+  $f23_ready = MaskAnd $f23_u1 $f23_a0
+  If $f23_ready
+    Return 0
+  End
+  If $f23_u1
+    Call 7(0)
+    RegionStore i64x1 0 META_ACTIVE 0
+    Return 0
+  End
+
+  %plen = RegionLoad i64x1 0 META_SINGLE_LEN
+  $f23_pl0 = CmpLt %plen 1
+  $f23_pl1 = CmpGt %plen 3900
+  $f23_plb = MaskOr $f23_pl0 $f23_pl1
+  If $f23_plb
+    Return -500
+  End
+  $f23_hlen = RegionLen 3
+  $f23_hsm = CmpLt $f23_hlen %plen
+  If $f23_hsm
+    Return -500
+  End
+
+  Call 8()
+  %i = 0
+  Block
+    Loop
+      $f23_lt = CmpLt %i %plen
+      $f23_dn = MaskNot $f23_lt
+      BrIf $f23_dn 1
+      $f23_sp = Add OFF_SINGLE_DB %i
+      $f23_b = RegionLoad u8x1 1 $f23_sp
+      RegionStore u8x1 3 %i $f23_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+
+  %rc = Call nep_repo::open_db(%plen)
+  $f23_ook = CmpEq %rc 0
+  $f23_obad = MaskNot $f23_ook
+  If $f23_obad
+    Call sqlitx::close()
+    Call 8()
+    RegionStore i64x1 0 META_ACTIVE -1
+    Return -500
+  End
+
+  Call 6(0)
+  $f23_ot = RegionLoad i64x1 0 META_TICK
+  %tick = Add $f23_ot 1
+  RegionStore i64x1 0 META_TICK %tick
+  RegionStore i64x1 0 SLOT_META_BASE 1
+  $f23_s0t = Add SLOT_META_BASE 1
+  RegionStore i64x1 0 $f23_s0t %tick
+  $f23_s0l = Add SLOT_META_BASE 2
+  RegionStore i64x1 0 $f23_s0l 0
+  RegionStore i64x1 0 META_ACTIVE 0
+  RegionStore i64x1 0 META_OPEN_CNT 1
+  Return 0
+End
+
+# Multi-Tenant mode (mode == 1)
+$f23_tz = CmpEq %tlen 0
+If $f23_tz
+  %i = 0
+  Block
+    Loop
+      $f23_dlt = CmpLt %i DEF_TENANT.len
+      $f23_ddn = MaskNot $f23_dlt
+      BrIf $f23_ddn 1
+      $f23_dsp = Add DEF_TENANT.off %i
+      $f23_db = ConstDataLoad u8x1 0 $f23_dsp
+      $f23_ddp = Add OFF_IN_TID %i
+      RegionStore u8x1 1 $f23_ddp $f23_db
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %tlen = DEF_TENANT.len
+End
+
+$f23_mv = Call 10(%tlen)
+$f23_mv1 = CmpEq $f23_mv 1
+$f23_mvb = MaskNot $f23_mv1
+If $f23_mvb
+  Return -400
+End
+
+# Cache lookup
+%slot = Call 11(%tlen)
+$f23_hit = CmpLt %slot 0
+$f23_ishit = MaskNot $f23_hit
+If $f23_ishit
+  $f23_same = CmpEq %slot %active
+  $f23_diff = MaskNot $f23_same
+  If $f23_diff
+    $f23_has_a = CmpLt %active 0
+    $f23_aok = MaskNot $f23_has_a
+    If $f23_aok
+      Call 6(%active)
+    End
+    Call 7(%slot)
+    RegionStore i64x1 0 META_ACTIVE %slot
+  End
+  $f23_ht = RegionLoad i64x1 0 META_TICK
+  %tick = Add $f23_ht 1
+  RegionStore i64x1 0 META_TICK %tick
+  $f23_hm = Mul %slot SLOT_META_STRIDE
+  $f23_hb = Add SLOT_META_BASE $f23_hm
+  $f23_hp = Add $f23_hb 1
+  RegionStore i64x1 0 $f23_hp %tick
+  Return 0
+End
+
+# Cache MISS: build path & symlink defense BEFORE any eviction
+%plen = Call 14(%tlen)
+$f23_pbad = CmpLt %plen 0
+If $f23_pbad
+  Return %plen
+End
+$f23_hlen2 = RegionLen 3
+$f23_hsm2 = CmpLt $f23_hlen2 %plen
+If $f23_hsm2
+  Return -500
+End
+
+$f23_aneg = CmpLt %active 0
+$f23_apos = MaskNot $f23_aneg
+If $f23_apos
+  Call 6(%active)
+  RegionStore i64x1 0 META_ACTIVE -1
+End
+
+%slot = Call 12()
+Call 8()
+
+%i = 0
+Block
+  Loop
+    $f23_clt = CmpLt %i %plen
+    $f23_cdn = MaskNot $f23_clt
+    BrIf $f23_cdn 1
+    $f23_csp = Add OFF_FULL_PATH %i
+    $f23_cb = RegionLoad u8x1 1 $f23_csp
+    RegionStore u8x1 3 %i $f23_cb
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%rc = Call nep_repo::open_db(%plen)
+$f23_rok = CmpEq %rc 0
+$f23_rbad = MaskNot $f23_rok
+If $f23_rbad
+  Call sqlitx::close()
+  Call 8()
+  RegionStore i64x1 0 META_ACTIVE -1
+  Return -500
+End
+
+Call 6(%slot)
+Call 15(%slot, %tlen)
+End 0
+
+# Func 24: tenant_pool::select_writer(tid_len) -> 0 | -400 | -403 | -500
+# Caller writes tenant_id bytes into nep.tp_buf[13312..13312+tid_len) (or tid_len=0).
+Func tenant_pool::select_writer
+local %tlen = 0
+local %mode = 1
+local %active = 2
+local %slot = 3
+local %plen = 4
+local %rc = 5
+local %i = 6
+local %tick = 7
+
+$f24_tlo = CmpLt %tlen 0
+$f24_thi = CmpGt %tlen 64
+$f24_tbad = MaskOr $f24_tlo $f24_thi
+If $f24_tbad
+  Return -400
+End
+
+%mode = RegionLoad i64x1 0 META_MODE
+%active = RegionLoad i64x1 0 META_ACTIVE
+
+# Single-DB mode (mode == 0)
+$f24_is0 = CmpEq %mode 0
+If $f24_is0
+  $f24_hast = CmpGt %tlen 0
+  If $f24_hast
+    $f24_vok = Call 10(%tlen)
+    $f24_v1 = CmpEq $f24_vok 1
+    $f24_vbad = MaskNot $f24_v1
+    If $f24_vbad
+      Return -400
+    End
+  End
+
+  $f24_s0u = RegionLoad i64x1 0 SLOT_META_BASE
+  $f24_u1 = CmpEq $f24_s0u 1
+  $f24_a0 = CmpEq %active 0
+  $f24_ready = MaskAnd $f24_u1 $f24_a0
+  If $f24_ready
+    Return 0
+  End
+  If $f24_u1
+    Call 7(0)
+    RegionStore i64x1 0 META_ACTIVE 0
+    Return 0
+  End
+
+  %plen = RegionLoad i64x1 0 META_SINGLE_LEN
+  $f24_pl0 = CmpLt %plen 1
+  $f24_pl1 = CmpGt %plen 3900
+  $f24_plb = MaskOr $f24_pl0 $f24_pl1
+  If $f24_plb
+    Return -500
+  End
+  $f24_blen = RegionLen 4
+  $f24_bsm = CmpLt $f24_blen %plen
+  If $f24_bsm
+    Return -500
+  End
+
+  Call 8()
+  %i = 0
+  Block
+    Loop
+      $f24_lt = CmpLt %i %plen
+      $f24_dn = MaskNot $f24_lt
+      BrIf $f24_dn 1
+      $f24_sp = Add OFF_SINGLE_DB %i
+      $f24_b = RegionLoad u8x1 1 $f24_sp
+      RegionStore u8x1 4 %i $f24_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+
+  %rc = Call nep_bitemp::open_db(%plen)
+  $f24_ook = CmpEq %rc 0
+  $f24_obad = MaskNot $f24_ook
+  If $f24_obad
+    Call sqlitx::close()
+    Call 8()
+    RegionStore i64x1 0 META_ACTIVE -1
+    Return -500
+  End
+
+  Call 6(0)
+  $f24_ot = RegionLoad i64x1 0 META_TICK
+  %tick = Add $f24_ot 1
+  RegionStore i64x1 0 META_TICK %tick
+  RegionStore i64x1 0 SLOT_META_BASE 1
+  $f24_s0t = Add SLOT_META_BASE 1
+  RegionStore i64x1 0 $f24_s0t %tick
+  $f24_s0l = Add SLOT_META_BASE 2
+  RegionStore i64x1 0 $f24_s0l 0
+  RegionStore i64x1 0 META_ACTIVE 0
+  RegionStore i64x1 0 META_OPEN_CNT 1
+  Return 0
+End
+
+# Multi-Tenant mode (mode == 1)
+$f24_tz = CmpEq %tlen 0
+If $f24_tz
+  %i = 0
+  Block
+    Loop
+      $f24_dlt = CmpLt %i DEF_TENANT.len
+      $f24_ddn = MaskNot $f24_dlt
+      BrIf $f24_ddn 1
+      $f24_dsp = Add DEF_TENANT.off %i
+      $f24_db = ConstDataLoad u8x1 0 $f24_dsp
+      $f24_ddp = Add OFF_IN_TID %i
+      RegionStore u8x1 1 $f24_ddp $f24_db
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %tlen = DEF_TENANT.len
+End
+
+$f24_mv = Call 10(%tlen)
+$f24_mv1 = CmpEq $f24_mv 1
+$f24_mvb = MaskNot $f24_mv1
+If $f24_mvb
+  Return -400
+End
+
+# Cache lookup
+%slot = Call 11(%tlen)
+$f24_hit = CmpLt %slot 0
+$f24_ishit = MaskNot $f24_hit
+If $f24_ishit
+  $f24_same = CmpEq %slot %active
+  $f24_diff = MaskNot $f24_same
+  If $f24_diff
+    $f24_has_a = CmpLt %active 0
+    $f24_aok = MaskNot $f24_has_a
+    If $f24_aok
+      Call 6(%active)
+    End
+    Call 7(%slot)
+    RegionStore i64x1 0 META_ACTIVE %slot
+  End
+  $f24_ht = RegionLoad i64x1 0 META_TICK
+  %tick = Add $f24_ht 1
+  RegionStore i64x1 0 META_TICK %tick
+  $f24_hm = Mul %slot SLOT_META_STRIDE
+  $f24_hb = Add SLOT_META_BASE $f24_hm
+  $f24_hp = Add $f24_hb 1
+  RegionStore i64x1 0 $f24_hp %tick
+  Return 0
+End
+
+# Cache MISS: build path & symlink defense BEFORE any eviction
+%plen = Call 14(%tlen)
+$f24_pbad = CmpLt %plen 0
+If $f24_pbad
+  Return %plen
+End
+$f24_blen2 = RegionLen 4
+$f24_bsm2 = CmpLt $f24_blen2 %plen
+If $f24_bsm2
+  Return -500
+End
+
+$f24_aneg = CmpLt %active 0
+$f24_apos = MaskNot $f24_aneg
+If $f24_apos
+  Call 6(%active)
+  RegionStore i64x1 0 META_ACTIVE -1
+End
+
+%slot = Call 12()
+Call 8()
+
+%i = 0
+Block
+  Loop
+    $f24_clt = CmpLt %i %plen
+    $f24_cdn = MaskNot $f24_clt
+    BrIf $f24_cdn 1
+    $f24_csp = Add OFF_FULL_PATH %i
+    $f24_cb = RegionLoad u8x1 1 $f24_csp
+    RegionStore u8x1 4 %i $f24_cb
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+%rc = Call nep_bitemp::open_db(%plen)
+$f24_rok = CmpEq %rc 0
+$f24_rbad = MaskNot $f24_rok
+If $f24_rbad
+  Call sqlitx::close()
+  Call 8()
+  RegionStore i64x1 0 META_ACTIVE -1
+  Return -500
+End
+
+Call 6(%slot)
+Call 15(%slot, %tlen)
+End 0
+
+# Func 25: tenant_pool::close_all() -> 0
+Func tenant_pool::close_all
+local %active = 0
+local %s = 1
+local %base = 2
+local %in_use = 3
+
+$f25_mlen = RegionLen 0
+$f25_hlen = RegionLen 5
+$f25_m0 = CmpLt $f25_mlen TP_META_CAP
+$f25_h0 = CmpLt $f25_hlen SQLITX_HANDLES_LEN
+$f25_uninit = MaskOr $f25_m0 $f25_h0
+If $f25_uninit
+  Return 0
+End
+
+%active = RegionLoad i64x1 0 META_ACTIVE
+$f25_a0 = CmpLt %active 0
+$f25_a1 = CmpGt %active 15
+$f25_abad = MaskOr $f25_a0 $f25_a1
+$f25_aok = MaskNot $f25_abad
+If $f25_aok
+  Call 6(%active)
+End
+
+%s = 0
+Block
+  Loop
+    $f25_lt = CmpLt %s MAX_POOL_SLOTS
+    $f25_dn = MaskNot $f25_lt
+    BrIf $f25_dn 1
+    $f25_sm = Mul %s SLOT_META_STRIDE
+    %base = Add SLOT_META_BASE $f25_sm
+    %in_use = RegionLoad i64x1 0 %base
+    $f25_live = CmpEq %in_use 1
+    If $f25_live
+      Call 7(%s)
+      Call sqlitx::close()
+      Call 9(%s)
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+
+Call 8()
+RegionStore i64x1 0 META_ACTIVE -1
+RegionStore i64x1 0 META_OPEN_CNT 0
+End 0
+
+# Func 26: tenant_pool::stats_open() -> open_count
+Func tenant_pool::stats_open
+$f26_mlen = RegionLen 0
+$f26_sm = CmpLt $f26_mlen 9
+If $f26_sm
+  Return 0
+End
+$f26_v = RegionLoad i64x1 0 META_OPEN_CNT
+End $f26_v
+
+# Func 27: tenant_pool::stats_evictions() -> evict_count
+$fn_stats_ev = Func tenant_pool::stats_evictions
+$f27_mlen = RegionLen 0
+$f27_sm = CmpLt $f27_mlen 9
+If $f27_sm
+  Return 0
+End
+$f27_v = RegionLoad i64x1 0 META_EVICT_CNT
+End $f27_v
+
+output $fn_stats_ev
