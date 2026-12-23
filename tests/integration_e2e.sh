@@ -3480,11 +3480,19 @@ con.close()
 def run_recall_suite(threshold_val, use_cli_flag=False):
     p = free_port()
     lp = os.path.join(w5a_dir, f"sq8_{threshold_val}_{int(use_cli_flag)}.log")
-    db_copy = os.path.join(w5a_dir, f"sq8_run_{threshold_val}_{int(use_cli_flag)}.db")
-    shutil.copy2(sq8_db, db_copy)
+    run_dir = os.path.join(w5a_dir, f"sq8_run_{threshold_val}_{int(use_cli_flag)}")
+    os.makedirs(run_dir, exist_ok=True)
+    queries = [
+        ("hybrid", {"entity_id": "ent_sq8", "query": "primary anchor alpha", "query_embedding": q_vec, "top_k": 15}),
+        ("pure-vec", {"entity_id": "ent_sq8", "query": "zzzznonmatchingtoken", "query_embedding": q_vec, "top_k": 20}),
+        ("backfill", {"entity_id": "ent_sq8", "query": "quasar-sq8-backfill", "query_embedding": q_vec, "top_k": 15}),
+        ("temporal", {"entity_id": "ent_sq8", "query": "truoc day old-hq o dau", "query_embedding": q_vec, "top_k": 15}),
+    ]
+    for name, _ in queries:
+        shutil.copy2(sq8_db, os.path.join(run_dir, f"sq8-{name}.db"))
     env = dict(os.environ)
     env.pop("NEP_SQ8_FAST_SCAN_THRESHOLD", None)
-    cmd = [nepd, "serve", "--db", db_copy, "--listen", f"127.0.0.1:{p}"]
+    cmd = [nepd, "serve", "--data-dir", run_dir, "--listen", f"127.0.0.1:{p}"]
     if use_cli_flag:
         cmd += ["--sq8-fast-scan-threshold", str(threshold_val)]
     else:
@@ -3492,15 +3500,9 @@ def run_recall_suite(threshold_val, use_cli_flag=False):
     proc = subprocess.Popen(cmd, stdout=open(lp, "wb"), stderr=subprocess.STDOUT, env=env)
     try:
         wait_health(p, proc, lp)
-        queries = [
-            ("hybrid", {"entity_id": "ent_sq8", "query": "primary anchor alpha", "query_embedding": q_vec, "top_k": 15}),
-            ("pure_vec", {"entity_id": "ent_sq8", "query": "zzzznonmatchingtoken", "query_embedding": q_vec, "top_k": 20}),
-            ("backfill", {"entity_id": "ent_sq8", "query": "quasar-sq8-backfill", "query_embedding": q_vec, "top_k": 15}),
-            ("temporal", {"entity_id": "ent_sq8", "query": "truoc day old-hq o dau", "query_embedding": q_vec, "top_k": 15}),
-        ]
         out = {}
         for name, body in queries:
-            st, raw = hreq(p, "POST", "/v1/recall", json.dumps(body))
+            st, raw = hreq(p, "POST", "/v1/recall", json.dumps(body), headers={"X-Tenant-Id": f"sq8-{name}"})
             assert st == 200, (name, st, raw)
             out[name] = json.loads(raw)["hits"]
         return out
@@ -3516,7 +3518,7 @@ res_fast_env = run_recall_suite(1, use_cli_flag=False)
 res_fast_cli = run_recall_suite(1, use_cli_flag=True)
 
 for label, res_fast in (("env NEP_SQ8_FAST_SCAN_THRESHOLD=1", res_fast_env), ("cli --sq8-fast-scan-threshold 1", res_fast_cli)):
-    for qname in ("hybrid", "pure_vec", "backfill", "temporal"):
+    for qname in ("hybrid", "pure-vec", "backfill", "temporal"):
         hs = res_scalar[qname]
         hf = res_fast[qname]
         assert len(hs) == len(hf) and len(hs) > 0, (label, qname, len(hs), len(hf))
