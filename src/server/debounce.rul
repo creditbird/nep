@@ -67,9 +67,6 @@ const HIT_TEXT_CAP = 1048576
 
 const MAX_QRY_LEN = 4096
 const MAX_VEC_DIM = 4096
-const TSTATS_BASE = 64
-const TSTATS_CAP = 64
-const TSTATS_STRIDE = 4
 
 const CHAN_DEB_REQ = 0
 const CHAN_DEB_RESP = 1
@@ -176,6 +173,8 @@ import func nep_codec::brk_allow 21
 import func nep_codec::brk_open_until 22
 import func nep_ext::apply_deadline 23
 import func nep_ext::qd_mirror_mem 52
+import func nep_fstats::add 53
+import func nep_fstats::take 54
 
 # Exported debounce pipeline API (36..40, exact frozen ABI)
 export func debounce::init 44
@@ -273,6 +272,8 @@ proof auto rule=func_sig target=debounce::shutdown lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=49 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=50 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=51 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_fstats::add lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_fstats::take lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=2,3 pre=owned post=owned
@@ -300,6 +301,8 @@ func_region_effect func=nep_codec::brk_allow slot=none pre=owned post=owned
 func_region_effect func=nep_codec::brk_open_until slot=none pre=owned post=owned
 func_region_effect func=nep_ext::apply_deadline slot=4 pre=owned post=owned
 func_region_effect func=nep_ext::qd_mirror_mem slots=4,7..=9,11..=27 pre=owned post=owned
+func_region_effect func=nep_fstats::add slot=1 pre=owned post=owned
+func_region_effect func=nep_fstats::take slot=1 pre=owned post=owned
 
 # Local & exported function region effects
 func_region_effect func=24 slot=0 pre=owned post=owned
@@ -2131,127 +2134,19 @@ ChanClose CHAN_QEMB_REQ
 End 0
 
 # Func 43: w3_add_tstats(tid_hash, add_k, add_p) -> 0 (per-tenant flush counters in Worker 3 srv.deb_state)
+# The 64-entry table lives in src/core/flush_stats.rul: when it is full the least recently used
+# tenant entry is evicted (LRU) instead of overwriting slot 0.
 Func 49
 local %th = 0
 local %ak = 1
 local %ap = 2
-local %i = 3
-local %base = 4
-local %free_s = 5
-local %found = 6
-local %ok = 7
-local %op = 8
-
-%free_s = -1
-%found = -1
-%i = 0
-Block
-  Loop
-    $f43_lt = CmpLt %i TSTATS_CAP
-    $f43_dn = MaskNot $f43_lt
-    BrIf $f43_dn 1
-    $f43_sm = Mul %i TSTATS_STRIDE
-    %base = Add TSTATS_BASE $f43_sm
-    $f43_u = RegionLoad i64x1 1 %base
-    $f43_live = CmpEq $f43_u 1
-    If $f43_live
-      $f43_p1 = Add %base 1
-      $f43_h = RegionLoad i64x1 1 $f43_p1
-      $f43_eq = CmpEq $f43_h %th
-      If $f43_eq
-        %found = %i
-        Br 3
-      End
-    Else
-      $f43_nf = CmpLt %free_s 0
-      If $f43_nf
-        %free_s = %i
-      End
-    End
-    %i = Add %i 1
-    Br 0
-  End
-End
-
-$f43_miss = CmpLt %found 0
-If $f43_miss
-  $f43_hf = CmpLt %free_s 0
-  If $f43_hf
-    %found = 0
-    $f43_zb = Add TSTATS_BASE 0
-    $f43_z2 = Add $f43_zb 2
-    $f43_z3 = Add $f43_zb 3
-    RegionStore i64x1 1 $f43_z2 0
-    RegionStore i64x1 1 $f43_z3 0
-  Else
-    %found = %free_s
-  End
-  $f43_sm2 = Mul %found TSTATS_STRIDE
-  %base = Add TSTATS_BASE $f43_sm2
-  $f43_nb1 = Add %base 1
-  $f43_nb2 = Add %base 2
-  $f43_nb3 = Add %base 3
-  RegionStore i64x1 1 %base 1
-  RegionStore i64x1 1 $f43_nb1 %th
-  RegionStore i64x1 1 $f43_nb2 %ak
-  RegionStore i64x1 1 $f43_nb3 %ap
-  Return 0
-End
-
-$f43_sm3 = Mul %found TSTATS_STRIDE
-%base = Add TSTATS_BASE $f43_sm3
-$f43_p2 = Add %base 2
-$f43_p3 = Add %base 3
-%ok = RegionLoad i64x1 1 $f43_p2
-%op = RegionLoad i64x1 1 $f43_p3
-$f43_nk = Add %ok %ak
-$f43_np = Add %op %ap
-RegionStore i64x1 1 $f43_p2 $f43_nk
-RegionStore i64x1 1 $f43_p3 $f43_np
+_ = Call nep_fstats::add(%th, %ak, %ap)
 End 0
 
 # Func 44: w3_take_tstats(tid_hash) -> 0 (loads & clears matching tenant stats into deb_state[0..2))
 Func 50
 local %th = 0
-local %i = 1
-local %base = 2
-local %k = 3
-local %p = 4
-
-RegionStore i64x1 1 0 0
-RegionStore i64x1 1 1 0
-%i = 0
-Block
-  Loop
-    $f44_lt = CmpLt %i TSTATS_CAP
-    $f44_dn = MaskNot $f44_lt
-    BrIf $f44_dn 1
-    $f44_sm = Mul %i TSTATS_STRIDE
-    %base = Add TSTATS_BASE $f44_sm
-    $f44_u = RegionLoad i64x1 1 %base
-    $f44_live = CmpEq $f44_u 1
-    If $f44_live
-      $f44_p1 = Add %base 1
-      $f44_h = RegionLoad i64x1 1 $f44_p1
-      $f44_eq = CmpEq $f44_h %th
-      If $f44_eq
-        $f44_p2 = Add %base 2
-        $f44_p3 = Add %base 3
-        %k = RegionLoad i64x1 1 $f44_p2
-        %p = RegionLoad i64x1 1 $f44_p3
-        RegionStore i64x1 1 0 %k
-        RegionStore i64x1 1 1 %p
-        RegionStore i64x1 1 %base 0
-        RegionStore i64x1 1 $f44_p1 0
-        RegionStore i64x1 1 $f44_p2 0
-        RegionStore i64x1 1 $f44_p3 0
-        Return 0
-      End
-    End
-    %i = Add %i 1
-    Br 0
-  End
-End
+_ = Call nep_fstats::take(%th)
 End 0
 
 # Func 45: worker4_qemb_loop() -> 0 (Dedicated Async Recall Query Embedder Worker — B4)

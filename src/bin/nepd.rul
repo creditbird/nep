@@ -101,6 +101,12 @@ import region tls.slots 44
 import region tls.cipher 45
 import region tls.plain 46
 import region tls.str 47
+# --- WAVE4: HOOKS --- regions used by `nepd hook` (existing regions, +0 new)
+import region nep.bt_buf 48
+import region time_iso.src 49
+import region time_iso.out 50
+import region time_iso.meta 51
+# --- /WAVE4: HOOKS ---
 
 # Imported functions (0..18)
 import func nep_repo::init 0
@@ -125,6 +131,10 @@ import func debounce::shutdown 18
 # --- WAVE4: MCP --- Stdio transport entry point
 import func nep_server::serve_stdio 35
 
+# --- WAVE4: HOOKS --- hook entrypoint (src/bin/hook.rul)
+import func hook::run 36
+# --- /WAVE4: HOOKS ---
+
 # Exported entrypoint (last local function)
 export func nep::main 34
 
@@ -137,6 +147,7 @@ data seg 0 {
   ARG_SERVE = "serve"
   ARG_MCP = "mcp"
   ARG_SYNC = "sync-canonical"
+  ARG_HOOK = "hook"
   ARG_DB = "--db"
   ARG_DATA_DIR = "--data-dir"
   ARG_POOL_SZ = "--tenant-pool-size"
@@ -202,7 +213,7 @@ data seg 0 {
   DEFAULT_DB = "./nep.db"
   LOCALHOST = "localhost"
   TXT_VERSION = "nepd 0.1.0\n"
-  TXT_USAGE = "Usage:\n  nepd serve [options]\n  nepd mcp [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd --help\n  nepd --version\n\nMCP: `nepd mcp` accepts the serve options below (--listen is ignored) and speaks line-delimited\nJSON-RPC 2.0 on stdin/stdout (diagnostics on stderr); the same tools are served over HTTP at POST /mcp.\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n  --recall-embed-deadline-ms <ms>  Per-request recall query-embedding deadline; slower recalls fall back to FTS5 (default: 800)\n  --breaker-cooldown-ms <ms>  Embedder circuit-breaker open time before a half-open retry (default: 30000)\n  --qdrant-url <url>          Optional Qdrant REST base URL (env: NEP_QDRANT_URL, key: NEP_QDRANT_API_KEY)\n  --qdrant-collection <name>  Qdrant collection name (env: NEP_QDRANT_COLLECTION)\n  --qdrant-timeout-ms <ms>    Qdrant request timeout (default: 2000)\n"
+  TXT_USAGE = "Usage:\n  nepd serve [options]\n  nepd mcp [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd hook <session-start|pre-invocation|on-stop> [--db <path>] [--data-dir <dir>] [--entity <id>]\n  nepd --help\n  nepd --version\n\nMCP: `nepd mcp` accepts the serve options below (--listen is ignored) and speaks line-delimited\nJSON-RPC 2.0 on stdin/stdout (diagnostics on stderr); the same tools are served over HTTP at POST /mcp.\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n  --recall-embed-deadline-ms <ms>  Per-request recall query-embedding deadline; slower recalls fall back to FTS5 (default: 800)\n  --breaker-cooldown-ms <ms>  Embedder circuit-breaker open time before a half-open retry (default: 30000)\n  --qdrant-url <url>          Optional Qdrant REST base URL (env: NEP_QDRANT_URL, key: NEP_QDRANT_API_KEY)\n  --qdrant-collection <name>  Qdrant collection name (env: NEP_QDRANT_COLLECTION)\n  --qdrant-timeout-ms <ms>    Qdrant request timeout (default: 2000)\n"
   ERR_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
   ERR_LISTEN = "nepd: invalid --listen address (expected <ipv4|localhost>:<port>)\n"
   ERR_URL = "nepd: invalid or SSRF-blocked upstream URL\n"
@@ -270,6 +281,12 @@ proof auto rule=region_decl target=44 lo=0 hi=256 witness=i64:plain
 proof auto rule=region_decl target=45 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=46 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=47 lo=0 hi=8192 witness=u8:plain
+# --- WAVE4: HOOKS ---
+proof auto rule=region_decl target=48 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=49 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=50 lo=0 hi=64 witness=u8:plain
+proof auto rule=region_decl target=51 lo=0 hi=16 witness=i64:plain
+# --- /WAVE4: HOOKS ---
 
 # Imported function signatures (0..18)
 proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -310,6 +327,9 @@ proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=32 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=33 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
+# --- WAVE4: HOOKS ---
+proof auto rule=func_sig target=36 lo=1 hi=i64 witness=i64
+# --- /WAVE4: HOOKS ---
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=12..=25 pre=owned post=owned
@@ -332,6 +352,9 @@ func_region_effect func=16 slots=37,38 pre=owned post=owned
 func_region_effect func=17 slots=34,37,38 pre=owned post=owned
 func_region_effect func=18 slot=none pre=owned post=owned
 func_region_effect func=35 slots=1..=27,34..=47 pre=owned post=owned
+# --- WAVE4: HOOKS ---
+func_region_effect func=36 slots=5..=25,48..=51 pre=owned post=owned
+# --- /WAVE4: HOOKS ---
 
 # Local function region effects
 func_region_effect func=19 slot=0 pre=owned post=owned
@@ -349,7 +372,7 @@ func_region_effect func=30 slots=0,12..=18,28..=33 pre=owned post=owned
 func_region_effect func=31 slots=17,18,34 pre=owned post=owned
 func_region_effect func=32 slot=0 pre=owned post=owned
 func_region_effect func=33 slot=34 pre=owned post=owned
-func_region_effect func=nep::main slots=0..=47 pre=owned post=owned
+func_region_effect func=nep::main slots=0..=51 pre=owned post=owned
 
 # Func 19: write_seg(fd, seg_off, seg_len) -> 0
 Func 19
@@ -1234,6 +1257,15 @@ If $f32_eq_sync
   %rc = Call 30(%argc)
   SysExit %rc
 End
+
+# --- WAVE4: HOOKS --- `nepd hook <mode>` dispatch
+$f32_is_hook = Call 20(%alen, ARG_HOOK.off, ARG_HOOK.len)
+$f32_eq_hook = CmpEq $f32_is_hook 1
+If $f32_eq_hook
+  %rc = Call hook::run(%argc)
+  SysExit %rc
+End
+# --- /WAVE4: HOOKS ---
 
 $f32_is_srv = Call 20(%alen, ARG_SERVE.off, ARG_SERVE.len)
 $f32_tsrv = CmpEq $f32_is_srv 1

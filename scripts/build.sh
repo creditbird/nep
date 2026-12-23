@@ -17,6 +17,7 @@ CORE_MODULES=(
   "src/core/scorer.rul"
   "src/core/guardrails.rul"
   "src/core/extract_codec.rul"
+  "src/core/flush_stats.rul"
 )
 
 # Core modules exported through the RLFX v1 C-ABI shared library (no I/O, no extract codec).
@@ -103,7 +104,7 @@ cmd_check() {
   done
   shopt -u nullglob
 
-  files+=("src/bin/nepd.rul" "src/bin/libnep_core.rul" "tests/core_diff_test.rul")
+  files+=("src/bin/hook.rul" "src/bin/nepd.rul" "src/bin/libnep_core.rul" "tests/core_diff_test.rul")
 
   if (( ${#files[@]} == 0 )); then
     echo "error: no .rul source files found to check." >&2
@@ -197,6 +198,7 @@ cmd_build() {
     src/server/debounce.rul \
     src/server/mcp_proto.rul \
     src/server/http_mcp_loop.rul \
+    src/bin/hook.rul \
     src/bin/nepd.rul \
     -o build/nepd.rl 2>&1)"; then
     printf '%s\n' "$link_json" >&2
