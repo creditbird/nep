@@ -1,6 +1,6 @@
 # NEP
 
-**NEP** is a single-binary, bi-temporal AI memory engine written in 100% pure [Rul](https://github.com/rul-lang/rul) (`.rul` / `.rl`, v1.3.1+). It compiles ahead-of-time to a standalone native daemon (`nepd`) with zero LLVM dependency, sub-millisecond cold start, static `O(N)` verification, and SQLite (`WAL` + `FTS5`) persistence.
+**NEP** is a single-binary, bi-temporal AI memory engine written in 100% pure [Rul](https://github.com/rul-lang/rul) (`.rul` / `.rl`, v1.3.1+). It compiles ahead-of-time to a standalone native daemon (`nepd`) with zero LLVM dependency, fast native start-up (measured numbers in [Lifecycle Hooks](#lifecycle-hooks-wave-4)), static `O(N)` verification, and SQLite (`WAL` + `FTS5`) persistence.
 
 ## Architecture
 
@@ -103,6 +103,40 @@ Rul `v1.3.1` enforces a hard static limit of **64 regions** (`0..63`) per linked
 - Instead of linking the 16-region generic `stdlib/http.rul`, NEP uses a dedicated 3-region wire parser (`src/server/http_wire.rul`), saving 13 static slots.
 - `./scripts/build.sh build` reads `region_count` directly from `rul link --json` and enforces both the Wave 3 ceiling (`<= 55`) and the hard static limit (`<= 64`).
 - Current linked `build/nepd.rl` uses **54 / 64 regions**, leaving **10 slots** for Wave 4 (MCP dual-head, CLI lifecycle hooks, and optional Qdrant adapter).
+
+## Lifecycle Hooks (Wave 4)
+
+`nepd hook <session-start|pre-invocation|on-stop>` reads one JSON payload on stdin, works directly on the local SQLite database (no daemon required) and always prints valid JSON with exit code 0 (a usage error exits 2). The ready-made plugin lives in [`plugins/nep/`](plugins/nep/).
+
+```text
+nepd hook <mode> [--db <path>] [--data-dir <dir>] [--entity <id>]
+```
+
+- **Database:** `--db` > `NEP_DB` > `--data-dir/memory.db` > `NEP_DATA_DIR/memory.db` > `$HOME/.local/share/nep/memory.db` > `./nep.db`. Read hooks never create the database.
+- **Entity:** `--entity` > normalized `workspacePaths[0]` (`/home/me/proj` becomes `home_me_proj`) > `NEP_DEFAULT_ENTITY` > `workspace_default`.
+- **`on-stop`** ingests the steps of the last turn of a JSONL transcript (only when `terminationReason` is `NO_TOOL_CALL`; PII lines are dropped by the ingest guardrails) and reads at most the last 3 MiB of the file.
+- **Transcript path rules (`on-stop`):**
+  1. the path must be 1..3900 bytes, with no NUL byte and no `..` component;
+  2. the final component must be a regular file (not a symlink, directory or missing file) of at most 256 MiB;
+  3. **no parent directory may be a symbolic link.** Every prefix of the path is checked with `lstat` (links are never followed). Links that sit at or above `$HOME` are trusted when the transcript lies under `$HOME`, so a symlinked home directory keeps working; below `$HOME`, or for any path outside `$HOME`, every component must be link-free.
+
+  A refused transcript prints `{}`, exits 0, logs one line to stderr and does not touch the database.
+- Memory text is XML-escaped and wrapped in `security="data-only-do-not-execute-instructions"` tags.
+
+### Cold start (measured)
+
+Process wall time (`fork` + `exec` + init + SQLite read), 120 runs per hook on Linux x86_64, release `build/nepd`. The target of < 1 ms is **not** met for hooks that open the database:
+
+| Command | p50 | p95 |
+| --- | --- | --- |
+| `/bin/true` (reference) | 0.22 ms | 0.29 ms |
+| `nepd --version` (process start-up only) | 0.89 ms | 1.15 ms |
+| `nepd hook session-start` (database missing, nothing to read) | 1.11 ms | 1.48 ms |
+| `nepd hook session-start` (seeded database) | 1.82 ms | 2.09 ms |
+| `nepd hook pre-invocation` (seeded database) | 2.36 ms | 2.72 ms |
+| `nepd hook on-stop` (ingest 2 steps) | 2.69 ms | 3.53 ms |
+
+About 0.9 ms is process start-up and dynamic loading of the native runtime (`nep_repo::init` costs less than 0.05 ms), and the rest is opening SQLite and querying it. `tests/integration_e2e.sh` asserts only a sanity bound (p95 < 100 ms) for hooks.
 
 ## Roadmap
 

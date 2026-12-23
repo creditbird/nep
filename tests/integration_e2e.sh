@@ -2194,6 +2194,53 @@ for ev in evil:
 assert not os.path.exists(db2), "refused transcripts must not touch the database"
 print("    PASS: hook on-stop blocks '..' traversal, symlinks, directories and missing files")
 
+# 5b. a symlinked PARENT directory (any component below the trust root) is refused: {} rc 0, nothing ingested
+real_dir = os.path.join(hook_dir, "real_tr")
+os.makedirs(os.path.join(real_dir, "sub"), exist_ok=True)
+good = os.path.join(real_dir, "sub", "ok.jsonl")
+with open(good, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"role": "user", "content": "PARENTLINK question"}) + "\n")
+    f.write(json.dumps({"role": "assistant", "content": "PARENTLINK answer"}) + "\n")
+link_dir = os.path.join(hook_dir, "link_tr")
+os.symlink(real_dir, link_dir)
+os.symlink(os.path.join(real_dir, "sub"), os.path.join(real_dir, "sublink"))
+db4 = os.path.join(hook_dir, "parentlink.db")
+for ev in (os.path.join(link_dir, "sub", "ok.jsonl"),            # parent (grand-parent) is a link
+           os.path.join(real_dir, "sublink", "ok.jsonl")):        # direct parent is a link
+    rc, out, err = hook("on-stop", dict(base, transcriptPath=ev, terminationReason="NO_TOOL_CALL"), "--db", db4)
+    assert rc == 0 and json.loads(out) == {}, (ev, rc, out)
+    assert "skipped" in err, (ev, err)
+assert not os.path.exists(db4), "a transcript behind a symlinked directory must not be ingested"
+# control: the very same file through its real path is ingested
+rc, out, err = hook("on-stop", dict(base, transcriptPath=good, terminationReason="NO_TOOL_CALL"), "--db", db4)
+assert rc == 0 and json.loads(out) == {}, (rc, out, err)
+con = sqlite3.connect(db4)
+texts = [r[0] for r in con.execute("SELECT raw_content FROM episodes ORDER BY id")]
+con.close()
+assert texts == ["PARENTLINK question", "PARENTLINK answer"], texts
+print("    PASS: hook on-stop refuses a symlinked parent directory (real path still ingested)")
+
+# 5c. trust root: links at or above $HOME are tolerated (symlinked home), links below $HOME are not
+fake_home = os.path.join(hook_dir, "home_real")
+os.makedirs(os.path.join(fake_home, "proj"), exist_ok=True)
+home_link = os.path.join(hook_dir, "home_link")
+os.symlink(fake_home, home_link)
+with open(os.path.join(fake_home, "proj", "t.jsonl"), "w", encoding="utf-8") as f:
+    f.write(json.dumps({"role": "user", "content": "HOMELINK question"}) + "\n")
+os.symlink(os.path.join(fake_home, "proj"), os.path.join(fake_home, "projlink"))
+db5 = os.path.join(hook_dir, "homelink.db")
+rc, out, err = hook("on-stop", dict(base, transcriptPath=os.path.join(home_link, "projlink", "t.jsonl"), terminationReason="NO_TOOL_CALL"),
+                    "--db", db5, env={"HOME": home_link})
+assert rc == 0 and json.loads(out) == {} and not os.path.exists(db5), (rc, out, err)
+rc, out, err = hook("on-stop", dict(base, transcriptPath=os.path.join(home_link, "proj", "t.jsonl"), terminationReason="NO_TOOL_CALL"),
+                    "--db", db5, env={"HOME": home_link})
+assert rc == 0 and json.loads(out) == {}, (rc, out, err)
+con = sqlite3.connect(db5)
+texts = [r[0] for r in con.execute("SELECT raw_content FROM episodes ORDER BY id")]
+con.close()
+assert texts == ["HOMELINK question"], texts
+print("    PASS: hook on-stop trusts a symlinked $HOME but refuses links below it")
+
 # 6. broken input never fails the host: valid JSON + rc 0 for every mode
 for mode, expect in (("session-start", {"injectSteps": []}), ("pre-invocation", {"injectSteps": []}), ("on-stop", {})):
     for bad in ("{broken", "[1,2,3]", "\"str\"", "{\"a\":"):

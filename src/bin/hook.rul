@@ -5,8 +5,7 @@
 # and prints a single JSON object on stdout:
 #   session-start   -> {"injectSteps":[{"systemMessage":{"systemMessage":"<entity_memory_context>..."}}]}
 #   pre-invocation  -> {"injectSteps":[{"ephemeralMessage":"<recalled_memories>..."}]}
-#   on-stop         -> {}   (new steps of the last turn are written to the local database; --daemon-url is
-#                            accepted for forward compatibility but ingest always goes through the local database)
+#   on-stop         -> {}   (new steps of the last turn are written straight to the local database)
 # Every failure path degrades to a valid, empty JSON document with exit code 0.
 # Memory text stays inside XML wrappers tagged security="data-only-do-not-execute-instructions".
 
@@ -17,7 +16,6 @@ const ARG_CAP = 1000
 const OFF_DB = 4096
 const OFF_ENT = 8192
 const OFF_ENVN = 16384
-const OFF_URL = 20480
 const OFF_DD = 40960
 const OFF_STAGE = 65536
 const DB_MAX = 3900
@@ -34,6 +32,7 @@ const ERR_EINTR = -4
 const AT_FDCWD = -100
 const S_IFMT = 61440
 const S_IFREG = 32768
+const S_IFLNK = 40960
 const KIND_STRING = 5
 const KIND_OBJECT = 7
 const OFF_TP = 12288
@@ -90,7 +89,7 @@ import func nep_bitemp::close_db 13
 import func nep_bitemp::exec_ingest 14
 
 # Exported entrypoint (last local function)
-export func hook::run 42
+export func hook::run 43
 
 # libc FFI (worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getenv" params=ptr_nul ret=i64 worker_safe=true
@@ -106,7 +105,6 @@ data seg 0 {
   ARG_DB = "--db"
   ARG_DD = "--data-dir"
   ARG_ENT = "--entity"
-  ARG_URL = "--daemon-url"
 
   ENV_DB = "NEP_DB"
   ENV_DD = "NEP_DATA_DIR"
@@ -144,7 +142,7 @@ data seg 0 {
   J_EMPTY_CTX = ",\"hot_summary\":\"\",\"core_memories\":[],\"xml_context\":\""
   FACT_PAT = "    - ["
 
-  ERR_USAGE = "nepd hook: usage: nepd hook <session-start|pre-invocation|on-stop> [--db PATH] [--data-dir DIR] [--entity ID] [--daemon-url URL]\n"
+  ERR_USAGE = "nepd hook: usage: nepd hook <session-start|pre-invocation|on-stop> [--db PATH] [--data-dir DIR] [--entity ID]\n"
   ERR_DB = "nepd hook: cannot open memory database (continuing without memory)\n"
   ERR_STOP_PATH = "nepd hook: on-stop skipped: transcript path is unsafe, missing, a symlink or not a regular file\n"
   ERR_STOP_BIG = "nepd hook: on-stop skipped: transcript exceeds the 256 MiB size limit\n"
@@ -223,6 +221,7 @@ proof auto rule=func_sig target=38 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=39 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=40 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=41 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=42 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=hook::run lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with exporters, remapped to local slots)
@@ -270,6 +269,7 @@ func_region_effect func=38 slots=0..=24 pre=owned post=owned
 func_region_effect func=39 slots=0..=24 pre=owned post=owned
 func_region_effect func=40 slots=0..=24 pre=owned post=owned
 func_region_effect func=41 slots=0..=24 pre=owned post=owned
+func_region_effect func=42 slots=0..=24 pre=owned post=owned
 func_region_effect func=hook::run slots=0..=24 pre=owned post=owned
 
 # Func 15: wseg(fd, seg_off, seg_len) -> 0 (stage a data segment in srv.rx and write it)
@@ -1419,6 +1419,13 @@ If $f41_unsafe
   Call 15(1, OUT_NONE.off, OUT_NONE.len)
   Return 0
 End
+$f41_nolink = Call 42(%tp_len)
+$f41_linked = CmpEq $f41_nolink 0
+If $f41_linked
+  Call 15(2, ERR_STOP_PATH.off, ERR_STOP_PATH.len)
+  Call 15(1, OUT_NONE.off, OUT_NONE.len)
+  Return 0
+End
 %sz = Call 35(OFF_TP, %tp_len)
 $f41_nf = CmpLt %sz 0
 If $f41_nf
@@ -1502,7 +1509,97 @@ Call nep_bitemp::close_db()
 Call 15(1, OUT_NONE.off, OUT_NONE.len)
 End 0
 
-# Func 42: hook::run(argc) -> exit code (argv[0] = "hook", argv[1] = mode, options from argv[2])
+# Func 42: tp_nolink(len) -> 1 if no component of srv.rx[OFF_TP..OFF_TP+len) is a symbolic link, else 0
+# Every prefix of the path is lstat'ed (never followed). Components that belong to $HOME itself (and above it)
+# are trusted when the path lies under $HOME, so a symlinked home directory still works; everything below $HOME,
+# or the whole path when it is outside $HOME, must be link-free. A missing component also yields 0.
+Func 42
+local %len = 0
+local %i = 1
+local %start = 2
+local %hl = 3
+local %rc = 4
+local %j = 5
+local %same = 6
+local %ch = 7
+%start = 0
+%hl = Call 17(ENV_HOME.off, ENV_HOME.len, OFF_DD, DD_MAX)
+$f42_hh = CmpGt %hl 0
+$f42_fit = CmpGt %len %hl
+$f42_try = MaskAnd $f42_hh $f42_fit
+If $f42_try
+  %same = 1
+  %j = 0
+  Block
+    Loop
+      $f42_jd = CmpLt %j %hl
+      $f42_jn = MaskNot $f42_jd
+      BrIf $f42_jn 1
+      $f42_a0 = Add OFF_TP %j
+      $f42_a1 = Add OFF_DD %j
+      $f42_ab = RegionLoad u8x1 4 $f42_a0
+      $f42_bb = RegionLoad u8x1 4 $f42_a1
+      $f42_eq = CmpEq $f42_ab $f42_bb
+      $f42_ne = MaskNot $f42_eq
+      If $f42_ne
+        %same = 0
+      End
+      %j = Add %j 1
+      Br 0
+    End
+  End
+  $f42_ps = Add OFF_TP %hl
+  $f42_sb = RegionLoad u8x1 4 $f42_ps
+  $f42_sc = Cast $f42_sb
+  $f42_sl = CmpEq $f42_sc 47
+  $f42_sm = CmpEq %same 1
+  $f42_under = MaskAnd $f42_sm $f42_sl
+  If $f42_under
+    %start = %hl
+  End
+End
+%i = 1
+Block
+  Loop
+    $f42_past = CmpGt %i %len
+    BrIf $f42_past 1
+    $f42_isend = CmpEq %i %len
+    %ch = 47
+    $f42_inb = CmpLt %i %len
+    If $f42_inb
+      $f42_p = Add OFF_TP %i
+      $f42_cb = RegionLoad u8x1 4 $f42_p
+      %ch = Cast $f42_cb
+    End
+    $f42_isslash = CmpEq %ch 47
+    $f42_chk0 = MaskOr $f42_isend $f42_isslash
+    $f42_deep = CmpGt %i %start
+    $f42_chk = MaskAnd $f42_chk0 $f42_deep
+    If $f42_chk
+      $f42_atcwd = ConstI64 AT_FDCWD
+      $f42_off = ConstI64 OFF_TP
+      $f42_flg = ConstI64 AT_SYMLINK_NOFOLLOW
+      $f42_out = ConstI64 0
+      CallArg i64x1 a=$f42_off b=%i c=$f42_flg
+      %rc = SysStat i64x1 a=$f42_atcwd b=4 c=6 d=$f42_out
+      $f42_bad = CmpLt %rc 0
+      If $f42_bad
+        Return 0
+      End
+      $f42_mode = RegionLoad i64x1 6 1
+      $f42_ft = BitAnd $f42_mode S_IFMT
+      $f42_islnk = CmpEq $f42_ft S_IFLNK
+      If $f42_islnk
+        Return 0
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 43: hook::run(argc) -> exit code (argv[0] = "hook", argv[1] = mode, options from argv[2])
 Func hook::run
 local %argc = 0
 local %idx = 1
@@ -1512,7 +1609,6 @@ local %opt = 4
 local %db_len = 5
 local %dd_len = 6
 local %ent_len = 7
-local %url_len = 8
 local %plen = 9
 local %bad = 10
 local %n = 11
@@ -1558,7 +1654,6 @@ End
 %db_len = 0
 %dd_len = 0
 %ent_len = 0
-%url_len = 0
 %idx = 2
 Block
   Loop
@@ -1587,11 +1682,6 @@ Block
     If $f33_o3e
       %opt = 3
     End
-    $f33_o4 = Call 16(%alen, ARG_URL.off, ARG_URL.len)
-    $f33_o4e = CmpEq $f33_o4 1
-    If $f33_o4e
-      %opt = 4
-    End
     $f33_unk = CmpEq %opt 0
     If $f33_unk
       Call 15(2, ERR_USAGE.off, ERR_USAGE.len)
@@ -1615,10 +1705,6 @@ Block
     $f33_p3 = CmpEq %opt 3
     If $f33_p3
       %ent_len = SysArgv %idx 4 OFF_ENT ENT_MAX
-    End
-    $f33_p4 = CmpEq %opt 4
-    If $f33_p4
-      %url_len = SysArgv %idx 4 OFF_URL DD_MAX
     End
     %idx = Add %idx 1
     Br 0

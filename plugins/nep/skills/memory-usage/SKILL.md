@@ -42,3 +42,7 @@ inject memory automatically; this skill covers what to do with it.
 
 The hooks read the local database directly and print valid JSON even on failure, so they
 never block the host application.
+
+The Stop hook only reads a transcript that is a regular file reached through real directories:
+paths with `..`, a symlinked file or a symlinked parent directory (below `$HOME`) are refused
+and nothing is recorded.
