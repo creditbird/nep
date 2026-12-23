@@ -1895,13 +1895,25 @@ Block
         End
       End
     Else
-      # Decode Sq8 blob into vec_cand[0..dim] and run exact SIMD dot
+      # Decode Sq8 blob into vec_cand[0..dim], run exact SIMD dot, then zero vec_cand[0..dim]
+      # so subsequent pure-Sq8 rerank iterations (including cand 0) never see stale f64 data.
       $f19_bo_r = Mul %best_c %stride
       $f19_dr = Call nep_vec::decode_blob_to_cand($f19_bo_r, %stride, 0)
       $f19_dr_ok = CmpEq $f19_dr %dim
       If $f19_dr_ok
         $f19_sr = Call f64x1 nep_vec::dot_single_simd(%dim)
         %exact_sc = $f19_sr
+        %d = 0
+        Block
+          Loop proof=2
+            $f19_ltz0 = CmpLt %d %dim
+            $f19_dnz0 = MaskNot $f19_ltz0
+            BrIf $f19_dnz0 1
+            RegionStore f64x1 2 %d $f19_cz
+            %d = Add %d 1
+            Br 0
+          End
+        End
       Else
         %exact_sc = %best_sc
       End

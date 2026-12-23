@@ -165,6 +165,7 @@ NEP_LLM_API_KEY="$OPENAI_API_KEY" nepd serve \
 ```
 
 - **Nhà cung cấp hỗ trợ**: LLM hỗ trợ `openai` (tương thích OpenAI) và `gemini`; Embedding hỗ trợ `ollama`, `openai`, `gemini` với `--embed-codec f32|sq8|f64`.
+- **Sq8 fast-scan phải bật thủ công**: mặc định recall quét thường vì hiện nhanh hơn; bật fast-scan bằng `--sq8-fast-scan-threshold <n>` hoặc `NEP_SQ8_FAST_SCAN_THRESHOLD` (`0` = tắt).
 - **Đa khách hàng (Multi-tenant)**: Truyền `--data-dir <dir>` (`NEP_DATA_DIR`) và định tuyến theo header `X-Tenant-Id` hoặc trường `tenant_id` (`^[A-Za-z0-9_-]{1,64}$`). Chế độ đơn tệp `--db` vẫn là mặc định.
 - **Lưu ý hệ thống tệp Btrfs trên Linux**: Chạy `chattr +C ./data` trước khi tạo DB SQLite WAL để tránh tăng đột biến độ trễ ghi do Copy-on-Write.
 

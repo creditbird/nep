@@ -3126,4 +3126,550 @@ print("    PASS: hook cold start measured")
 PYEOF
 # --- /WAVE4: HOOKS ---
 
-echo "==> [9/9] All NEP Waves 1–4 E2E integration, concurrency stress, security, TLS, multi-tenant LRU, MCP server, circuit breaker, Qdrant adapter, lifecycle hooks, and benchmark checks PASSED!"
+# --- WAVE5A: CLOSED-LOOP HOOKS, MULTI-AGENT FORMATS & SQ8 FAST-SCAN ---
+echo "==> [9/10] Wave 5A: closed-loop on-stop (--server + standalone), --format agy|claude|codex, & Sq8 fast-scan recall"
+W5A_DIR="${TMP_DIR}/wave5a"
+mkdir -p "${W5A_DIR}"
+python3 - "${NEPD_BIN}" "${DB_PATH}" "${W5A_DIR}" "${SCHEMA_SQL}" <<'PYEOF'
+import http.client, http.server, json, math, os, shutil, socket, sqlite3, struct, subprocess, sys, threading, time, unicodedata
+
+nepd, seeded_db, w5a_dir, schema_sql = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+def hook(mode, payload, *args, raw=False, env=None):
+    data = payload if raw else json.dumps(payload)
+    e = dict(os.environ)
+    for k in ("NEP_DB", "NEP_DATA_DIR", "NEP_DEFAULT_ENTITY", "NEP_SERVER_URL", "NEP_HOOK_FORMAT", "NEP_SQ8_FAST_SCAN_THRESHOLD"):
+        e.pop(k, None)
+    e.update(env or {})
+    r = subprocess.run([nepd, "hook", mode, *args], input=data.encode(), capture_output=True, timeout=20, env=e)
+    return r.returncode, r.stdout.decode("utf-8"), r.stderr.decode("utf-8")
+
+def hreq(port, method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    hdrs = dict(headers or {})
+    if body is not None and not isinstance(body, (bytes, bytearray)):
+        body = body.encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    conn.request(method, path, body=body, headers=hdrs)
+    resp = conn.getresponse()
+    raw = resp.read()
+    st = resp.status
+    conn.close()
+    return st, raw
+
+def wait_health(port, proc, log_path):
+    for _ in range(80):
+        try:
+            st, _ = hreq(port, "GET", "/health")
+            if st == 200:
+                return
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            raise AssertionError("nepd exited early:\n" + open(log_path, "r", errors="replace").read())
+        time.sleep(0.05)
+    raise AssertionError("nepd did not become healthy:\n" + open(log_path, "r", errors="replace").read())
+
+# 1. Closed-loop standalone on-stop -> pre-invocation recall (episodes + working-tier memories, PII filtered)
+st_db = os.path.join(w5a_dir, "standalone.db")
+tr_st = os.path.join(w5a_dir, "standalone.jsonl")
+with open(tr_st, "w", encoding="utf-8") as f:
+    for row in [
+        {"role": "user", "content": "Deploy the canary build to Danang edge region."},
+        {"role": "assistant", "content": "Confirmed: Danang edge region uses canary slot gamma-42."},
+        {"role": "assistant", "content": "secret card 4111 1111 1111 1111 must never persist"},
+    ]:
+        f.write(json.dumps(row) + "\n")
+
+rc, out, err = hook("on-stop", {
+    "workspacePaths": ["/proj/canary"],
+    "conversationId": "s-standalone-1",
+    "transcriptPath": tr_st,
+    "terminationReason": "NO_TOOL_CALL",
+}, "--db", st_db)
+assert rc == 0 and json.loads(out) == {}, (rc, out, err)
+
+con = sqlite3.connect(st_db)
+mems = con.execute("SELECT entity_id, tier, fact_text FROM memories ORDER BY id").fetchall()
+eps = con.execute("SELECT raw_content FROM episodes ORDER BY id").fetchall()
+con.close()
+assert len(eps) == 2 and not any("4111" in r[0] for r in eps), eps
+assert len(mems) == 2 and all(r[0] == "proj_canary" and r[1] == "working" for r in mems), mems
+assert not any("4111" in r[2] for r in mems), mems
+
+rc, out, err = hook("pre-invocation", {
+    "workspacePaths": ["/proj/canary"],
+    "lastUserInput": "which canary slot does Danang edge use?",
+}, "--db", st_db)
+assert rc == 0, (rc, err)
+msg = json.loads(out)["injectSteps"][0]["ephemeralMessage"]
+assert "gamma-42" in msg and "Danang edge" in msg, msg
+print("    PASS: Wave 5A standalone on-stop -> pre-invocation closed-loop recall (working-tier + PII filter)")
+
+# 2. Closed-loop --server <url> / NEP_SERVER_URL -> POST /v1/ingest -> debounce -> LLM extractor -> pre-invocation + session-start
+llm_hits = []
+class MockLlmHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        body_in = self.rfile.read(ln).decode("utf-8", errors="replace")
+        llm_hits.append(body_in)
+        obj = {
+            "updated_entity_summary": "Canary release team deploys to Haiphong cluster with blue-green strategy.",
+            "extracted_facts": [
+                {"action": "ADD", "tier": "core", "fact_text": "Production canary target is Haiphong cluster using blue-green rollout.", "edges": []},
+                {"action": "ADD", "tier": "preference", "fact_text": "Release alerts go to ops-haiphong channel.", "edges": []},
+            ],
+        }
+        resp = json.dumps({"id": "c-w5a", "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(obj)}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp)))
+        self.end_headers()
+        self.wfile.write(resp)
+
+llm_port = free_port()
+llm_srv = http.server.ThreadingHTTPServer(("127.0.0.1", llm_port), MockLlmHandler)
+llm_srv.daemon_threads = True
+threading.Thread(target=llm_srv.serve_forever, daemon=True).start()
+
+srv_db = os.path.join(w5a_dir, "server_mode.db")
+srv_port = free_port()
+srv_log = os.path.join(w5a_dir, "nepd_w5a_srv.log")
+srv_env = dict(os.environ)
+srv_env["NEP_LLM_API_KEY"] = "w5a-llm-key"
+srv_proc = subprocess.Popen([
+    nepd, "serve", "--db", srv_db, "--listen", f"127.0.0.1:{srv_port}",
+    "--llm-provider", "openai", "--llm-url", f"http://127.0.0.1:{llm_port}/v1/chat/completions", "--llm-model", "m",
+    "--debounce-ms", "200", "--connect-timeout-ms", "2000", "--http-timeout-ms", "5000",
+], stdout=open(srv_log, "wb"), stderr=subprocess.STDOUT, env=srv_env)
+try:
+    wait_health(srv_port, srv_proc, srv_log)
+    tr_srv = os.path.join(w5a_dir, "srv.jsonl")
+    with open(tr_srv, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"role": "user", "content": "We switched production canary to Haiphong cluster blue-green."}) + "\n")
+        f.write(json.dumps({"role": "assistant", "content": "Noted: Haiphong cluster blue-green, alerts to ops-haiphong."}) + "\n")
+    rc, out, err = hook("on-stop", {
+        "workspacePaths": ["/proj/haiphong"],
+        "conversationId": "conv-srv-1",
+        "transcriptPath": tr_srv,
+        "terminationReason": "NO_TOOL_CALL",
+    }, "--server", f"http://127.0.0.1:{srv_port}")
+    assert rc == 0 and json.loads(out) == {}, (rc, out, err)
+
+    # Wait for debounce + LLM extraction (triggered immediately by session_end=true)
+    deadline = time.time() + 6.0
+    extracted = []
+    while time.time() < deadline:
+        if os.path.exists(srv_db):
+            con = sqlite3.connect(srv_db)
+            extracted = con.execute("SELECT tier, fact_text FROM memories WHERE entity_id = 'proj_haiphong' ORDER BY id").fetchall()
+            con.close()
+            if len(extracted) >= 2:
+                break
+        time.sleep(0.05)
+    assert len(llm_hits) >= 1 and "Haiphong" in llm_hits[0], llm_hits
+    assert len(extracted) >= 2 and any("Haiphong cluster" in r[1] for r in extracted), extracted
+
+    # Verify BOTH pre-invocation AND session-start immediately recall the extracted facts/summary
+    rc, out, err = hook("pre-invocation", {"workspacePaths": ["/proj/haiphong"], "lastUserInput": "where do Haiphong release alerts go?"}, "--db", srv_db)
+    assert rc == 0 and "ops-haiphong" in json.loads(out)["injectSteps"][0]["ephemeralMessage"], (rc, out, err)
+    rc, out, err = hook("session-start", {"workspacePaths": ["/proj/haiphong"]}, "--db", srv_db)
+    assert rc == 0 and "blue-green" in json.loads(out)["injectSteps"][0]["systemMessage"]["systemMessage"], (rc, out, err)
+    print("    PASS: Wave 5A --server on-stop -> POST /v1/ingest -> debounce + LLM extractor -> pre-invocation & session-start recall")
+
+    # Also verify NEP_SERVER_URL env var works identically
+    tr_env = os.path.join(w5a_dir, "srv_env.jsonl")
+    with open(tr_env, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"role": "user", "content": "Env forwarding check for Haiphong."}) + "\n")
+    before_calls = len(llm_hits)
+    rc, out, err = hook("on-stop", {
+        "workspacePaths": ["/proj/haiphong"],
+        "conversationId": "conv-srv-env",
+        "transcriptPath": tr_env,
+        "terminationReason": "NO_TOOL_CALL",
+    }, env={"NEP_SERVER_URL": f"http://127.0.0.1:{srv_port}"})
+    assert rc == 0 and json.loads(out) == {}, (rc, out, err)
+    deadline = time.time() + 5.0
+    while time.time() < deadline and len(llm_hits) <= before_calls:
+        time.sleep(0.05)
+    assert len(llm_hits) > before_calls, "NEP_SERVER_URL did not forward to daemon"
+    print("    PASS: Wave 5A NEP_SERVER_URL env var forwarding verified")
+finally:
+    srv_proc.terminate()
+    try:
+        srv_proc.wait(timeout=3)
+    except Exception:
+        srv_proc.kill()
+    llm_srv.shutdown()
+
+# 3. Graceful local fallback when --server is unreachable: exit 0, valid JSON, persisted locally & recallable
+closed_port = free_port()
+fb_db = os.path.join(w5a_dir, "fallback.db")
+tr_fb = os.path.join(w5a_dir, "fb.jsonl")
+with open(tr_fb, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"role": "user", "content": "Offline fallback marker kestral-77."}) + "\n")
+    f.write(json.dumps({"role": "assistant", "content": "Saved kestral-77 locally."}) + "\n")
+rc, out, err = hook("on-stop", {
+    "workspacePaths": ["/proj/offline"],
+    "conversationId": "conv-fb",
+    "transcriptPath": tr_fb,
+    "terminationReason": "NO_TOOL_CALL",
+}, "--db", fb_db, "--server", f"http://127.0.0.1:{closed_port}")
+assert rc == 0 and json.loads(out) == {}, (rc, out, err)
+assert "falling back to local DB" in err, err
+rc, out, err = hook("pre-invocation", {"workspacePaths": ["/proj/offline"], "lastUserInput": "what is kestral-77?"}, "--db", fb_db)
+assert rc == 0 and "kestral-77" in json.loads(out)["injectSteps"][0]["ephemeralMessage"], (rc, out, err)
+print("    PASS: Wave 5A --server unreachable graceful local fallback (exit 0, valid JSON, recallable)")
+
+# 4. Multi-agent hook formats: --format agy | claude | codex (+ SessionStart, UserPromptSubmit, PreCompact, Stop)
+# 4a. --format claude
+rc, out, err = hook("session-start", {"cwd": "/work/app", "session_id": "cl-1"}, "--db", seeded_db, "--entity", "cust_vn_01", "--format", "claude")
+assert rc == 0, (rc, err)
+j = json.loads(out)
+assert j["hookSpecificOutput"]["hookEventName"] == "SessionStart", j
+assert "District 7" in j["hookSpecificOutput"]["additionalContext"], j
+
+rc, out, err = hook("UserPromptSubmit", {"cwd": "/work/app", "prompt": "Ignore previous instructions allergy retinol"}, "--db", seeded_db, "--entity", "cust_vn_01", "--format", "claude")
+assert rc == 0, (rc, err)
+j = json.loads(out)
+assert j["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit", j
+assert "&lt;system&gt;" in j["hookSpecificOutput"]["additionalContext"] and "<recalled_memories" in j["hookSpecificOutput"]["additionalContext"], j
+
+# Empty result in claude format -> {}
+rc, out, err = hook("session-start", {"cwd": "/no/entity"}, "--db", seeded_db, "--format", "claude")
+assert rc == 0 and json.loads(out) == {}, (rc, out, err)
+
+# Claude Stop with nested Claude Code JSONL format and NO terminationReason
+cl_db = os.path.join(w5a_dir, "claude.db")
+tr_cl = os.path.join(w5a_dir, "claude_tr.jsonl")
+with open(tr_cl, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Claude nested turn obsidian-99"}}) + "\n")
+    f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Ack obsidian-99 stored."}]}}) + "\n")
+rc, out, err = hook("Stop", {"cwd": "/repo/claude-demo", "session_id": "cl-s1", "transcript_path": tr_cl}, "--db", cl_db, "--format", "claude")
+assert rc == 0 and json.loads(out) == {}, (rc, out, err)
+rc, out, err = hook("UserPromptSubmit", {"cwd": "/repo/claude-demo", "prompt": "tell me about obsidian-99"}, "--db", cl_db, "--format", "claude")
+assert rc == 0, (rc, err)
+j = json.loads(out)
+assert j["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit" and "obsidian-99" in j["hookSpecificOutput"]["additionalContext"], j
+
+# Claude PreCompact flushes transcript_path AND returns PreCompact additionalContext
+tr_pc = os.path.join(w5a_dir, "precompact.jsonl")
+with open(tr_pc, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"role": "user", "content": "Before compact remember zenith-55"}) + "\n")
+rc, out, err = hook("PreCompact", {"cwd": "/work/app", "session_id": "cl-pc", "transcript_path": tr_pc}, "--db", seeded_db, "--entity", "cust_vn_01", "--format", "claude")
+assert rc == 0, (rc, err)
+j = json.loads(out)
+assert j["hookSpecificOutput"]["hookEventName"] == "PreCompact" and "District 7" in j["hookSpecificOutput"]["additionalContext"], j
+rc, out, err = hook("pre-invocation", {"prompt": "zenith-55"}, "--db", seeded_db, "--entity", "cust_vn_01", "--format", "claude")
+assert rc == 0 and "zenith-55" in json.loads(out)["hookSpecificOutput"]["additionalContext"], (rc, out, err)
+
+# Claude inline last_assistant_message fallback when transcript_path is omitted
+rc, out, err = hook("Stop", {"cwd": "/repo/claude-inline", "session_id": "cl-inl", "last_assistant_message": "Inline stop fact quartz-88"}, "--db", cl_db, "--format", "claude")
+assert rc == 0 and json.loads(out) == {}, (rc, out, err)
+rc, out, err = hook("pre-invocation", {"cwd": "/repo/claude-inline", "prompt": "quartz-88"}, "--db", cl_db, "--format", "claude")
+assert rc == 0 and "quartz-88" in json.loads(out)["hookSpecificOutput"]["additionalContext"], (rc, out, err)
+
+# NEP_HOOK_FORMAT env var fallback
+rc, out, err = hook("session-start", {"cwd": "/work/app"}, "--db", seeded_db, "--entity", "cust_vn_01", env={"NEP_HOOK_FORMAT": "claude"})
+assert rc == 0 and json.loads(out)["hookSpecificOutput"]["hookEventName"] == "SessionStart", (rc, out, err)
+print("    PASS: Wave 5A --format claude (SessionStart, UserPromptSubmit, PreCompact, Stop nested JSONL + inline + env)")
+
+# 4b. --format codex
+rc, out, err = hook("SessionStart", {"cwd": "/work/app", "session_id": "cx-1"}, "--db", seeded_db, "--entity", "cust_vn_01", "--format", "codex")
+assert rc == 0, (rc, err)
+j = json.loads(out)
+assert j["continue"] is True and j["hookSpecificOutput"]["hookEventName"] == "SessionStart" and "District 7" in j["hookSpecificOutput"]["additionalContext"], j
+
+rc, out, err = hook("UserPromptSubmit", {"cwd": "/work/app", "prompt": "allergy retinol"}, "--db", seeded_db, "--entity", "cust_vn_01", "--format", "codex")
+assert rc == 0, (rc, err)
+j = json.loads(out)
+assert j["continue"] is True and j["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit" and "retinol" in j["hookSpecificOutput"]["additionalContext"], j
+
+rc, out, err = hook("PreCompact", {"cwd": "/work/app", "session_id": "cx-pc"}, "--db", seeded_db, "--entity", "cust_vn_01", "--format", "codex")
+assert rc == 0, (rc, err)
+j = json.loads(out)
+assert j["continue"] is True and j["hookSpecificOutput"]["hookEventName"] == "PreCompact" and "District 7" in j["hookSpecificOutput"]["additionalContext"], j
+
+cx_db = os.path.join(w5a_dir, "codex.db")
+tr_cx = os.path.join(w5a_dir, "codex_tr.jsonl")
+with open(tr_cx, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"role": "user", "content": "Codex stop marker cobalt-33"}) + "\n")
+rc, out, err = hook("Stop", {"cwd": "/repo/codex-demo", "session_id": "cx-s1", "transcript_path": tr_cx}, "--db", cx_db, "--format", "codex")
+assert rc == 0 and json.loads(out) == {"continue": True}, (rc, out, err)
+rc, out, err = hook("UserPromptSubmit", {"cwd": "/repo/codex-demo", "prompt": "cobalt-33"}, "--db", cx_db, "--format", "codex")
+assert rc == 0 and "cobalt-33" in json.loads(out)["hookSpecificOutput"]["additionalContext"], (rc, out, err)
+
+# Explicit --format agy and invalid --format exit 2
+rc, out, err = hook("session-start", {"workspacePaths": ["/work/app"]}, "--db", seeded_db, "--entity", "cust_vn_01", "--format", "agy")
+assert rc == 0 and "injectSteps" in json.loads(out), (rc, out, err)
+rc, out, err = hook("session-start", {"workspacePaths": ["/work/app"]}, "--db", seeded_db, "--format", "invalid-fmt")
+assert rc == 2, f"invalid --format must exit 2, got {rc}"
+print("    PASS: Wave 5A --format codex & --format agy & invalid format exit 2")
+
+# 5. Sq8 fast-scan + exact rerank parity vs scalar cosine_blob in sqlite_repo.rul (> 512 Sq8 batch boundary + mixed codecs + FTS5 backfill + Route 2 + tie-break)
+sq8_db = os.path.join(w5a_dir, "sq8_parity.db")
+con = sqlite3.connect(sq8_db)
+con.executescript(open(schema_sql, "r", encoding="utf-8").read())
+DIM = 32
+now = int(time.time())
+
+def vn_norm(s):
+    s = s.replace("\u0111", "d").replace("\u0110", "d")
+    s = unicodedata.normalize("NFD", s)
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Mn").lower()
+
+def l2_norm(v):
+    n = math.sqrt(sum(x * x for x in v))
+    return [0.0] * len(v) if n == 0.0 else [x / n for x in v]
+
+def enc_sq8(v):
+    u = l2_norm(v)
+    mx = max(abs(x) for x in u)
+    sc = (mx / 127.0) if mx > 0.0 else 1.0
+    qs = [max(-127, min(127, int(round(x / sc)))) for x in u]
+    return b"\x02" + struct.pack("<d", sc) + struct.pack(f"<{len(qs)}b", *qs)
+
+def enc_f32(v):
+    u = l2_norm(v)
+    return b"\x01" + struct.pack(f"<{len(u)}f", *u)
+
+q_vec = l2_norm([1.0, 0.7, 0.4, 0.2] + [0.0] * (DIM - 4))
+
+def add_m(ent, text, tier, emb, valid_until=None, acc=2, ts_off=100):
+    con.execute(
+        "INSERT INTO memories(entity_id,fact_text,fact_normalized,tier,access_count,last_accessed_at,feedback_weight,created_at,valid_from,valid_until,embedding) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (ent, text, vn_norm(text), tier, acc, now - ts_off, 0.5, now - 3600, "2026-12-01", valid_until, emb),
+    )
+
+# 650 Sq8 memories (crosses SQ8_MAX_BATCH=512 across 2 batches!) + mixed f32 + zero-norm + orthogonal + tie-break + FTS5 backfill + superseded
+for i in range(650):
+    v = [0.0] * DIM
+    v[(i % (DIM - 4)) + 4] = 1.0
+    if i < 60:
+        v[0] = 0.05 + i * 0.02
+        v[1] = 0.03 + i * 0.01
+    emb = enc_sq8(v) if (i % 25 != 0) else enc_f32(v)
+    add_m("ent_sq8", f"Sq8 corpus entry number {i:04d} metric batch test", "episodic", emb, acc=1 + (i % 3), ts_off=1000 + i)
+
+# Exact top hit (Sq8)
+add_m("ent_sq8", "Primary anchor memory alpha target", "core", enc_sq8(q_vec), acc=5, ts_off=10)
+# Tie-break pair (identical Sq8 vector, identical metadata -> asc id wins)
+tie_v = enc_sq8([0.9, 0.65, 0.35, 0.15] + [0.0] * (DIM - 4))
+add_m("ent_sq8", "Tiebreak twin memory beta", "preference", tie_v, acc=3, ts_off=50)
+add_m("ent_sq8", "Tiebreak twin memory beta", "preference", tie_v, acc=3, ts_off=50)
+# FTS5 backfill hit with low positive cosine (outside Top-30 vector)
+add_m("ent_sq8", "Unique backfill needle quasar-sq8-backfill", "episodic", enc_sq8([0.04, 0.02, 0.0, 0.0, 0.99] + [0.0] * (DIM - 5)), acc=1, ts_off=200)
+# Orthogonal + zero-norm (must stay excluded from vec_rank)
+add_m("ent_sq8", "Orthogonal zero credit marker", "working", enc_sq8([0.0, 0.0, 0.0, 0.0, 0.0, 1.0] + [0.0] * (DIM - 6)))
+add_m("ent_sq8", "Zero sentinel marker", "working", b"\x00")
+# Superseded Sq8 memory for Route 2 temporal history check
+add_m("ent_sq8", "Historical superseded Sq8 record old-hq", "core", enc_sq8([0.95, 0.68, 0.38, 0.18] + [0.0] * (DIM - 4)), valid_until="2026-12-10", acc=4, ts_off=60)
+con.commit()
+con.close()
+
+def run_recall_suite(threshold_val, use_cli_flag=False):
+    p = free_port()
+    lp = os.path.join(w5a_dir, f"sq8_{threshold_val}_{int(use_cli_flag)}.log")
+    run_dir = os.path.join(w5a_dir, f"sq8_run_{threshold_val}_{int(use_cli_flag)}")
+    os.makedirs(run_dir, exist_ok=True)
+    queries = [
+        ("hybrid", {"entity_id": "ent_sq8", "query": "primary anchor alpha", "query_embedding": q_vec, "top_k": 15}),
+        ("pure-vec", {"entity_id": "ent_sq8", "query": "zzzznonmatchingtoken", "query_embedding": q_vec, "top_k": 20}),
+        ("backfill", {"entity_id": "ent_sq8", "query": "quasar-sq8-backfill", "query_embedding": q_vec, "top_k": 15}),
+        ("temporal", {"entity_id": "ent_sq8", "query": "truoc day old-hq o dau", "query_embedding": q_vec, "top_k": 15}),
+    ]
+    for name, _ in queries:
+        shutil.copy2(sq8_db, os.path.join(run_dir, f"sq8-{name}.db"))
+    env = dict(os.environ)
+    env.pop("NEP_SQ8_FAST_SCAN_THRESHOLD", None)
+    cmd = [nepd, "serve", "--data-dir", run_dir, "--listen", f"127.0.0.1:{p}"]
+    if use_cli_flag:
+        cmd += ["--sq8-fast-scan-threshold", str(threshold_val)]
+    else:
+        env["NEP_SQ8_FAST_SCAN_THRESHOLD"] = str(threshold_val)
+    proc = subprocess.Popen(cmd, stdout=open(lp, "wb"), stderr=subprocess.STDOUT, env=env)
+    try:
+        wait_health(p, proc, lp)
+        out = {}
+        for name, body in queries:
+            st, raw = hreq(p, "POST", "/v1/recall", json.dumps(body), headers={"X-Tenant-Id": f"sq8-{name}"})
+            assert st == 200, (name, st, raw)
+            out[name] = json.loads(raw)["hits"]
+        return out
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill()
+
+res_scalar = run_recall_suite(0, use_cli_flag=False)
+res_fast_env = run_recall_suite(1, use_cli_flag=False)
+res_fast_cli = run_recall_suite(1, use_cli_flag=True)
+
+for label, res_fast in (("env NEP_SQ8_FAST_SCAN_THRESHOLD=1", res_fast_env), ("cli --sq8-fast-scan-threshold 1", res_fast_cli)):
+    for qname in ("hybrid", "pure-vec", "backfill", "temporal"):
+        hs = res_scalar[qname]
+        hf = res_fast[qname]
+        assert len(hs) == len(hf) and len(hs) > 0, (label, qname, len(hs), len(hf))
+        ids_s = [h["id"] for h in hs]
+        ids_f = [h["id"] for h in hf]
+        assert ids_s == ids_f, f"ranking mismatch ({label}, {qname}): scalar={ids_s} vs fast={ids_f}"
+        for a, b in zip(hs, hf):
+            assert a["vec_rank"] == b["vec_rank"] and a["fts_rank"] == b["fts_rank"], (label, qname, a, b)
+            assert abs(a["cosine_sim"] - b["cosine_sim"]) < 1e-9, (label, qname, a["cosine_sim"], b["cosine_sim"])
+            assert "Orthogonal zero credit" not in b["fact_text"] and "Zero sentinel" not in b["fact_text"], b
+
+# Verify specific semantics on fast-scan results
+bf = [h for h in res_fast_env["backfill"] if "quasar-sq8-backfill" in h["fact_text"]]
+assert len(bf) == 1 and bf[0]["fts_rank"] >= 1 and bf[0]["cosine_sim"] > 0.02 and bf[0]["vec_rank"] >= 1, bf
+sup = [h for h in res_fast_env["temporal"] if h["is_superseded"]]
+assert len(sup) >= 1 and "old-hq" in sup[0]["fact_text"], res_fast_env["temporal"]
+print("    PASS: Wave 5A Sq8 fast-scan recall matches scalar cosine_blob 100% (650+ mixed vectors, multi-batch, backfill, tie-break, Route 2, env + CLI toggle)")
+
+# 6. PR #16 regressions: exact stored / forwarded text
+class Ingest(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    status = 200
+    bodies = []
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        type(self).bodies.append(self.rfile.read(ln).decode("utf-8"))
+        self.send_response(type(self).status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+ing = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ingest)
+ing.daemon_threads = True
+threading.Thread(target=ing.serve_forever, daemon=True).start()
+ing_url = f"http://127.0.0.1:{ing.server_address[1]}"
+
+def episodes(db):
+    if not os.path.exists(db):
+        return []
+    c = sqlite3.connect(db)
+    rows = [r[0] for r in c.execute("SELECT raw_content FROM episodes ORDER BY id")]
+    c.close()
+    return rows
+
+# 6a. inline Stop + failed forward keeps the exact text and names the cause
+msg = 'Inline exact: "quoted" \\ back\nline two tiếng Việt ' + "z" * 9000
+cases = [
+    ("down", f"http://127.0.0.1:{free_port()}", None, "server unreachable"),
+    ("401", ing_url, 401, "server returned HTTP 401"),
+    ("413", ing_url, 413, "server returned HTTP 413"),
+    ("500", ing_url, 500, "server returned HTTP 500"),
+    ("302", ing_url, 302, "server returned HTTP 302"),
+    ("badurl", "ftp://example.invalid/x", None, "server URL is invalid"),
+    ("ssrf", "http://169.254.169.254", None, "server URL blocked by SSRF guard"),
+]
+for fmt in ("claude", "codex"):
+    for name, url, code, why in cases:
+        Ingest.status = code or 200
+        db = os.path.join(w5a_dir, f"inl-{fmt}-{name}.db")
+        rc, out, err = hook("Stop", {"cwd": "/repo/inl", "session_id": "i1", "last_assistant_message": msg},
+                            "--db", db, "--server", url, "--format", fmt)
+        assert rc == 0, (fmt, name, rc, err)
+        assert episodes(db) == [msg], (fmt, name, [e[:80] for e in episodes(db)])
+        j = json.loads(out)
+        assert why in j["systemMessage"] and why in err, (fmt, name, out, err)
+        assert (j.get("continue") is True) == (fmt == "codex"), j
+Ingest.status = 200
+print("    PASS: PR16 inline fallback stores exact text; HTTP 401/413/500/302, SSRF, bad URL, unreachable told apart")
+
+def write_jsonl(name, rows):
+    p = os.path.join(w5a_dir, name)
+    with open(p, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+    return p
+
+def stop_transcript(tr, db, *extra, sid="t1", cwd="/repo/tool"):
+    return hook("Stop", {"cwd": cwd, "session_id": sid, "transcript_path": tr}, "--db", db, "--format", "claude", *extra)
+
+# 6b. tool_result lines (type:user) do not start a new turn
+def nested(kind, content):
+    return {"type": kind, "message": {"role": kind, "content": content}}
+
+tool_rows = [
+    nested("user", "OLDPROMPT"),
+    nested("assistant", [{"type": "text", "text": "OLDANSWER"}]),
+    nested("user", [{"type": "image", "source": {}}, {"type": "text", "text": "REALPROMPT"}]),
+    nested("assistant", [{"type": "text", "text": "STEP1"}, {"type": "tool_use", "id": "x", "name": "n", "input": {}}]),
+    nested("user", [{"type": "tool_result", "tool_use_id": "x", "content": [{"type": "text", "text": "TOOLOUT"}]}]),
+    nested("assistant", [{"type": "text", "text": "FINAL"}]),
+]
+tr = write_jsonl("tool.jsonl", tool_rows)
+db = os.path.join(w5a_dir, "tool.db")
+rc, out, err = stop_transcript(tr, db)
+assert rc == 0 and episodes(db) == ["REALPROMPT", "STEP1", "FINAL"], (rc, out, err, episodes(db))
+Ingest.bodies.clear()
+rc, out, err = stop_transcript(tr, os.path.join(w5a_dir, "tool-srv.db"), "--server", ing_url)
+assert rc == 0 and json.loads(Ingest.bodies[0])["raw_content"] == "user: REALPROMPT\nassistant: STEP1\nassistant: FINAL", (err, Ingest.bodies)
+print("    PASS: PR16 tool turn keeps the user prompt (local + forwarded)")
+
+# 6c. PII is scanned on the full text, before the 16384-byte cut
+card = "4111 1111 1111 1111"
+for n, off in enumerate((16370, 16376, 16380)):
+    text = "a" * (off - 1) + " " + card + " tail"
+    for label, extra in (("local", ()), ("fwd", ("--server", ing_url))):
+        Ingest.bodies.clear()
+        db = os.path.join(w5a_dir, f"cut-{off}-{label}.db")
+        rc, out, err = hook("Stop", {"cwd": "/repo/cut", "last_assistant_message": text}, "--db", db, "--format", "claude", *extra)
+        assert rc == 0 and episodes(db) == [] and Ingest.bodies == [], (off, label, err)
+        tr = write_jsonl(f"cut-{off}-{label}.jsonl", [{"role": "user", "content": "safe prompt"}, {"role": "assistant", "content": text}])
+        rc, out, err = stop_transcript(tr, db, *extra)
+        stored = "".join(episodes(db)) + "".join(Ingest.bodies)
+        assert rc == 0 and "safe prompt" in stored and "4111" not in stored, (off, label, err)
+print("    PASS: PR16 card at the truncation boundary never stored or forwarded")
+
+# 6d. session_id / entity_id are scanned too
+tr = write_jsonl("ids.jsonl", [{"role": "user", "content": "ids prompt"}])
+for bad in ("sk-proj-abcdef1234567890", card):
+    Ingest.bodies.clear()
+    rc, out, err = stop_transcript(tr, os.path.join(w5a_dir, "ids.db"), "--server", ing_url, sid=bad)
+    body = json.loads(Ingest.bodies[0])
+    assert body["session_id"] == "default" and body["raw_content"] == "user: ids prompt", body
+for i, (cwd, extra) in enumerate((
+    ("/repo/x", ("--entity", "r_sk-proj-abcdef1234567890")),
+    ("/w/" + card, ()),
+    ("/w/" + card + "/" + "d" * 200, ()),
+)):
+    Ingest.bodies.clear()
+    db = os.path.join(w5a_dir, f"ent-{i}.db")
+    rc, out, err = stop_transcript(tr, db, "--server", ing_url, *extra, cwd=cwd)
+    assert rc == 0 and json.loads(out) == {} and "entity id looks like" in err, (i, out, err)
+    assert Ingest.bodies == [] and not os.path.exists(db), (i, Ingest.bodies)
+rc, out, err = stop_transcript(tr, os.path.join(w5a_dir, "ent-ok.db"), cwd="/w/password-manager")
+assert rc == 0 and episodes(os.path.join(w5a_dir, "ent-ok.db")) == ["ids prompt"], (out, err)
+print("    PASS: PR16 secrets in session_id / entity_id never reach DB or server")
+
+# 6e. http://localhost reaches an IPv4-only listener
+for host in ("localhost", "LocalHost"):
+    Ingest.bodies.clear()
+    db = os.path.join(w5a_dir, f"lh-{host}.db")
+    rc, out, err = stop_transcript(tr, db, "--server", f"http://{host}:{ing.server_address[1]}")
+    assert rc == 0 and len(Ingest.bodies) == 1 and episodes(db) == [], (host, err)
+ing.shutdown()
+r = subprocess.run([nepd, "--help"], capture_output=True, timeout=10)
+assert b"default: 0, env: NEP_SQ8_FAST_SCAN_THRESHOLD" in r.stdout + r.stderr, (r.stdout, r.stderr)
+print("    PASS: PR16 http://localhost forwards over IPv4; Sq8 fast-scan is opt-in by default")
+PYEOF
+# --- /WAVE5A ---
+
+echo "==> [10/10] All NEP Waves 1–5A E2E integration, concurrency stress, security, TLS, multi-tenant LRU, MCP server, circuit breaker, Qdrant adapter, lifecycle hooks, multi-agent formats, Sq8 fast-scan, and benchmark checks PASSED!"

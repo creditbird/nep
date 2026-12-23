@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Sq8 fast-scan is off by default (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`); it stays available as an opt-in.
+
+### Fixed
+- `nepd hook on-stop`: a failed `--server` forward no longer corrupts the inline message saved locally, and reports HTTP status, SSRF block, bad URL or unreachable (claude/codex: `systemMessage`).
+- Tool-result lines no longer cut the user prompt out of the last turn.
+- PII is scanned before truncation and also on `session_id` / `entity_id`.
+- `http://localhost` is forwarded over IPv4.
+
 ### Documentation
 - Redesigned `README.md` for quick onboarding and added `README.vi.md`.
 - Added open-source community health files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `NOTICE`, `CHANGELOG.md`, and GitHub Issue/PR templates).
