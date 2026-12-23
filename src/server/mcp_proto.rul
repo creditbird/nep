@@ -22,6 +22,7 @@ const TX_BODY = 256
 const MAX_REQ = 524288
 const ID_OFF = 788480
 const ID_MAX = 128
+const DEF_ENT_OFF = 788608
 const ENT_DST = 786432
 const TEN_DST = 787456
 const WRAP_OFF = 2097152
@@ -39,12 +40,16 @@ const META_TX_START = 11
 const META_TENANT_LEN = 14
 const META_IDLEN = 20
 const META_HVLEN = 21
+const META_DEF_ENT_LEN = 22
 
 const KIND_NUMBER = 4
 const KIND_STRING = 5
 const KIND_OBJECT = 7
 const ROUTE_CONTEXT = 2
+const ROUTE_FLUSH = 7
 const ROUTE_DONE = 8
+const ROUTE_LIST_ENTITIES = 9
+const ROUTE_SYNC_CANONICAL = 10
 
 import region srv.rx 0
 import region srv.tx 1
@@ -64,10 +69,10 @@ import func json::node_len 6
 import func json::obj_find_key 7
 import func json::unescape_str 8
 
-export func mcp_proto::prepare 39
-export func mcp_proto::wrap_result 40
-export func mcp_proto::deframe_stdio 41
-export func mcp_proto::rewrite_path 42
+export func mcp_proto::prepare 41
+export func mcp_proto::wrap_result 42
+export func mcp_proto::deframe_stdio 43
+export func mcp_proto::rewrite_path 44
 
 proof 1 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
 proof 2 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
@@ -92,6 +97,12 @@ data seg 0 {
   T_SAVE = "memory_save"
   T_FB = "memory_record_feedback"
   T_INV = "memory_invalidate_fact"
+  T_LIST = "memory_list_entities"
+  T_SYNC = "memory_sync_canonical"
+  T_FLUSH = "memory_flush"
+  S_DEF_ENT = "default"
+  S_ENT_KEY_COMMA = ",\"entity_id\":\""
+  S_ENT_KEY_ONLY = "\"entity_id\":\""
   K_ENTITY = "entity_id"
   K_TENANT = "tenant_id"
   K_CONTENT = "content"
@@ -138,11 +149,14 @@ data seg 0 {
   S_TL_HEAD = "{\"tools\":["
   S_TL_COMMA = ","
   S_TL_TAIL = "]}}"
-  S_TL_0 = "{\"name\":\"memory_get_context_bundle\",\"description\":\"Return the entity context bundle: hot summary plus the highest-ranked active memories, rendered as escaped XML.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\"],\"additionalProperties\":false}}"
-  S_TL_1 = "{\"name\":\"memory_recall\",\"description\":\"Hybrid recall over the entity memories (vector, full-text and graph signals fused by rank).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"query\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096,\"description\":\"Natural-language search text.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":8,\"description\":\"Maximum memories to return (alias of top_k).\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\",\"query\"],\"additionalProperties\":false}}"
-  S_TL_2 = "{\"name\":\"memory_save\",\"description\":\"Save a conversation turn for an entity; facts are extracted asynchronously. PII is rejected.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"session_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Conversation or session identifier.\"},\"content\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Raw text to remember (alias of raw_content).\"},\"facts\":{\"type\":\"array\",\"maxItems\":64,\"description\":\"Optional pre-extracted facts; each item uses the REST ingest fact shape.\"},\"session_end\":{\"type\":\"boolean\",\"default\":false,\"description\":\"True when the session is finished and the debounce buffer must be flushed.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\",\"session_id\"],\"additionalProperties\":false}}"
-  S_TL_3 = "{\"name\":\"memory_record_feedback\",\"description\":\"Record explicit or implicit feedback for recalled memories; updates their EMA score.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"memory_ids\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":100,\"items\":{\"type\":\"integer\",\"minimum\":1},\"description\":\"Memories that were shown.\"},\"reward\":{\"type\":\"number\",\"minimum\":-1,\"maximum\":1,\"description\":\"Reward signal in [-1, 1].\"},\"explicit\":{\"type\":\"boolean\",\"default\":false,\"description\":\"True when the reward was given explicitly by the user.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\",\"memory_ids\",\"reward\"],\"additionalProperties\":false}}"
-  S_TL_4 = "{\"name\":\"memory_invalidate_fact\",\"description\":\"Close the validity window of one fact (bi-temporal invalidation).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Entity whose memory is addressed.\"},\"memory_id\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Memory to invalidate.\"},\"valid_until\":{\"type\":\"string\",\"maxLength\":64,\"description\":\"Optional ISO-8601 timestamp; defaults to now.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"entity_id\",\"memory_id\"],\"additionalProperties\":false}}"
+  S_TL_0 = "{\"name\":\"memory_get_context_bundle\",\"description\":\"Return the entity context bundle: hot summary plus the highest-ranked active memories, rendered as escaped XML.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Optional entity id (defaults to NEP_DEFAULT_ENTITY or workspace basename).\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"additionalProperties\":false}}"
+  S_TL_1 = "{\"name\":\"memory_recall\",\"description\":\"Hybrid recall over the entity memories (vector, full-text and graph signals fused by rank).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Optional entity id (defaults to NEP_DEFAULT_ENTITY or workspace basename).\"},\"query\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096,\"description\":\"Natural-language search text.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":8,\"description\":\"Maximum memories to return (alias of top_k).\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"query\"],\"additionalProperties\":false}}"
+  S_TL_2 = "{\"name\":\"memory_save\",\"description\":\"Save a conversation turn for an entity; facts are extracted asynchronously. PII is rejected.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Optional entity id (defaults to NEP_DEFAULT_ENTITY or workspace basename).\"},\"session_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Optional conversation or session identifier (defaults to default).\"},\"content\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Raw text to remember (alias of raw_content).\"},\"facts\":{\"type\":\"array\",\"maxItems\":64,\"description\":\"Optional pre-extracted facts; each item uses the REST ingest fact shape.\"},\"session_end\":{\"type\":\"boolean\",\"default\":false,\"description\":\"True when the session is finished and the debounce buffer must be flushed.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"additionalProperties\":false}}"
+  S_TL_3 = "{\"name\":\"memory_record_feedback\",\"description\":\"Record explicit or implicit feedback for recalled memories; updates their EMA score.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Optional entity id (defaults to NEP_DEFAULT_ENTITY or workspace basename).\"},\"memory_ids\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":100,\"items\":{\"type\":\"integer\",\"minimum\":1},\"description\":\"Memories that were shown.\"},\"reward\":{\"type\":\"number\",\"minimum\":-1,\"maximum\":1,\"description\":\"Reward signal in [-1, 1].\"},\"explicit\":{\"type\":\"boolean\",\"default\":false,\"description\":\"True when the reward was given explicitly by the user.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"memory_ids\",\"reward\"],\"additionalProperties\":false}}"
+  S_TL_4 = "{\"name\":\"memory_invalidate_fact\",\"description\":\"Close the validity window of one fact (bi-temporal invalidation).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Optional entity id (defaults to NEP_DEFAULT_ENTITY or workspace basename).\"},\"memory_id\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Memory to invalidate.\"},\"valid_until\":{\"type\":\"string\",\"maxLength\":64,\"description\":\"Optional ISO-8601 timestamp; defaults to now.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"required\":[\"memory_id\"],\"additionalProperties\":false}}"
+  S_TL_5 = "{\"name\":\"memory_list_entities\",\"description\":\"List entities in the memory store with active memory counts, tier breakdown, and updated_at timestamp.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"additionalProperties\":false}}"
+  S_TL_6 = "{\"name\":\"memory_sync_canonical\",\"description\":\"Trigger incremental SHA-256 sync of the configured canonical Markdown directory.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"additionalProperties\":false}}"
+  S_TL_7 = "{\"name\":\"memory_flush\",\"description\":\"Flush pending debounce sessions and return extraction and PII-guardrail statistics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Optional entity filter.\"},\"session_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"Optional session filter.\"},\"tenant_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64,\"description\":\"Optional tenant; must match the X-Tenant-Id header when both are given.\"}},\"additionalProperties\":false}}"
 }
 
 proof auto rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
@@ -191,7 +205,9 @@ proof auto rule=func_sig target=34 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=35 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=36 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=37 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=38 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=38 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=39 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=40 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=mcp_proto::prepare lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=mcp_proto::wrap_result lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=mcp_proto::deframe_stdio lo=0 hi=0 witness=i64
@@ -233,9 +249,11 @@ func_region_effect func=32 slots=0,1,2 pre=owned post=owned
 func_region_effect func=33 slots=0,1,2,3,4,6 pre=owned post=owned
 func_region_effect func=34 slots=0,1,2 pre=owned post=owned
 func_region_effect func=35 slot=3 pre=owned post=owned
-func_region_effect func=36 slots=0,2,3,4,6 pre=owned post=owned
-func_region_effect func=37 slots=0,1,2,3,4,6 pre=owned post=owned
-func_region_effect func=38 slots=0,1,2,3,4,5,6 pre=owned post=owned
+func_region_effect func=36 slots=0,2 pre=owned post=owned
+func_region_effect func=37 slots=0,2 pre=owned post=owned
+func_region_effect func=38 slots=0,2,3,4,6 pre=owned post=owned
+func_region_effect func=39 slots=0,1,2,3,4,6 pre=owned post=owned
+func_region_effect func=40 slots=0,1,2,3,4,5,6 pre=owned post=owned
 func_region_effect func=mcp_proto::prepare slots=0,1,2,3,4,5,6 pre=owned post=owned
 func_region_effect func=mcp_proto::wrap_result slots=0,1,2 pre=owned post=owned
 func_region_effect func=mcp_proto::deframe_stdio slots=1,2 pre=owned post=owned
@@ -1053,6 +1071,12 @@ local %pos = 0
 %pos = Call 9(S_TL_3.off, S_TL_3.len, %pos)
 %pos = Call 9(S_TL_COMMA.off, S_TL_COMMA.len, %pos)
 %pos = Call 9(S_TL_4.off, S_TL_4.len, %pos)
+%pos = Call 9(S_TL_COMMA.off, S_TL_COMMA.len, %pos)
+%pos = Call 9(S_TL_5.off, S_TL_5.len, %pos)
+%pos = Call 9(S_TL_COMMA.off, S_TL_COMMA.len, %pos)
+%pos = Call 9(S_TL_6.off, S_TL_6.len, %pos)
+%pos = Call 9(S_TL_COMMA.off, S_TL_COMMA.len, %pos)
+%pos = Call 9(S_TL_7.off, S_TL_7.len, %pos)
 %pos = Call 9(S_TL_TAIL.off, S_TL_TAIL.len, %pos)
 Call 17(%pos)
 End ROUTE_DONE
@@ -1086,10 +1110,123 @@ $f35_t10 = CmpEq $f35_t9 1
 If $f35_t10
   Return 6
 End
+$f35_t11 = Call 14(%off, %len, T_FLUSH.off, T_FLUSH.len)
+$f35_t12 = CmpEq $f35_t11 1
+If $f35_t12
+  Return ROUTE_FLUSH
+End
+$f35_t13 = Call 14(%off, %len, T_LIST.off, T_LIST.len)
+$f35_t14 = CmpEq $f35_t13 1
+If $f35_t14
+  Return ROUTE_LIST_ENTITIES
+End
+$f35_t15 = Call 14(%off, %len, T_SYNC.off, T_SYNC.len)
+$f35_t16 = CmpEq $f35_t15 1
+If $f35_t16
+  Return ROUTE_SYNC_CANONICAL
+End
 End 0
 
-# ctx_args(args_node): context tool entity_id/tenant_id -> srv.rx / req_meta; 0 ok | 1 invalid
+# Func 36: put_def_ent_to_rx(dst) -> length written to srv.rx[dst..]
 Func 36
+local %dst = 0
+local %dlen = 1
+local %i = 2
+%dlen = RegionLoad i64x1 2 META_DEF_ENT_LEN
+$f43_lo = CmpLt %dlen 1
+$f43_hi = CmpGt %dlen 256
+$f43_bad = MaskOr $f43_lo $f43_hi
+If $f43_bad
+  %i = Call 29(S_DEF_ENT.off, S_DEF_ENT.len, %dst)
+  Return %i
+End
+%i = 0
+Block
+  Loop proof=1
+    $f43_lt = CmpLt %i %dlen
+    $f43_dn = MaskNot $f43_lt
+    BrIf $f43_dn 1
+    $f43_sp = Add DEF_ENT_OFF %i
+    $f43_b = RegionLoad u8x1 0 $f43_sp
+    $f43_dp = Add %dst %i
+    RegionStore u8x1 0 $f43_dp $f43_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %dlen
+
+# Func 37: inject_def_ent(n) -> new_n | -1 (injects "entity_id":"<default>" into srv.rx[0..n))
+Func 37
+local %n = 0
+local %dlen = 1
+local %j = 2
+local %is_empty = 3
+local %p = 4
+local %k = 5
+local %ch = 6
+%dlen = RegionLoad i64x1 2 META_DEF_ENT_LEN
+$f44_lo = CmpLt %dlen 1
+$f44_hi = CmpGt %dlen 256
+$f44_bad = MaskOr $f44_lo $f44_hi
+If $f44_bad
+  %dlen = S_DEF_ENT.len
+End
+$f44_sz0 = Add %n %dlen
+$f44_sz1 = Add $f44_sz0 24
+$f44_ovf = CmpGt $f44_sz1 MAX_REQ
+$f44_sm = CmpLt %n 2
+$f44_any = MaskOr $f44_ovf $f44_sm
+If $f44_any
+  Return -1
+End
+%is_empty = 0
+%j = Sub %n 2
+Block
+  Loop proof=4
+    $f44_ge = CmpLt %j 0
+    BrIf $f44_ge 1
+    $f44_rb = RegionLoad u8x1 0 %j
+    %ch = Cast $f44_rb
+    $f44_w0 = CmpEq %ch 32
+    $f44_w1 = CmpEq %ch 9
+    $f44_w2 = CmpEq %ch 10
+    $f44_w3 = CmpEq %ch 13
+    $f44_wa = MaskOr $f44_w0 $f44_w1
+    $f44_wb = MaskOr $f44_w2 $f44_w3
+    $f44_ws = MaskOr $f44_wa $f44_wb
+    $f44_nws = MaskNot $f44_ws
+    If $f44_nws
+      $f44_lbr = CmpEq %ch 123
+      If $f44_lbr
+        %is_empty = 1
+      End
+      Br 2
+    End
+    %j = Sub %j 1
+    Br 0
+  End
+End
+%p = Sub %n 1
+$f44_em = CmpEq %is_empty 1
+If $f44_em
+  %k = Call 29(S_ENT_KEY_ONLY.off, S_ENT_KEY_ONLY.len, %p)
+Else
+  %k = Call 29(S_ENT_KEY_COMMA.off, S_ENT_KEY_COMMA.len, %p)
+End
+%p = Add %p %k
+%k = Call 36(%p)
+%p = Add %p %k
+$f44_q = Cast u8x1 34
+RegionStore u8x1 0 %p $f44_q
+%p = Add %p 1
+$f44_rb2 = Cast u8x1 125
+RegionStore u8x1 0 %p $f44_rb2
+%p = Add %p 1
+End %p
+
+# ctx_args(args_node): context tool entity_id/tenant_id -> srv.rx / req_meta; 0 ok | 1 invalid
+Func 38
 local %an = 0
 local %en = 1
 local %tn = 2
@@ -1101,65 +1238,68 @@ local %b = 7
 %en = Call 13(%an, K_ENTITY.off, K_ENTITY.len)
 $f36_t1 = CmpLt %en 0
 If $f36_t1
-  Return 1
-End
-$f36_t2 = Call json::node_kind(%en)
-$f36_t3 = CmpEq $f36_t2 KIND_STRING
-$f36_t4 = MaskNot $f36_t3
-If $f36_t4
-  Return 1
-End
-%L = Call json::unescape_str(%en, 0)
-$f36_t5 = CmpLt %L 1
-$f36_t6 = CmpGt %L 256
-$f36_t7 = MaskOr $f36_t5 $f36_t6
-If $f36_t7
-  Return 1
-End
-%i = 0
-Block
-  Loop proof=2
-    $f36_t8 = CmpLt %i %L
-    $f36_t9 = MaskNot $f36_t8
-    BrIf $f36_t9 1
-    $f36_t10 = RegionLoad u8x1 6 %i
-    %a = Cast $f36_t10
-    $f36_t11 = CmpLt %a 32
-    $f36_t12 = CmpEq %a 127
-    $f36_t13 = MaskOr $f36_t11 $f36_t12
-    $f36_t14 = CmpEq %a 47
-    $f36_t15 = MaskOr $f36_t13 $f36_t14
-    If $f36_t15
-      Return 1
-    End
-    $f36_t16 = Add ENT_DST %i
-    $f36_t17 = RegionLoad u8x1 6 %i
-    RegionStore u8x1 0 $f36_t16 $f36_t17
-    %i = Add %i 1
-    Br 0
+  %L = Call 36(ENT_DST)
+  RegionStore i64x1 2 META_ENTITY_OFF ENT_DST
+  RegionStore i64x1 2 META_ENTITY_LEN %L
+Else
+  $f36_t2 = Call json::node_kind(%en)
+  $f36_t3 = CmpEq $f36_t2 KIND_STRING
+  $f36_t4 = MaskNot $f36_t3
+  If $f36_t4
+    Return 1
   End
-End
-$f36_t18 = CmpGt %L 2
-$f36_t19 = MaskNot $f36_t18
-If $f36_t19
-  $f36_t20 = RegionLoad u8x1 6 0
-  %a = Cast $f36_t20
-  $f36_t21 = CmpEq %a 46
-  If $f36_t21
-    $f36_t22 = CmpEq %L 1
-    If $f36_t22
-      Return 1
-    End
-    $f36_t23 = RegionLoad u8x1 6 1
-    %b = Cast $f36_t23
-    $f36_t24 = CmpEq %b 46
-    If $f36_t24
-      Return 1
+  %L = Call json::unescape_str(%en, 0)
+  $f36_t5 = CmpLt %L 1
+  $f36_t6 = CmpGt %L 256
+  $f36_t7 = MaskOr $f36_t5 $f36_t6
+  If $f36_t7
+    Return 1
+  End
+  %i = 0
+  Block
+    Loop proof=2
+      $f36_t8 = CmpLt %i %L
+      $f36_t9 = MaskNot $f36_t8
+      BrIf $f36_t9 1
+      $f36_t10 = RegionLoad u8x1 6 %i
+      %a = Cast $f36_t10
+      $f36_t11 = CmpLt %a 32
+      $f36_t12 = CmpEq %a 127
+      $f36_t13 = MaskOr $f36_t11 $f36_t12
+      $f36_t14 = CmpEq %a 47
+      $f36_t15 = MaskOr $f36_t13 $f36_t14
+      If $f36_t15
+        Return 1
+      End
+      $f36_t16 = Add ENT_DST %i
+      $f36_t17 = RegionLoad u8x1 6 %i
+      RegionStore u8x1 0 $f36_t16 $f36_t17
+      %i = Add %i 1
+      Br 0
     End
   End
+  $f36_t18 = CmpGt %L 2
+  $f36_t19 = MaskNot $f36_t18
+  If $f36_t19
+    $f36_t20 = RegionLoad u8x1 6 0
+    %a = Cast $f36_t20
+    $f36_t21 = CmpEq %a 46
+    If $f36_t21
+      $f36_t22 = CmpEq %L 1
+      If $f36_t22
+        Return 1
+      End
+      $f36_t23 = RegionLoad u8x1 6 1
+      %b = Cast $f36_t23
+      $f36_t24 = CmpEq %b 46
+      If $f36_t24
+        Return 1
+      End
+    End
+  End
+  RegionStore i64x1 2 META_ENTITY_OFF ENT_DST
+  RegionStore i64x1 2 META_ENTITY_LEN %L
 End
-RegionStore i64x1 2 META_ENTITY_OFF ENT_DST
-RegionStore i64x1 2 META_ENTITY_LEN %L
 %tn = Call 13(%an, K_TENANT.off, K_TENANT.len)
 $f36_t25 = CmpLt %tn 0
 $f36_t26 = MaskNot $f36_t25
@@ -1226,7 +1366,7 @@ End
 End 0
 
 # do_tools_call(params_node | -1): validates a tools/call request and rewrites it into a REST-style call
-Func 37
+Func 39
 local %pn = 0
 local %nn = 1
 local %an = 2
@@ -1296,12 +1436,15 @@ Else
   End
   %n = Call 28(%ro, %rl, 0)
 End
-$f37_t24 = CmpLt %an 0
-$f37_t25 = MaskNot $f37_t24
-If $f37_t25
-  $f37_t26 = CmpEq %route ROUTE_CONTEXT
-  If $f37_t26
-    %ec = Call 36(%an)
+$f37_t26 = CmpEq %route ROUTE_CONTEXT
+If $f37_t26
+  $f37_ctx_noa = CmpLt %an 0
+  If $f37_ctx_noa
+    %ec = Call 36(ENT_DST)
+    RegionStore i64x1 2 META_ENTITY_OFF ENT_DST
+    RegionStore i64x1 2 META_ENTITY_LEN %ec
+  Else
+    %ec = Call 38(%an)
     $f37_t27 = CmpEq %ec 0
     $f37_t28 = MaskNot $f37_t27
     If $f37_t28
@@ -1309,6 +1452,30 @@ If $f37_t25
       Return $f37_t29
     End
   End
+End
+$f37_need_e0 = CmpGt %route 2
+$f37_need_e1 = CmpLt %route 7
+$f37_need_e = MaskAnd $f37_need_e0 $f37_need_e1
+If $f37_need_e
+  %vn = -1
+  $f37_ha0 = CmpLt %an 0
+  $f37_ha1 = MaskNot $f37_ha0
+  If $f37_ha1
+    %vn = Call 13(%an, K_ENTITY.off, K_ENTITY.len)
+  End
+  $f37_no_ent = CmpLt %vn 0
+  If $f37_no_ent
+    %n = Call 37(%n)
+    $f37_ibad = CmpLt %n 0
+    If $f37_ibad
+      $f37_iret = Call 18(4)
+      Return $f37_iret
+    End
+  End
+End
+$f37_t24 = CmpLt %an 0
+$f37_t25 = MaskNot $f37_t24
+If $f37_t25
   $f37_t30 = CmpEq %route 4
   If $f37_t30
     %vn = Call 13(%an, K_CONTENT.off, K_CONTENT.len)
@@ -1352,7 +1519,7 @@ RegionStore i64x1 2 META_ROUTE %route
 End %route
 
 # prep(): validates the HTTP envelope + JSON-RPC request, answers protocol methods, rewrites tools/call
-Func 38
+Func 40
 local %hv = 0
 local %hl = 1
 local %accv = 2
@@ -1504,16 +1671,16 @@ End
 $f38_t62 = Call 14(%moff, %mlen, M_TCALL.off, M_TCALL.len)
 $f38_t63 = CmpEq $f38_t62 1
 If $f38_t63
-  $f38_t64 = Call 37(%pn)
+  $f38_t64 = Call 39(%pn)
   Return $f38_t64
 End
 $f38_t65 = Call 18(3)
 End $f38_t65
 
-# mcp_proto::prepare(): entry used by the HTTP/stdio loop after parse_request; returns route 2..6 or 8 (response framed)
+# mcp_proto::prepare(): entry used by the HTTP/stdio loop after parse_request; returns route 2..7,9,10 or 8 (response framed)
 Func mcp_proto::prepare
 local %r = 0
-%r = Call 38()
+%r = Call 40()
 RegionStore i64x1 2 META_ROUTE %r
 End %r
 

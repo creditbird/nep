@@ -131,6 +131,8 @@ Plugin dựng sẵn nằm tại [`plugins/nep/`](plugins/nep/). Các lệnh hook
 - `nepd hook pre-invocation` — bơm `<recalled_memories>` liên quan cho đúng lượt hỏi hiện tại (không làm phình ngữ cảnh).
 - `nepd hook on-stop` — ghi nhận lượt hội thoại vừa kết thúc qua bộ lọc PII.
 
+Mặc định hook in JSON kiểu Antigravity (`agy`). Claude Code cần `--format claude`, Codex cần `--format codex` (hoặc `NEP_HOOK_FORMAT`). `nepd connect claude-code` tự ghi `--format claude`; chạy lại lệnh này để nâng cấp hook cũ còn thiếu.
+
 ## HTTP API & CLI
 
 | Endpoint / Lệnh | Chức năng |

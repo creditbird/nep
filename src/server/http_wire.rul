@@ -152,6 +152,7 @@ data seg 0 {
   S_MSG_DEBFULL = "debounce_queue_full"
   S_MSG_BATCH = "batch_too_large"
   S_MSG_SSRF = "ssrf_blocked"
+  S_MSG_CANON_NC = "canonical_dir_not_configured"
   S_HEX = "0123456789abcdef"
   S_ESC_U00 = "\\u00"
   S_ZERO_F = "0.0"
@@ -1837,6 +1838,11 @@ $f7_c19 = CmpEq %code_id 19
 If $f7_c19
   %msg_off = S_MSG_BATCH.off
   %msg_len = S_MSG_BATCH.len
+End
+$f7_c21 = CmpEq %code_id 21
+If $f7_c21
+  %msg_off = S_MSG_CANON_NC.off
+  %msg_len = S_MSG_CANON_NC.len
 End
 $f7_c20 = CmpEq %code_id 20
 If $f7_c20

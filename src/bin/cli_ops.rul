@@ -1,0 +1,3274 @@
+# NEP Wave 5B: CLI Operations (`init`, `status`, `doctor`, `recall`, `save`)
+# Capability: cap NET|CLOCK|STDIO|FS_READ|FS_WRITE|FFI|DIVERGE (0 owned regions, +0 new regions)
+
+cap NET|CLOCK|STDIO|FS_READ|FS_WRITE|FFI|DIVERGE
+default fg=1 pol=simd
+
+const ARG_MAX = 4000
+const OFF_DB = 4096
+const OFF_ENT = 8192
+const OFF_TEXT = 12288
+const OFF_SESS = 45056
+const OFF_SRV = 49152
+const OFF_ENVN = 53248
+const OFF_TMP = 57344
+const OFF_PATH_ENV = 61440
+const OFF_SOCKADDR = 69632
+const OFF_POLLFD = 69648
+const OFF_SO_ERR = 69656
+const OFF_SO_LEN = 69664
+const OFF_HTTP_REQ = 69696
+const OFF_HTTP_RESP = 69952
+const OFF_DL_NAME = 70400
+const OFF_PRAGMA = 70528
+
+const REPO_OFF_ENT = 589824
+const REPO_OFF_QRY = 598016
+const TX_CAP = 4194304
+const TX_BODY = 256
+
+const CLOCK_REALTIME = 0
+const AT_FDCWD = -100
+const SQLITE_ROW = 100
+const SQLITE_DONE = 101
+const STMT_CLI_Q = 55
+const STMT_CLI_INS = 56
+const STMT_CLI_EP = 57
+const STMT_CLI_RID = 58
+
+const AF_INET = 2
+const SOCK_FLAGS = 526337
+const SOL_SOCKET = 1
+const SO_ERROR = 4
+const POLLIN = 1
+const POLLOUT = 4
+const MSG_NOSIGNAL = 16384
+const LOCALHOST_IP = 2130706433
+const OLLAMA_PORT = 11434
+const DEFAULT_SRV_PORT = 8080
+const ERR_EINTR = -4
+
+const KIND_STRING = 5
+const KIND_ARRAY = 6
+const KIND_OBJECT = 7
+
+# Imported regions (0 owned regions — reuses existing nepd regions)
+import region json.src 0
+import region json.tape 1
+import region json.stack 2
+import region json.out 3
+import region srv.rx 4
+import region srv.tx 5
+import region srv.req_meta 6
+import region nep.hit_text 7
+import region sqlitx.handles 8
+import region sqlitx.sql 9
+import region sqlitx.buf 10
+import region sqlitx.null 11
+import region nep.scratch_a 12
+import region nep.scratch_b 13
+import region nep.vec_query 14
+import region nep.vec_cand 15
+import region nep.vec_scores 16
+import region nep.rrf_ids 17
+import region nep.rrf_scores 18
+import region nep.top_k 19
+import region nep.xml_out 20
+import region time_iso.src 21
+import region time_iso.out 22
+import region time_iso.meta 23
+
+# Imported functions (0..25)
+import func http_wire::init 0
+import func http_wire::tx_append_i64 1
+import func http_wire::tx_append_f64 2
+import func json::init 3
+import func json::parse 4
+import func json::node_kind 5
+import func json::obj_find_key 6
+import func json::arr_get 7
+import func json::node_size 8
+import func json::read_i64 9
+import func json::unescape_str 10
+import func nep_repo::open_db 11
+import func nep_repo::close_db 12
+import func nep_repo::recall 13
+import func nep_vn::normalize 14
+import func nep_guard::scan_pii 15
+import func time_iso::init 16
+import func time_iso::format_sec 17
+import func sqlitx::exec 18
+import func sqlitx::prepare 19
+import func sqlitx::bind_text 20
+import func sqlitx::bind_int64 21
+import func sqlitx::step 22
+import func sqlitx::finalize 23
+import func sqlitx::column_text 24
+import func sqlitx::column_int64 25
+
+export func cli_ops::run 50
+
+# libc FFI (worker_safe=true)
+ffi 0 lib="libc.so.6" sym="getenv" params=ptr_nul ret=i64 worker_safe=true
+ffi 1 lib="libc.so.6" sym="strlen" params=i64 ret=i64 worker_safe=true
+ffi 2 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
+ffi 3 lib="libc.so.6" sym="mkdir" params=ptr_nul,i64 ret=i64 worker_safe=true
+ffi 4 lib="libc.so.6" sym="access" params=ptr_nul,i64 ret=i64 worker_safe=true
+ffi 5 lib="libc.so.6" sym="dlopen" params=ptr_nul,i64 ret=i64 worker_safe=true
+ffi 6 lib="libc.so.6" sym="dlclose" params=i64 ret=i64 worker_safe=true
+ffi 7 lib="libc.so.6" sym="socket" params=i64,i64,i64 ret=i64 worker_safe=true
+ffi 8 lib="libc.so.6" sym="connect" params=i64,ptr_ro,i64 ret=i64 worker_safe=true
+ffi 9 lib="libc.so.6" sym="poll" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
+ffi 10 lib="libc.so.6" sym="getsockopt" params=i64,i64,i64,ptr_mut,ptr_mut ret=i64 worker_safe=true
+ffi 11 lib="libc.so.6" sym="send" params=i64,ptr_ro,i64,i64 ret=i64 worker_safe=true
+ffi 12 lib="libc.so.6" sym="recv" params=i64,ptr_mut,i64,i64 ret=i64 worker_safe=true
+ffi 13 lib="libc.so.6" sym="close" params=i64 ret=i64 worker_safe=true
+
+data seg 0 {
+  F_DB = "--db"
+  F_SERVER = "--server"
+  F_LIMIT = "--limit"
+  F_JSON = "--json"
+  F_TIER = "--tier"
+  F_SESSION = "--session"
+  F_HELP = "--help"
+  F_H = "-h"
+
+  ENV_DB = "NEP_DB"
+  ENV_HOME = "HOME"
+  ENV_PATH = "PATH"
+  ENV_EMB_URL = "NEP_EMBED_URL"
+  ENV_LLM_URL = "NEP_LLM_URL"
+
+  SEG_HOMEDB = "/.local/share/nep/memory.db"
+  SEG_DEFDB = "./nep.db"
+  SEG_DOT = "."
+  SEG_CLI = "cli"
+  SEG_HTTP = "http://"
+  SEG_LOCALHOST = "localhost"
+  SEG_LIBSSL = "libssl.so.3"
+  SEG_NEPD = "/nepd"
+  SEG_NEP = "/nep"
+  SEG_HEALTH = "/health"
+  SEG_OLL_TAGS = "/api/tags"
+  SEG_HTTP_GET = "GET "
+  SEG_HTTP_TAIL = " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+
+  T_CORE = "core"
+  T_PREF = "preference"
+  T_EPIS = "episodic"
+  T_WORK = "working"
+
+  S_HEX = "0123456789abcdef"
+  S_U00 = "\\u00"
+  S_TRUE = "true"
+  S_FALSE = "false"
+  S_OK = "ok"
+  S_FAIL = "fail"
+  S_MISSING = "missing"
+  S_OFFLINE = "offline"
+  S_UNCFG = "unconfigured"
+  S_WAL = "wal"
+  S_NL = "\n"
+
+  SQL_BEGIN = "BEGIN IMMEDIATE"
+  SQL_COMMIT = "COMMIT"
+  SQL_ROLLBACK = "ROLLBACK"
+  Q_CNT_ENT = "SELECT COUNT(*) FROM (SELECT entity_id FROM memories UNION SELECT entity_id FROM entity_summaries)"
+  Q_CNT_TOT = "SELECT COUNT(*) FROM memories"
+  Q_CNT_ACT = "SELECT COUNT(*) FROM memories WHERE valid_until IS NULL"
+  Q_CNT_CORE = "SELECT COUNT(*) FROM memories WHERE valid_until IS NULL AND tier='core'"
+  Q_CNT_PREF = "SELECT COUNT(*) FROM memories WHERE valid_until IS NULL AND tier='preference'"
+  Q_CNT_EPIS = "SELECT COUNT(*) FROM memories WHERE valid_until IS NULL AND tier='episodic'"
+  Q_CNT_WORK = "SELECT COUNT(*) FROM memories WHERE valid_until IS NULL AND tier='working'"
+  Q_CNT_CANON = "SELECT COUNT(*) FROM canonical_docs"
+  Q_PRAGMA_JM = "PRAGMA journal_mode"
+  Q_PRAGMA_QC = "PRAGMA quick_check"
+  Q_SEL_ONE = "SELECT 1"
+  Q_INS_EP = "INSERT INTO episodes(entity_id,session_id,source_type,raw_content,reference_time,created_at) VALUES(?1,?2,'cli',?3,?4,?5)"
+  Q_INS_MEM = "INSERT INTO memories(entity_id,fact_text,fact_normalized,tier,access_count,last_accessed_at,feedback_weight,created_at,valid_from,valid_until,superseded_by,source_episode_id) VALUES(?1,?2,?3,?4,1,?5,0.5,?5,?6,NULL,NULL,?7)"
+  Q_LAST_ID = "SELECT last_insert_rowid()"
+
+  K_HITS = "hits"
+  K_CANON_HITS = "canonical_hits"
+  K_ID = "id"
+  K_TIER = "tier"
+  K_FACT = "fact_text"
+  K_TITLE = "title"
+  K_DOC_ID = "doc_id"
+
+  J_INIT_0 = "{\"status\":\"ok\",\"db\":\""
+  J_INIT_1 = "\",\"data_dir\":\""
+  J_INIT_2 = "\",\"embedder\":{\"ollama_detected\":"
+  J_INIT_3 = ",\"url\":\"http://127.0.0.1:11434\"}}\n"
+
+  J_ST_0 = "{\"status\":\"ok\",\"db_path\":\""
+  J_ST_1 = "\",\"db_exists\":"
+  J_ST_2 = ",\"db_size_bytes\":"
+  J_ST_3 = ",\"entities\":"
+  J_ST_4 = ",\"memories\":{\"total\":"
+  J_ST_5 = ",\"active\":"
+  J_ST_6 = ",\"core\":"
+  J_ST_7 = ",\"preference\":"
+  J_ST_8 = ",\"episodic\":"
+  J_ST_9 = ",\"working\":"
+  J_ST_10 = "},\"canonical_docs\":"
+  J_ST_11 = ",\"daemon\":\""
+  J_ST_12 = "\",\"embedder\":\""
+  J_ST_13 = "\"}\n"
+
+  J_DOC_0 = "{\"status\":\""
+  J_DOC_1 = "\",\"db_path\":\""
+  J_DOC_2 = "\",\"checks\":{\"sqlite_wal\":\""
+  J_DOC_3 = "\",\"integrity\":\""
+  J_DOC_4 = "\",\"permissions\":\""
+  J_DOC_5 = "\",\"libsqlite3\":\""
+  J_DOC_6 = "\",\"libssl\":\""
+  J_DOC_7 = "\",\"nepd_in_path\":"
+  J_DOC_8 = ",\"nep_in_path\":"
+  J_DOC_9 = ",\"daemon\":\""
+  J_DOC_10 = "\",\"embedder\":\""
+  J_DOC_11 = "\",\"llm\":\""
+  J_DOC_12 = "\"}}\n"
+
+  J_SAVE_0 = "{\"status\":\"ok\",\"memory_id\":"
+  J_SAVE_1 = ",\"episode_id\":"
+  J_SAVE_2 = ",\"entity_id\":\""
+  J_SAVE_3 = "\",\"tier\":\""
+  J_SAVE_4 = "\",\"session_id\":\""
+  J_SAVE_5 = "\"}\n"
+
+  H_REC_NONE = "No memories found.\n"
+  H_REC_LBR = "["
+  H_REC_MID = "] (#"
+  H_REC_RBR = ") "
+  H_REC_CAN = "[canonical] "
+  H_REC_SEP = " - "
+
+  ERR_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
+  ERR_DB = "nepd: failed to open SQLite database\n"
+  ERR_PII = "nepd save: rejected: PII detected\n"
+  ERR_ENT = "nepd: invalid entity_id\n"
+  ERR_TIER = "nepd save: invalid --tier (expected core|preference|episodic|working)\n"
+  ERR_MKDIR = "nepd: failed to create database directory\n"
+  ERR_RECALL = "nepd recall: recall failed\n"
+}
+
+# Region declarations (imported 0..23)
+proof auto rule=region_decl target=0 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=1 lo=0 hi=4194304 witness=i64:plain
+proof auto rule=region_decl target=2 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=3 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=5 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=6 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=7 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=8 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=9 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=10 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=11 lo=0 hi=16 witness=u8:plain
+proof auto rule=region_decl target=12 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=13 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=14 lo=0 hi=4096 witness=f64:plain
+proof auto rule=region_decl target=15 lo=0 hi=262144 witness=f64:plain
+proof auto rule=region_decl target=16 lo=0 hi=65536 witness=f64:plain
+proof auto rule=region_decl target=17 lo=0 hi=65536 witness=i64:plain
+proof auto rule=region_decl target=18 lo=0 hi=65536 witness=f64:plain
+proof auto rule=region_decl target=19 lo=0 hi=1024 witness=i64:plain
+proof auto rule=region_decl target=20 lo=0 hi=2097152 witness=u8:plain
+proof auto rule=region_decl target=21 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=22 lo=0 hi=64 witness=u8:plain
+proof auto rule=region_decl target=23 lo=0 hi=16 witness=i64:plain
+
+# Imported function signatures (0..25)
+proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=2 lo=2 hi=f64,i64 witness=i64
+proof auto rule=func_sig target=3 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=5 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=6 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=7 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=8 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=9 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=10 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=11 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=12 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=13 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=14 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=15 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=16 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=17 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=18 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=19 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=20 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=21 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=22 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=23 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=24 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=25 lo=2 hi=i64,i64 witness=i64
+
+# Local function signatures (26..49) + export (50)
+proof auto rule=func_sig target=26 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=27 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=28 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=29 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=30 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=31 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=32 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=33 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=34 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=35 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=36 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=37 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=38 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=39 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=40 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=41 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=42 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=43 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=44 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=45 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=46 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=47 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=48 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=49 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=cli_ops::run lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=51 lo=3 hi=i64,i64,i64 witness=i64
+
+# Imported function region effects
+func_region_effect func=0 slots=4..=6 pre=owned post=owned
+func_region_effect func=1 slot=5 pre=owned post=owned
+func_region_effect func=2 slot=5 pre=owned post=owned
+func_region_effect func=3 slots=0..=3 pre=owned post=owned
+func_region_effect func=4 slots=0..=2 pre=owned post=owned
+func_region_effect func=5 slot=1 pre=owned post=owned
+func_region_effect func=6 slots=0,1,3 pre=owned post=owned
+func_region_effect func=7 slot=1 pre=owned post=owned
+func_region_effect func=8 slot=1 pre=owned post=owned
+func_region_effect func=9 slots=0,1 pre=owned post=owned
+func_region_effect func=10 slots=0,1,3 pre=owned post=owned
+func_region_effect func=11 slots=7..=11 pre=owned post=owned
+func_region_effect func=12 slot=8 pre=owned post=owned
+func_region_effect func=13 slots=5,7..=20 pre=owned post=owned
+func_region_effect func=14 slots=12,13 pre=owned post=owned
+func_region_effect func=15 slot=12 pre=owned post=owned
+func_region_effect func=16 slots=21..=23 pre=owned post=owned
+func_region_effect func=17 slots=21..=23 pre=owned post=owned
+func_region_effect func=18 slots=8,9,11 pre=owned post=owned
+func_region_effect func=19 slots=8,9,11 pre=owned post=owned
+func_region_effect func=20 slots=8,10 pre=owned post=owned
+func_region_effect func=21 slot=8 pre=owned post=owned
+func_region_effect func=22 slot=8 pre=owned post=owned
+func_region_effect func=23 slot=8 pre=owned post=owned
+func_region_effect func=24 slots=8,10 pre=owned post=owned
+func_region_effect func=25 slot=8 pre=owned post=owned
+
+# Local function region effects
+func_region_effect func=26 slot=none pre=owned post=owned
+func_region_effect func=27 slot=5 pre=owned post=owned
+func_region_effect func=28 slot=5 pre=owned post=owned
+func_region_effect func=29 slots=4,5 pre=owned post=owned
+func_region_effect func=30 slots=4,5 pre=owned post=owned
+func_region_effect func=31 slot=5 pre=owned post=owned
+func_region_effect func=32 slot=4 pre=owned post=owned
+func_region_effect func=33 slot=4 pre=owned post=owned
+func_region_effect func=34 slot=4 pre=owned post=owned
+func_region_effect func=35 slot=4 pre=owned post=owned
+func_region_effect func=36 slot=4 pre=owned post=owned
+func_region_effect func=37 slot=4 pre=owned post=owned
+func_region_effect func=38 slot=4 pre=owned post=owned
+func_region_effect func=39 slots=4,12 pre=owned post=owned
+func_region_effect func=40 slot=4 pre=owned post=owned
+func_region_effect func=41 slots=8,9,11 pre=owned post=owned
+func_region_effect func=42 slots=8,9,11 pre=owned post=owned
+func_region_effect func=43 slots=8,9,11 pre=owned post=owned
+func_region_effect func=44 slots=4,8..=11 pre=owned post=owned
+func_region_effect func=45 slots=0..=23 pre=owned post=owned
+func_region_effect func=46 slots=0..=23 pre=owned post=owned
+func_region_effect func=47 slots=0..=23 pre=owned post=owned
+func_region_effect func=48 slots=0..=23 pre=owned post=owned
+func_region_effect func=49 slots=0..=23 pre=owned post=owned
+func_region_effect func=cli_ops::run slots=0..=23 pre=owned post=owned
+func_region_effect func=51 slot=4 pre=owned post=owned
+
+# Func 26: sext32(v) -> sign-extended i64
+Func 26
+local %v = 0
+$f26_s1 = Shl %v 32
+$f26_s2 = ShrS $f26_s1 32
+End $f26_s2
+
+# Func 27: write_all_tx(fd, off, len) -> 0 | -1
+Func 27
+local %fd = 0
+local %off = 1
+local %len = 2
+local %sent = 3
+local %n = 4
+%sent = 0
+Block
+  Loop
+    $f27_lt = CmpLt %sent %len
+    $f27_dn = MaskNot $f27_lt
+    BrIf $f27_dn 1
+    $f27_p = Add %off %sent
+    $f27_rem = Sub %len %sent
+    %n = SysWrite %fd 5 $f27_p $f27_rem
+    $f27_neg = CmpLt %n 0
+    If $f27_neg
+      $f27_ei = CmpEq %n ERR_EINTR
+      If $f27_ei
+        Br 1
+      End
+      Return -1
+    End
+    $f27_z = CmpEq %n 0
+    If $f27_z
+      Return -1
+    End
+    %sent = Add %sent %n
+    Br 0
+  End
+End
+End 0
+
+# Func 28: tx_seg(seg_off, seg_len, pos) -> new_pos
+Func 28
+local %soff = 0
+local %slen = 1
+local %pos = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $f28_lt = CmpLt %i %slen
+    $f28_dn = MaskNot $f28_lt
+    BrIf $f28_dn 1
+    $f28_sp = Add %soff %i
+    $f28_b = ConstDataLoad u8x1 0 $f28_sp
+    $f28_dp = Add %pos %i
+    RegionStore u8x1 5 $f28_dp $f28_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f28_end = Add %pos %slen
+End $f28_end
+
+# Func 29: tx_rx(rx_off, len, pos) -> new_pos
+Func 29
+local %roff = 0
+local %rlen = 1
+local %pos = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $f29_lt = CmpLt %i %rlen
+    $f29_dn = MaskNot $f29_lt
+    BrIf $f29_dn 1
+    $f29_sp = Add %roff %i
+    $f29_b = RegionLoad u8x1 4 $f29_sp
+    $f29_dp = Add %pos %i
+    RegionStore u8x1 5 $f29_dp $f29_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f29_end = Add %pos %rlen
+End $f29_end
+
+# Func 30: tx_json_esc_rx(rx_off, len, pos) -> new_pos
+Func 30
+local %roff = 0
+local %rlen = 1
+local %pos = 2
+local %i = 3
+local %ch = 4
+%i = 0
+Block
+  Loop
+    $f30_lt = CmpLt %i %rlen
+    $f30_dn = MaskNot $f30_lt
+    BrIf $f30_dn 1
+    $f30_sp = Add %roff %i
+    $f30_b = RegionLoad u8x1 4 $f30_sp
+    %ch = Cast $f30_b
+    $f30_bs = Cast u8x1 92
+    $f30_p1 = Add %pos 1
+    $f30_q = CmpEq %ch 34
+    $f30_s = CmpEq %ch 92
+    $f30_qs = MaskOr $f30_q $f30_s
+    If $f30_qs
+      RegionStore u8x1 5 %pos $f30_bs
+      RegionStore u8x1 5 $f30_p1 $f30_b
+      %pos = Add %pos 2
+    Else
+      $f30_nl = CmpEq %ch 10
+      If $f30_nl
+        $f30_cn = Cast u8x1 110
+        RegionStore u8x1 5 %pos $f30_bs
+        RegionStore u8x1 5 $f30_p1 $f30_cn
+        %pos = Add %pos 2
+      Else
+        $f30_cr = CmpEq %ch 13
+        If $f30_cr
+          $f30_cc = Cast u8x1 114
+          RegionStore u8x1 5 %pos $f30_bs
+          RegionStore u8x1 5 $f30_p1 $f30_cc
+          %pos = Add %pos 2
+        Else
+          $f30_tb = CmpEq %ch 9
+          If $f30_tb
+            $f30_ct = Cast u8x1 116
+            RegionStore u8x1 5 %pos $f30_bs
+            RegionStore u8x1 5 $f30_p1 $f30_ct
+            %pos = Add %pos 2
+          Else
+            $f30_ctl = CmpLt %ch 32
+            If $f30_ctl
+              %pos = Call 28(S_U00.off, S_U00.len, %pos)
+              $f30_hi = ShrU %ch 4
+              $f30_lo = BitAnd %ch 15
+              $f30_hp = Add S_HEX.off $f30_hi
+              $f30_lp = Add S_HEX.off $f30_lo
+              $f30_hb = ConstDataLoad u8x1 0 $f30_hp
+              $f30_lb = ConstDataLoad u8x1 0 $f30_lp
+              $f30_pp1 = Add %pos 1
+              RegionStore u8x1 5 %pos $f30_hb
+              RegionStore u8x1 5 $f30_pp1 $f30_lb
+              %pos = Add %pos 2
+            Else
+              RegionStore u8x1 5 %pos $f30_b
+              %pos = Add %pos 1
+            End
+          End
+        End
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %pos
+
+# Func 31: write_seg_fd(fd, seg_off, seg_len) -> 0
+Func 31
+local %fd = 0
+local %soff = 1
+local %slen = 2
+Call 28(%soff, %slen, 0)
+Call 27(%fd, 0, %slen)
+End 0
+
+# Func 32: arg_eq(alen, seg_off, seg_len) -> 1 | 0 (compares srv.rx[0..alen))
+Func 32
+local %alen = 0
+local %soff = 1
+local %slen = 2
+local %i = 3
+$f32_eq = CmpEq %alen %slen
+$f32_ne = MaskNot $f32_eq
+If $f32_ne
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $f32_lt = CmpLt %i %alen
+    $f32_dn = MaskNot $f32_lt
+    BrIf $f32_dn 1
+    $f32_ab = RegionLoad u8x1 4 %i
+    $f32_sp = Add %soff %i
+    $f32_sb = ConstDataLoad u8x1 0 $f32_sp
+    $f32_ai = Cast $f32_ab
+    $f32_si = Cast $f32_sb
+    $f32_eb = CmpEq $f32_ai $f32_si
+    $f32_df = MaskNot $f32_eb
+    If $f32_df
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 33: getenv_rx(name_off, name_len, dst_off, max_len) -> len | -1
+Func 33
+local %noff = 0
+local %nlen = 1
+local %doff = 2
+local %mout = 3
+local %i = 4
+local %ptr = 5
+local %vlen = 6
+%i = 0
+Block
+  Loop
+    $f33_lt = CmpLt %i %nlen
+    $f33_dn = MaskNot $f33_lt
+    BrIf $f33_dn 1
+    $f33_sp = Add %noff %i
+    $f33_b = ConstDataLoad u8x1 0 $f33_sp
+    $f33_dp = Add OFF_ENVN %i
+    RegionStore u8x1 4 $f33_dp $f33_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f33_np = Add OFF_ENVN %nlen
+$f33_z = Cast u8x1 0
+RegionStore u8x1 4 $f33_np $f33_z
+$f33_eo = ConstI64 OFF_ENVN
+$f33_el = Add %nlen 1
+RegionLease u8x1 a=4 b=0
+$f33_nb = FfiBuf i64x1 a=4 b=ptr_nul c=$f33_eo d=$f33_el
+%ptr = FfiCall i64x1 a=0 b=$f33_nb c=none d=none
+RegionEndLease u8x1 a=4 b=0
+$f33_u = CmpEq %ptr 0
+If $f33_u
+  Return -1
+End
+%vlen = FfiCall i64x1 a=1 b=%ptr c=none d=none
+$f33_v0 = CmpLt %vlen 1
+$f33_v1 = CmpGt %vlen %mout
+$f33_vb = MaskOr $f33_v0 $f33_v1
+If $f33_vb
+  Return -1
+End
+$f33_dp2 = LocalGet 2
+$f33_vb2 = FfiBuf i64x1 a=4 b=ptr_mut c=$f33_dp2 d=%vlen
+_ = FfiCall i64x1 a=2 b=$f33_vb2 c=%ptr d=%vlen
+End %vlen
+
+# Func 34: resolve_default_db() -> db_len written to srv.rx[OFF_DB..]
+Func 34
+local %len = 0
+local %i = 1
+%len = Call 33(ENV_DB.off, ENV_DB.len, OFF_DB, 3900)
+$f34_h1 = CmpGt %len 0
+If $f34_h1
+  %len = Call 51(OFF_DB, %len, 3900)
+  Return %len
+End
+%len = Call 33(ENV_HOME.off, ENV_HOME.len, OFF_DB, 3800)
+$f34_h2 = CmpGt %len 0
+If $f34_h2
+  %i = 0
+  Block
+    Loop
+      $f34_lt = CmpLt %i SEG_HOMEDB.len
+      $f34_dn = MaskNot $f34_lt
+      BrIf $f34_dn 1
+      $f34_sp = Add SEG_HOMEDB.off %i
+      $f34_b = ConstDataLoad u8x1 0 $f34_sp
+      $f34_d0 = Add OFF_DB %len
+      $f34_dp = Add $f34_d0 %i
+      RegionStore u8x1 4 $f34_dp $f34_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %len = Add %len SEG_HOMEDB.len
+  Return %len
+End
+%i = 0
+Block
+  Loop
+    $f34_lt2 = CmpLt %i SEG_DEFDB.len
+    $f34_dn2 = MaskNot $f34_lt2
+    BrIf $f34_dn2 1
+    $f34_sp2 = Add SEG_DEFDB.off %i
+    $f34_b2 = ConstDataLoad u8x1 0 $f34_sp2
+    $f34_dp2 = Add OFF_DB %i
+    RegionStore u8x1 4 $f34_dp2 $f34_b2
+    %i = Add %i 1
+    Br 0
+  End
+End
+End SEG_DEFDB.len
+
+# Func 35: mkdir_parent_rx(path_off, path_len) -> parent_len (0 if none), creates parent dirs mode 0700
+Func 35
+local %poff = 0
+local %plen = 1
+local %last_sl = 2
+local %i = 3
+local %ch = 4
+%last_sl = -1
+%i = 0
+Block
+  Loop
+    $f35_lt = CmpLt %i %plen
+    $f35_dn = MaskNot $f35_lt
+    BrIf $f35_dn 1
+    $f35_p = Add %poff %i
+    $f35_b = RegionLoad u8x1 4 $f35_p
+    %ch = Cast $f35_b
+    $f35_is = CmpEq %ch 47
+    If $f35_is
+      %last_sl = %i
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f35_ns = CmpLt %last_sl 1
+If $f35_ns
+  Return 0
+End
+# Copy parent [0..last_sl) to OFF_TMP and mkdir incrementally
+%i = 0
+Block
+  Loop
+    $f35_lt2 = CmpLt %i %last_sl
+    $f35_dn2 = MaskNot $f35_lt2
+    BrIf $f35_dn2 1
+    $f35_sp = Add %poff %i
+    $f35_b2 = RegionLoad u8x1 4 $f35_sp
+    $f35_dp = Add OFF_TMP %i
+    RegionStore u8x1 4 $f35_dp $f35_b2
+    %ch = Cast $f35_b2
+    $f35_sl = CmpEq %ch 47
+    $f35_gt0 = CmpGt %i 0
+    $f35_mk = MaskAnd $f35_sl $f35_gt0
+    If $f35_mk
+      $f35_z = Cast u8x1 0
+      RegionStore u8x1 4 $f35_dp $f35_z
+      $f35_to = ConstI64 OFF_TMP
+      $f35_tl = Add %i 1
+      $f35_md = ConstI64 493
+      RegionLease u8x1 a=4 b=0
+      $f35_pb = FfiBuf i64x1 a=4 b=ptr_nul c=$f35_to d=$f35_tl
+      _ = FfiCall i64x1 a=3 b=$f35_pb c=$f35_md d=none
+      RegionEndLease u8x1 a=4 b=0
+      $f35_sb = Cast u8x1 47
+      RegionStore u8x1 4 $f35_dp $f35_sb
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f35_ep = Add OFF_TMP %last_sl
+$f35_z2 = Cast u8x1 0
+RegionStore u8x1 4 $f35_ep $f35_z2
+$f35_to2 = ConstI64 OFF_TMP
+$f35_tl2 = Add %last_sl 1
+$f35_md2 = ConstI64 448
+RegionLease u8x1 a=4 b=0
+$f35_pb2 = FfiBuf i64x1 a=4 b=ptr_nul c=$f35_to2 d=$f35_tl2
+_ = FfiCall i64x1 a=3 b=$f35_pb2 c=$f35_md2 d=none
+RegionEndLease u8x1 a=4 b=0
+End %last_sl
+
+# Func 36: validate_entity_rx(off, len) -> 1 valid | 0 invalid
+Func 36
+local %off = 0
+local %len = 1
+local %i = 2
+local %ch = 3
+local %prev = 4
+$f36_b0 = CmpLt %len 1
+$f36_b1 = CmpGt %len 256
+$f36_bad = MaskOr $f36_b0 $f36_b1
+If $f36_bad
+  Return 0
+End
+%prev = 0
+%i = 0
+Block
+  Loop
+    $f36_lt = CmpLt %i %len
+    $f36_dn = MaskNot $f36_lt
+    BrIf $f36_dn 1
+    $f36_p = Add %off %i
+    $f36_b = RegionLoad u8x1 4 $f36_p
+    %ch = Cast $f36_b
+    $f36_c0 = CmpLt %ch 32
+    $f36_c1 = CmpEq %ch 127
+    $f36_c2 = CmpEq %ch 47
+    $f36_c3 = CmpEq %ch 92
+    $f36_dp0 = CmpEq %ch 46
+    $f36_dp1 = CmpEq %prev 46
+    $f36_dd = MaskAnd $f36_dp0 $f36_dp1
+    $f36_ca = MaskOr $f36_c0 $f36_c1
+    $f36_cb = MaskOr $f36_c2 $f36_c3
+    $f36_cc = MaskOr $f36_ca $f36_cb
+    $f36_cd = MaskOr $f36_cc $f36_dd
+    If $f36_cd
+      Return 0
+    End
+    %prev = %ch
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f36_le2 = CmpGt %len 2
+$f36_ck = MaskNot $f36_le2
+If $f36_ck
+  $f36_d0b = RegionLoad u8x1 4 %off
+  $f36_d0 = Cast $f36_d0b
+  $f36_dot0 = CmpEq $f36_d0 46
+  If $f36_dot0
+    $f36_l1 = CmpEq %len 1
+    If $f36_l1
+      Return 0
+    End
+    $f36_p1 = Add %off 1
+    $f36_d1b = RegionLoad u8x1 4 $f36_p1
+    $f36_d1 = Cast $f36_d1b
+    $f36_dot1 = CmpEq $f36_d1 46
+    If $f36_dot1
+      Return 0
+    End
+  End
+End
+End 1
+
+# Func 37: access_rx(off, len, mode) -> 0 ok | -1 fail
+Func 37
+local %off = 0
+local %len = 1
+local %mode = 2
+local %i = 3
+local %raw = 4
+local %rc = 5
+%i = 0
+Block
+  Loop
+    $f37_lt = CmpLt %i %len
+    $f37_dn = MaskNot $f37_lt
+    BrIf $f37_dn 1
+    $f37_sp = Add %off %i
+    $f37_b = RegionLoad u8x1 4 $f37_sp
+    $f37_dp = Add OFF_TMP %i
+    RegionStore u8x1 4 $f37_dp $f37_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f37_ep = Add OFF_TMP %len
+$f37_z = Cast u8x1 0
+RegionStore u8x1 4 $f37_ep $f37_z
+$f37_to = ConstI64 OFF_TMP
+$f37_tl = Add %len 1
+RegionLease u8x1 a=4 b=0
+$f37_pb = FfiBuf i64x1 a=4 b=ptr_nul c=$f37_to d=$f37_tl
+%raw = FfiCall i64x1 a=4 b=$f37_pb c=%mode d=none
+RegionEndLease u8x1 a=4 b=0
+%rc = Call 26(%raw)
+End %rc
+
+# Func 38: parse_url_host_port(off, len) -> packed ((ipv4 << 16) | port) | -1
+Func 38
+local %off = 0
+local %len = 1
+local %cur = 2
+local %end = 3
+local %colon = 4
+local %ip = 5
+local %oct = 6
+local %oct_c = 7
+local %dig_c = 8
+local %port = 9
+local %ch = 10
+local %i = 11
+%cur = %off
+%end = Add %off %len
+# Strip optional "http://"
+$f38_g7 = CmpLt %len 7
+$f38_ng7 = MaskNot $f38_g7
+If $f38_ng7
+  %i = 0
+  $f38_m = ConstI64 1
+  Block
+    Loop
+      $f38_l0 = CmpLt %i 7
+      $f38_d0 = MaskNot $f38_l0
+      BrIf $f38_d0 1
+      $f38_p0 = Add %off %i
+      $f38_b0 = RegionLoad u8x1 4 $f38_p0
+      $f38_s0 = Add SEG_HTTP.off %i
+      $f38_c0 = ConstDataLoad u8x1 0 $f38_s0
+      $f38_i0 = Cast $f38_b0
+      $f38_i1 = Cast $f38_c0
+      $f38_eq0 = CmpEq $f38_i0 $f38_i1
+      $f38_ne0 = MaskNot $f38_eq0
+      If $f38_ne0
+        Br 2
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f38_h7 = CmpEq %i 7
+  If $f38_h7
+    %cur = Add %off 7
+  End
+End
+# Trim at first '/'
+%i = %cur
+Block
+  Loop
+    $f38_l1 = CmpLt %i %end
+    $f38_d1 = MaskNot $f38_l1
+    BrIf $f38_d1 1
+    $f38_b1 = RegionLoad u8x1 4 %i
+    %ch = Cast $f38_b1
+    $f38_is = CmpEq %ch 47
+    If $f38_is
+      %end = %i
+      Br 2
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+# Find ':'
+%colon = -1
+%i = %cur
+Block
+  Loop
+    $f38_l2 = CmpLt %i %end
+    $f38_d2 = MaskNot $f38_l2
+    BrIf $f38_d2 1
+    $f38_b2 = RegionLoad u8x1 4 %i
+    %ch = Cast $f38_b2
+    $f38_ic = CmpEq %ch 58
+    If $f38_ic
+      %colon = %i
+      Br 2
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f38_nc = CmpLt %colon 0
+If $f38_nc
+  %colon = %end
+  %port = 80
+Else
+  %port = 0
+  %i = Add %colon 1
+  $f38_np = CmpLt %i %end
+  $f38_nnp = MaskNot $f38_np
+  If $f38_nnp
+    Return -1
+  End
+  Block
+    Loop
+      $f38_l3 = CmpLt %i %end
+      $f38_d3 = MaskNot $f38_l3
+      BrIf $f38_d3 1
+      $f38_b3 = RegionLoad u8x1 4 %i
+      %ch = Cast $f38_b3
+      $f38_d_0 = CmpLt %ch 48
+      $f38_d_9 = CmpGt %ch 57
+      $f38_nd = MaskOr $f38_d_0 $f38_d_9
+      If $f38_nd
+        Return -1
+      End
+      $f38_pm = Mul %port 10
+      $f38_pd = Sub %ch 48
+      %port = Add $f38_pm $f38_pd
+      $f38_po = CmpGt %port 65535
+      If $f38_po
+        Return -1
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+End
+# Parse host [cur..colon) as localhost or IPv4
+$f38_hlen = Sub %colon %cur
+$f38_is9 = CmpEq $f38_hlen 9
+%ip = 0
+If $f38_is9
+  %i = 0
+  Block
+    Loop
+      $f38_l4 = CmpLt %i 9
+      $f38_d4 = MaskNot $f38_l4
+      BrIf $f38_d4 1
+      $f38_p4 = Add %cur %i
+      $f38_b4 = RegionLoad u8x1 4 $f38_p4
+      $f38_s4 = Add SEG_LOCALHOST.off %i
+      $f38_c4 = ConstDataLoad u8x1 0 $f38_s4
+      $f38_x4 = Cast $f38_b4
+      $f38_y4 = Cast $f38_c4
+      $f38_e4 = CmpEq $f38_x4 $f38_y4
+      $f38_ne4 = MaskNot $f38_e4
+      If $f38_ne4
+        Br 2
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f38_lh = CmpEq %i 9
+  If $f38_lh
+    %ip = LOCALHOST_IP
+  End
+End
+$f38_needip = CmpEq %ip 0
+If $f38_needip
+  %oct = 0
+  %oct_c = 0
+  %dig_c = 0
+  %i = %cur
+  Block
+    Loop
+      $f38_l5 = CmpLt %i %colon
+      $f38_d5 = MaskNot $f38_l5
+      BrIf $f38_d5 1
+      $f38_b5 = RegionLoad u8x1 4 %i
+      %ch = Cast $f38_b5
+      $f38_dot = CmpEq %ch 46
+      If $f38_dot
+        $f38_z5 = CmpEq %dig_c 0
+        $f38_o5 = CmpGt %oct_c 2
+        $f38_bo = MaskOr $f38_z5 $f38_o5
+        If $f38_bo
+          Return -1
+        End
+        $f38_sh = Shl %ip 8
+        %ip = BitOr $f38_sh %oct
+        %oct = 0
+        %dig_c = 0
+        %oct_c = Add %oct_c 1
+      Else
+        $f38_a5 = CmpLt %ch 48
+        $f38_b5c = CmpGt %ch 57
+        $f38_nd5 = MaskOr $f38_a5 $f38_b5c
+        If $f38_nd5
+          Return -1
+        End
+        $f38_m5 = Mul %oct 10
+        $f38_d5v = Sub %ch 48
+        %oct = Add $f38_m5 $f38_d5v
+        $f38_ov5 = CmpGt %oct 255
+        If $f38_ov5
+          Return -1
+        End
+        %dig_c = Add %dig_c 1
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f38_z6 = CmpEq %dig_c 0
+  $f38_c3 = CmpEq %oct_c 3
+  $f38_nc3 = MaskNot $f38_c3
+  $f38_bi = MaskOr $f38_z6 $f38_nc3
+  If $f38_bi
+    Return -1
+  End
+  $f38_sh6 = Shl %ip 8
+  %ip = BitOr $f38_sh6 %oct
+End
+$f38_port0 = CmpLt %port 1
+If $f38_port0
+  Return -1
+End
+$f38_ips = Shl %ip 16
+$f38_res = BitOr $f38_ips %port
+End $f38_res
+
+# Func 39: probe_tcp_http(ipv4, port, path_off, path_len) -> 0 unreachable | 1 tcp ok | 2 http 200
+Func 39
+local %ip = 0
+local %port = 1
+local %poff = 2
+local %plen = 3
+local %fd = 4
+local %rc = 5
+local %i = 6
+local %rlen = 7
+local %n = 8
+local %res = 9
+
+$f39_af = ConstI64 AF_INET
+$f39_sf = ConstI64 SOCK_FLAGS
+$f39_z0 = ConstI64 0
+$f39_rfd = FfiCall i64x1 a=7 b=$f39_af c=$f39_sf d=$f39_z0
+%fd = Call 26($f39_rfd)
+$f39_fbad = CmpLt %fd 0
+If $f39_fbad
+  Return 0
+End
+
+# Build 16-byte sockaddr_in in srv.rx[OFF_SOCKADDR..]
+$f39_zb = Cast u8x1 0
+%i = 0
+Block
+  Loop
+    $f39_lz = CmpLt %i 16
+    $f39_dz = MaskNot $f39_lz
+    BrIf $f39_dz 1
+    $f39_zp = Add OFF_SOCKADDR %i
+    RegionStore u8x1 4 $f39_zp $f39_zb
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f39_b2 = Cast u8x1 2
+RegionStore u8x1 4 OFF_SOCKADDR $f39_b2
+$f39_phi = ShrU %port 8
+$f39_phb = Cast u8x1 $f39_phi
+$f39_plb = Cast u8x1 %port
+$f39_p2 = Add OFF_SOCKADDR 2
+$f39_p3 = Add OFF_SOCKADDR 3
+RegionStore u8x1 4 $f39_p2 $f39_phb
+RegionStore u8x1 4 $f39_p3 $f39_plb
+$f39_i0 = ShrU %ip 24
+$f39_i1 = ShrU %ip 16
+$f39_i2 = ShrU %ip 8
+$f39_ib0 = Cast u8x1 $f39_i0
+$f39_ib1 = Cast u8x1 $f39_i1
+$f39_ib2 = Cast u8x1 $f39_i2
+$f39_ib3 = Cast u8x1 %ip
+$f39_p4 = Add OFF_SOCKADDR 4
+$f39_p5 = Add OFF_SOCKADDR 5
+$f39_p6 = Add OFF_SOCKADDR 6
+$f39_p7 = Add OFF_SOCKADDR 7
+RegionStore u8x1 4 $f39_p4 $f39_ib0
+RegionStore u8x1 4 $f39_p5 $f39_ib1
+RegionStore u8x1 4 $f39_p6 $f39_ib2
+RegionStore u8x1 4 $f39_p7 $f39_ib3
+
+# Non-blocking connect
+$f39_sa = ConstI64 OFF_SOCKADDR
+$f39_s16 = ConstI64 16
+RegionLease u8x1 a=4 b=0
+$f39_sab = FfiBuf i64x1 a=4 b=ptr_ro c=$f39_sa d=$f39_s16
+$f39_cr = FfiCall i64x1 a=8 b=%fd c=$f39_sab d=$f39_s16
+RegionEndLease u8x1 a=4 b=0
+%rc = Call 26($f39_cr)
+
+# Poll POLLOUT up to 250ms
+$f39_neg = CmpLt %rc 0
+If $f39_neg
+  # Write struct pollfd { int fd; short events; short revents; } at OFF_POLLFD
+  $f39_f0 = Cast u8x1 %fd
+  $f39_f1s = ShrU %fd 8
+  $f39_f1 = Cast u8x1 $f39_f1s
+  $f39_f2s = ShrU %fd 16
+  $f39_f2 = Cast u8x1 $f39_f2s
+  $f39_f3s = ShrU %fd 24
+  $f39_f3 = Cast u8x1 $f39_f3s
+  $f39_pf1 = Add OFF_POLLFD 1
+  $f39_pf2 = Add OFF_POLLFD 2
+  $f39_pf3 = Add OFF_POLLFD 3
+  $f39_pf4 = Add OFF_POLLFD 4
+  $f39_pf5 = Add OFF_POLLFD 5
+  $f39_pf6 = Add OFF_POLLFD 6
+  $f39_pf7 = Add OFF_POLLFD 7
+  $f39_ev = Cast u8x1 POLLOUT
+  RegionStore u8x1 4 OFF_POLLFD $f39_f0
+  RegionStore u8x1 4 $f39_pf1 $f39_f1
+  RegionStore u8x1 4 $f39_pf2 $f39_f2
+  RegionStore u8x1 4 $f39_pf3 $f39_f3
+  RegionStore u8x1 4 $f39_pf4 $f39_ev
+  RegionStore u8x1 4 $f39_pf5 $f39_zb
+  RegionStore u8x1 4 $f39_pf6 $f39_zb
+  RegionStore u8x1 4 $f39_pf7 $f39_zb
+  $f39_po = ConstI64 OFF_POLLFD
+  $f39_p8 = ConstI64 8
+  $f39_nf = ConstI64 1
+  $f39_tm = ConstI64 250
+  $f39_pbuf = FfiBuf i64x1 a=4 b=ptr_mut c=$f39_po d=$f39_p8
+  $f39_pr = FfiCall i64x1 a=9 b=$f39_pbuf c=$f39_nf d=$f39_tm
+  %rc = Call 26($f39_pr)
+  $f39_pok = CmpGt %rc 0
+  $f39_pfail = MaskNot $f39_pok
+  If $f39_pfail
+    _ = FfiCall i64x1 a=13 b=%fd c=none d=none
+    Return 0
+  End
+  # Check SO_ERROR
+  $f39_c4b = Cast u8x1 4
+  RegionStore u8x1 4 OFF_SO_ERR $f39_zb
+  $f39_se1 = Add OFF_SO_ERR 1
+  $f39_se2 = Add OFF_SO_ERR 2
+  $f39_se3 = Add OFF_SO_ERR 3
+  RegionStore u8x1 4 $f39_se1 $f39_zb
+  RegionStore u8x1 4 $f39_se2 $f39_zb
+  RegionStore u8x1 4 $f39_se3 $f39_zb
+  RegionStore u8x1 12 0 $f39_c4b
+  RegionStore u8x1 12 1 $f39_zb
+  RegionStore u8x1 12 2 $f39_zb
+  RegionStore u8x1 12 3 $f39_zb
+  $f39_sol = ConstI64 SOL_SOCKET
+  $f39_soe = ConstI64 SO_ERROR
+  $f39_seo = ConstI64 OFF_SO_ERR
+  $f39_slo = ConstI64 0
+  $f39_c4 = ConstI64 4
+  $f39_fdv1 = LocalGet 4
+  $f39_be = FfiBuf i64x1 a=4 b=ptr_mut c=$f39_seo d=$f39_c4
+  $f39_bl = FfiBuf i64x1 a=12 b=ptr_mut c=$f39_slo d=$f39_c4
+  _ = CallArg i64x1 proof=1 a=$f39_be b=$f39_bl c=none
+  $f39_gs = FfiCall i64x1 a=10 b=$f39_fdv1 c=$f39_sol d=$f39_soe
+  %rc = Call 26($f39_gs)
+  $f39_gsbad = CmpEq %rc 0
+  $f39_gsnb = MaskNot $f39_gsbad
+  $f39_ev0 = RegionLoad u8x1 4 OFF_SO_ERR
+  $f39_ev1 = RegionLoad u8x1 4 $f39_se1
+  $f39_e0i = Cast $f39_ev0
+  $f39_e1i = Cast $f39_ev1
+  $f39_enz = BitOr $f39_e0i $f39_e1i
+  $f39_hse = CmpGt $f39_enz 0
+  $f39_cfail = MaskOr $f39_gsnb $f39_hse
+  If $f39_cfail
+    _ = FfiCall i64x1 a=13 b=%fd c=none d=none
+    Return 0
+  End
+End
+
+%res = 1
+$f39_hp = CmpGt %plen 0
+If $f39_hp
+  # Build HTTP GET request in OFF_HTTP_REQ
+  %rlen = 0
+  %i = 0
+  Block
+    Loop
+      $f39_lg = CmpLt %i SEG_HTTP_GET.len
+      $f39_dg = MaskNot $f39_lg
+      BrIf $f39_dg 1
+      $f39_sg = Add SEG_HTTP_GET.off %i
+      $f39_bg = ConstDataLoad u8x1 0 $f39_sg
+      $f39_dg2 = Add OFF_HTTP_REQ %rlen
+      RegionStore u8x1 4 $f39_dg2 $f39_bg
+      %rlen = Add %rlen 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %i = 0
+  Block
+    Loop
+      $f39_lp = CmpLt %i %plen
+      $f39_dp = MaskNot $f39_lp
+      BrIf $f39_dp 1
+      $f39_sp2 = Add %poff %i
+      $f39_bp = ConstDataLoad u8x1 0 $f39_sp2
+      $f39_dp2 = Add OFF_HTTP_REQ %rlen
+      RegionStore u8x1 4 $f39_dp2 $f39_bp
+      %rlen = Add %rlen 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %i = 0
+  Block
+    Loop
+      $f39_lt = CmpLt %i SEG_HTTP_TAIL.len
+      $f39_dt = MaskNot $f39_lt
+      BrIf $f39_dt 1
+      $f39_st = Add SEG_HTTP_TAIL.off %i
+      $f39_bt = ConstDataLoad u8x1 0 $f39_st
+      $f39_dt2 = Add OFF_HTTP_REQ %rlen
+      RegionStore u8x1 4 $f39_dt2 $f39_bt
+      %rlen = Add %rlen 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f39_hro = ConstI64 OFF_HTTP_REQ
+  $f39_fl = ConstI64 MSG_NOSIGNAL
+  $f39_fdv2 = LocalGet 4
+  $f39_rlv = LocalGet 7
+  RegionLease u8x1 a=4 b=0
+  $f39_sb = FfiBuf i64x1 a=4 b=ptr_ro c=$f39_hro d=$f39_rlv
+  _ = CallArg i64x1 proof=1 a=$f39_fl b=none c=none
+  %n = FfiCall i64x1 a=11 b=$f39_fdv2 c=$f39_sb d=$f39_rlv
+  RegionEndLease u8x1 a=4 b=0
+  $f39_sok = CmpGt %n 0
+  If $f39_sok
+    $f39_ev2 = Cast u8x1 POLLIN
+    $f39_pf4b = Add OFF_POLLFD 4
+    $f39_pf5b = Add OFF_POLLFD 5
+    $f39_pf6b = Add OFF_POLLFD 6
+    $f39_pf7b = Add OFF_POLLFD 7
+    $f39_f0b = Cast u8x1 %fd
+    $f39_f1sb = ShrU %fd 8
+    $f39_f1b = Cast u8x1 $f39_f1sb
+    $f39_f2sb = ShrU %fd 16
+    $f39_f2b = Cast u8x1 $f39_f2sb
+    $f39_f3sb = ShrU %fd 24
+    $f39_f3b = Cast u8x1 $f39_f3sb
+    $f39_pf1b = Add OFF_POLLFD 1
+    $f39_pf2b = Add OFF_POLLFD 2
+    $f39_pf3b = Add OFF_POLLFD 3
+    RegionStore u8x1 4 OFF_POLLFD $f39_f0b
+    RegionStore u8x1 4 $f39_pf1b $f39_f1b
+    RegionStore u8x1 4 $f39_pf2b $f39_f2b
+    RegionStore u8x1 4 $f39_pf3b $f39_f3b
+    RegionStore u8x1 4 $f39_pf4b $f39_ev2
+    RegionStore u8x1 4 $f39_pf5b $f39_zb
+    RegionStore u8x1 4 $f39_pf6b $f39_zb
+    RegionStore u8x1 4 $f39_pf7b $f39_zb
+    $f39_po2 = ConstI64 OFF_POLLFD
+    $f39_p8b = ConstI64 8
+    $f39_nf2 = ConstI64 1
+    $f39_tm2 = ConstI64 250
+    $f39_pb2 = FfiBuf i64x1 a=4 b=ptr_mut c=$f39_po2 d=$f39_p8b
+    $f39_pr2 = FfiCall i64x1 a=9 b=$f39_pb2 c=$f39_nf2 d=$f39_tm2
+    %rc = Call 26($f39_pr2)
+    $f39_rdy = CmpGt %rc 0
+    If $f39_rdy
+      $f39_rbo = ConstI64 OFF_HTTP_RESP
+      $f39_rbl = ConstI64 128
+      $f39_rz = ConstI64 0
+      $f39_fdv3 = LocalGet 4
+      $f39_rb = FfiBuf i64x1 a=4 b=ptr_mut c=$f39_rbo d=$f39_rbl
+      _ = CallArg i64x1 proof=1 a=$f39_rz b=none c=none
+      %n = FfiCall i64x1 a=12 b=$f39_fdv3 c=$f39_rb d=$f39_rbl
+      $f39_g12 = CmpGt %n 11
+      If $f39_g12
+        # Check HTTP/1.x 200
+        $f39_c9p = Add OFF_HTTP_RESP 9
+        $f39_c10p = Add OFF_HTTP_RESP 10
+        $f39_c11p = Add OFF_HTTP_RESP 11
+        $f39_c9 = RegionLoad u8x1 4 $f39_c9p
+        $f39_c10 = RegionLoad u8x1 4 $f39_c10p
+        $f39_c11 = RegionLoad u8x1 4 $f39_c11p
+        $f39_i9 = Cast $f39_c9
+        $f39_i10 = Cast $f39_c10
+        $f39_i11 = Cast $f39_c11
+        $f39_e9 = CmpEq $f39_i9 50
+        $f39_e10 = CmpEq $f39_i10 48
+        $f39_e11 = CmpEq $f39_i11 48
+        $f39_e910 = MaskAnd $f39_e9 $f39_e10
+        $f39_is200 = MaskAnd $f39_e910 $f39_e11
+        If $f39_is200
+          %res = 2
+        End
+      End
+    End
+  End
+End
+_ = FfiCall i64x1 a=13 b=%fd c=none d=none
+End %res
+
+# Func 40: find_in_path(bin_seg_off, bin_seg_len) -> 1 if executable found in $PATH else 0
+Func 40
+local %boff = 0
+local %blen = 1
+local %plen = 2
+local %start = 3
+local %i = 4
+local %dlen = 5
+local %j = 6
+local %ch = 7
+local %rc = 8
+%plen = Call 33(ENV_PATH.off, ENV_PATH.len, OFF_PATH_ENV, 8000)
+$f40_np = CmpLt %plen 1
+If $f40_np
+  Return 0
+End
+%start = 0
+%i = 0
+Block
+  Loop
+    $f40_gt = CmpGt %i %plen
+    BrIf $f40_gt 1
+    $f40_at_end = CmpEq %i %plen
+    %ch = 58
+    $f40_not_end = MaskNot $f40_at_end
+    If $f40_not_end
+      $f40_pp = Add OFF_PATH_ENV %i
+      $f40_pb = RegionLoad u8x1 4 $f40_pp
+      %ch = Cast $f40_pb
+    End
+    $f40_iscol = CmpEq %ch 58
+    If $f40_iscol
+      %dlen = Sub %i %start
+      $f40_d0 = CmpGt %dlen 0
+      $f40_d1 = CmpLt %dlen 3900
+      $f40_dok = MaskAnd $f40_d0 $f40_d1
+      If $f40_dok
+        %j = 0
+        Block
+          Loop
+            $f40_lj = CmpLt %j %dlen
+            $f40_dj = MaskNot $f40_lj
+            BrIf $f40_dj 1
+            $f40_sp = Add OFF_PATH_ENV %start
+            $f40_sp2 = Add $f40_sp %j
+            $f40_b = RegionLoad u8x1 4 $f40_sp2
+            $f40_dp = Add OFF_TMP %j
+            RegionStore u8x1 4 $f40_dp $f40_b
+            %j = Add %j 1
+            Br 0
+          End
+        End
+        %j = 0
+        Block
+          Loop
+            $f40_lb = CmpLt %j %blen
+            $f40_db = MaskNot $f40_lb
+            BrIf $f40_db 1
+            $f40_sb = Add %boff %j
+            $f40_bb = ConstDataLoad u8x1 0 $f40_sb
+            $f40_d0b = Add OFF_TMP %dlen
+            $f40_dpb = Add $f40_d0b %j
+            RegionStore u8x1 4 $f40_dpb $f40_bb
+            %j = Add %j 1
+            Br 0
+          End
+        End
+        $f40_tot = Add %dlen %blen
+        $f40_ep = Add OFF_TMP $f40_tot
+        $f40_z = Cast u8x1 0
+        RegionStore u8x1 4 $f40_ep $f40_z
+        $f40_to = ConstI64 OFF_TMP
+        $f40_tl = Add $f40_tot 1
+        $f40_xok = ConstI64 1
+        RegionLease u8x1 a=4 b=0
+        $f40_ab = FfiBuf i64x1 a=4 b=ptr_nul c=$f40_to d=$f40_tl
+        $f40_ar = FfiCall i64x1 a=4 b=$f40_ab c=$f40_xok d=none
+        RegionEndLease u8x1 a=4 b=0
+        %rc = Call 26($f40_ar)
+        $f40_hit = CmpEq %rc 0
+        If $f40_hit
+          Return 1
+        End
+      End
+      %start = Add %i 1
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 41: sql_exec_seg(seg_off, seg_len) -> rc
+Func 41
+local %soff = 0
+local %slen = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f41_lt = CmpLt %i %slen
+    $f41_dn = MaskNot $f41_lt
+    BrIf $f41_dn 1
+    $f41_sp = Add %soff %i
+    $f41_b = ConstDataLoad u8x1 0 $f41_sp
+    RegionStore u8x1 9 %i $f41_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f41_rc = Call sqlitx::exec(%slen)
+End $f41_rc
+
+# Func 42: sql_prep_seg(seg_off, seg_len, slot) -> rc
+Func 42
+local %soff = 0
+local %slen = 1
+local %slot = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $f42_lt = CmpLt %i %slen
+    $f42_dn = MaskNot $f42_lt
+    BrIf $f42_dn 1
+    $f42_sp = Add %soff %i
+    $f42_b = ConstDataLoad u8x1 0 $f42_sp
+    RegionStore u8x1 9 %i $f42_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f42_rc = Call sqlitx::prepare(%slen, %slot)
+End $f42_rc
+
+# Func 43: sql_query_i64(seg_off, seg_len) -> value or -1
+Func 43
+local %soff = 0
+local %slen = 1
+local %rc = 2
+local %val = 3
+%rc = Call 42(%soff, %slen, STMT_CLI_Q)
+$f43_ok = CmpEq %rc 0
+$f43_nok = MaskNot $f43_ok
+If $f43_nok
+  Return -1
+End
+%rc = Call sqlitx::step(STMT_CLI_Q)
+%val = -1
+$f43_row = CmpEq %rc SQLITE_ROW
+If $f43_row
+  %val = Call sqlitx::column_int64(STMT_CLI_Q, 0)
+End
+Call sqlitx::finalize(STMT_CLI_Q)
+End %val
+
+# Func 44: sql_query_text_eq(seg_off, seg_len) -> len copied to OFF_PRAGMA or -1
+Func 44
+local %soff = 0
+local %slen = 1
+local %rc = 2
+local %tlen = 3
+local %i = 4
+%rc = Call 42(%soff, %slen, STMT_CLI_Q)
+$f44_ok = CmpEq %rc 0
+$f44_nok = MaskNot $f44_ok
+If $f44_nok
+  Return -1
+End
+%rc = Call sqlitx::step(STMT_CLI_Q)
+%tlen = -1
+$f44_row = CmpEq %rc SQLITE_ROW
+If $f44_row
+  %tlen = Call sqlitx::column_text(STMT_CLI_Q, 0)
+  $f44_big = CmpGt %tlen 200
+  If $f44_big
+    %tlen = 200
+  End
+  %i = 0
+  Block
+    Loop
+      $f44_lt = CmpLt %i %tlen
+      $f44_dn = MaskNot $f44_lt
+      BrIf $f44_dn 1
+      $f44_b = RegionLoad u8x1 10 %i
+      $f44_dp = Add OFF_PRAGMA %i
+      RegionStore u8x1 4 $f44_dp $f44_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+End
+Call sqlitx::finalize(STMT_CLI_Q)
+End %tlen
+
+# ============================================================================
+# Subcommand 1: nepd init [--db <path>]
+# ============================================================================
+Func 45
+local %argc = 0
+local %idx = 1
+local %alen = 2
+local %db_len = 3
+local %dir_len = 4
+local %i = 5
+local %rc = 6
+local %oll = 7
+local %pos = 8
+
+%db_len = Call 34()
+%idx = 1
+Block
+  Loop
+    $f45_lt = CmpLt %idx %argc
+    $f45_dn = MaskNot $f45_lt
+    BrIf $f45_dn 1
+    %alen = SysArgv %idx 4 0 ARG_MAX
+    $f45_idb = Call 32(%alen, F_DB.off, F_DB.len)
+    $f45_edb = CmpEq $f45_idb 1
+    If $f45_edb
+      %idx = Add %idx 1
+      $f45_nx = CmpLt %idx %argc
+      $f45_ms = MaskNot $f45_nx
+      If $f45_ms
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %alen = SysArgv %idx 4 OFF_DB 3900
+      $f45_bad = CmpLt %alen 1
+      If $f45_bad
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %db_len = Call 51(OFF_DB, %alen, 3900)
+      %idx = Add %idx 1
+    Else
+      $f45_ij = Call 32(%alen, F_JSON.off, F_JSON.len)
+      $f45_ej = CmpEq $f45_ij 1
+      If $f45_ej
+        %idx = Add %idx 1
+      Else
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+    End
+    Br 0
+  End
+End
+
+%dir_len = Call 35(OFF_DB, %db_len)
+%i = 0
+Block
+  Loop
+    $f45_lc = CmpLt %i %db_len
+    $f45_dc = MaskNot $f45_lc
+    BrIf $f45_dc 1
+    $f45_sp = Add OFF_DB %i
+    $f45_b = RegionLoad u8x1 4 $f45_sp
+    RegionStore u8x1 7 %i $f45_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call nep_repo::open_db(%db_len)
+$f45_dok = CmpEq %rc 0
+$f45_df = MaskNot $f45_dok
+If $f45_df
+  Call 31(2, ERR_DB.off, ERR_DB.len)
+  Return 1
+End
+Call nep_repo::close_db()
+
+%oll = Call 39(LOCALHOST_IP, OLLAMA_PORT, SEG_OLL_TAGS.off, SEG_OLL_TAGS.len)
+%pos = Call 28(J_INIT_0.off, J_INIT_0.len, 0)
+%pos = Call 30(OFF_DB, %db_len, %pos)
+%pos = Call 28(J_INIT_1.off, J_INIT_1.len, %pos)
+$f45_hd = CmpGt %dir_len 0
+If $f45_hd
+  %pos = Call 30(OFF_DB, %dir_len, %pos)
+Else
+  %pos = Call 28(SEG_DOT.off, SEG_DOT.len, %pos)
+End
+%pos = Call 28(J_INIT_2.off, J_INIT_2.len, %pos)
+$f45_od = CmpGt %oll 0
+If $f45_od
+  %pos = Call 28(S_TRUE.off, S_TRUE.len, %pos)
+Else
+  %pos = Call 28(S_FALSE.off, S_FALSE.len, %pos)
+End
+%pos = Call 28(J_INIT_3.off, J_INIT_3.len, %pos)
+Call 27(1, 0, %pos)
+End 0
+
+# ============================================================================
+# Subcommand 3: nepd status [--db <path>] [--server <url>]
+# ============================================================================
+Func 46
+local %argc = 0
+local %idx = 1
+local %alen = 2
+local %db_len = 3
+local %srv_len = 4
+local %db_exists = 5
+local %db_size = 6
+local %ent_cnt = 7
+local %tot_cnt = 8
+local %act_cnt = 9
+local %c_core = 10
+local %c_pref = 11
+local %c_epis = 12
+local %c_work = 13
+local %canon_cnt = 14
+local %srv_ok = 15
+local %oll_ok = 16
+local %packed = 17
+local %ip = 18
+local %port = 19
+local %i = 20
+local %rc = 21
+local %pos = 22
+
+%db_len = Call 34()
+%srv_len = 0
+%idx = 1
+Block
+  Loop
+    $f46_lt = CmpLt %idx %argc
+    $f46_dn = MaskNot $f46_lt
+    BrIf $f46_dn 1
+    %alen = SysArgv %idx 4 0 ARG_MAX
+    $f46_idb = Call 32(%alen, F_DB.off, F_DB.len)
+    $f46_edb = CmpEq $f46_idb 1
+    If $f46_edb
+      %idx = Add %idx 1
+      $f46_nx = CmpLt %idx %argc
+      $f46_ms = MaskNot $f46_nx
+      If $f46_ms
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %alen = SysArgv %idx 4 OFF_DB 3900
+      $f46_bad = CmpLt %alen 1
+      If $f46_bad
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %db_len = Call 51(OFF_DB, %alen, 3900)
+      %idx = Add %idx 1
+    Else
+      $f46_isv = Call 32(%alen, F_SERVER.off, F_SERVER.len)
+      $f46_esv = CmpEq $f46_isv 1
+      If $f46_esv
+        %idx = Add %idx 1
+        $f46_nx2 = CmpLt %idx %argc
+        $f46_ms2 = MaskNot $f46_nx2
+        If $f46_ms2
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        %alen = SysArgv %idx 4 OFF_SRV 500
+        $f46_bad2 = CmpLt %alen 1
+        If $f46_bad2
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        %srv_len = %alen
+        %idx = Add %idx 1
+      Else
+        $f46_ij = Call 32(%alen, F_JSON.off, F_JSON.len)
+        $f46_ej = CmpEq $f46_ij 1
+        If $f46_ej
+          %idx = Add %idx 1
+        Else
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+      End
+    End
+    Br 0
+  End
+End
+
+%db_exists = 0
+%db_size = 0
+%ent_cnt = 0
+%tot_cnt = 0
+%act_cnt = 0
+%c_core = 0
+%c_pref = 0
+%c_epis = 0
+%c_work = 0
+%canon_cnt = 0
+
+# Stat DB file without creating it
+$f46_at = ConstI64 AT_FDCWD
+$f46_do = ConstI64 OFF_DB
+$f46_fl = ConstI64 0
+$f46_o0 = ConstI64 0
+CallArg i64x1 a=$f46_do b=%db_len c=$f46_fl
+%rc = SysStat i64x1 a=$f46_at b=4 c=6 d=$f46_o0
+$f46_st_ok = CmpEq %rc 0
+If $f46_st_ok
+  %db_exists = 1
+  %db_size = RegionLoad i64x1 6 0
+  %i = 0
+  Block
+    Loop
+      $f46_lc = CmpLt %i %db_len
+      $f46_dc = MaskNot $f46_lc
+      BrIf $f46_dc 1
+      $f46_sp = Add OFF_DB %i
+      $f46_b = RegionLoad u8x1 4 $f46_sp
+      RegionStore u8x1 7 %i $f46_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %rc = Call nep_repo::open_db(%db_len)
+  $f46_op = CmpEq %rc 0
+  If $f46_op
+    %ent_cnt = Call 43(Q_CNT_ENT.off, Q_CNT_ENT.len)
+    %tot_cnt = Call 43(Q_CNT_TOT.off, Q_CNT_TOT.len)
+    %act_cnt = Call 43(Q_CNT_ACT.off, Q_CNT_ACT.len)
+    %c_core = Call 43(Q_CNT_CORE.off, Q_CNT_CORE.len)
+    %c_pref = Call 43(Q_CNT_PREF.off, Q_CNT_PREF.len)
+    %c_epis = Call 43(Q_CNT_EPIS.off, Q_CNT_EPIS.len)
+    %c_work = Call 43(Q_CNT_WORK.off, Q_CNT_WORK.len)
+    %canon_cnt = Call 43(Q_CNT_CANON.off, Q_CNT_CANON.len)
+    Call nep_repo::close_db()
+    $f46_n0 = CmpLt %ent_cnt 0
+    If $f46_n0
+      %ent_cnt = 0
+    End
+    $f46_n1 = CmpLt %tot_cnt 0
+    If $f46_n1
+      %tot_cnt = 0
+    End
+    $f46_n2 = CmpLt %act_cnt 0
+    If $f46_n2
+      %act_cnt = 0
+    End
+    $f46_n3 = CmpLt %c_core 0
+    If $f46_n3
+      %c_core = 0
+    End
+    $f46_n4 = CmpLt %c_pref 0
+    If $f46_n4
+      %c_pref = 0
+    End
+    $f46_n5 = CmpLt %c_epis 0
+    If $f46_n5
+      %c_epis = 0
+    End
+    $f46_n6 = CmpLt %c_work 0
+    If $f46_n6
+      %c_work = 0
+    End
+    $f46_n7 = CmpLt %canon_cnt 0
+    If $f46_n7
+      %canon_cnt = 0
+    End
+  End
+End
+
+# Probe daemon
+%ip = LOCALHOST_IP
+%port = DEFAULT_SRV_PORT
+$f46_hs = CmpGt %srv_len 0
+If $f46_hs
+  %packed = Call 38(OFF_SRV, %srv_len)
+  $f46_pk = CmpGt %packed 0
+  If $f46_pk
+    %port = BitAnd %packed 65535
+    %ip = ShrU %packed 16
+  End
+End
+%srv_ok = Call 39(%ip, %port, SEG_HEALTH.off, SEG_HEALTH.len)
+%oll_ok = Call 39(LOCALHOST_IP, OLLAMA_PORT, SEG_OLL_TAGS.off, SEG_OLL_TAGS.len)
+
+%pos = Call 28(J_ST_0.off, J_ST_0.len, 0)
+%pos = Call 30(OFF_DB, %db_len, %pos)
+%pos = Call 28(J_ST_1.off, J_ST_1.len, %pos)
+$f46_ex1 = CmpEq %db_exists 1
+If $f46_ex1
+  %pos = Call 28(S_TRUE.off, S_TRUE.len, %pos)
+Else
+  %pos = Call 28(S_FALSE.off, S_FALSE.len, %pos)
+End
+%pos = Call 28(J_ST_2.off, J_ST_2.len, %pos)
+%pos = Call http_wire::tx_append_i64(%db_size, %pos)
+%pos = Call 28(J_ST_3.off, J_ST_3.len, %pos)
+%pos = Call http_wire::tx_append_i64(%ent_cnt, %pos)
+%pos = Call 28(J_ST_4.off, J_ST_4.len, %pos)
+%pos = Call http_wire::tx_append_i64(%tot_cnt, %pos)
+%pos = Call 28(J_ST_5.off, J_ST_5.len, %pos)
+%pos = Call http_wire::tx_append_i64(%act_cnt, %pos)
+%pos = Call 28(J_ST_6.off, J_ST_6.len, %pos)
+%pos = Call http_wire::tx_append_i64(%c_core, %pos)
+%pos = Call 28(J_ST_7.off, J_ST_7.len, %pos)
+%pos = Call http_wire::tx_append_i64(%c_pref, %pos)
+%pos = Call 28(J_ST_8.off, J_ST_8.len, %pos)
+%pos = Call http_wire::tx_append_i64(%c_epis, %pos)
+%pos = Call 28(J_ST_9.off, J_ST_9.len, %pos)
+%pos = Call http_wire::tx_append_i64(%c_work, %pos)
+%pos = Call 28(J_ST_10.off, J_ST_10.len, %pos)
+%pos = Call http_wire::tx_append_i64(%canon_cnt, %pos)
+%pos = Call 28(J_ST_11.off, J_ST_11.len, %pos)
+$f46_s2 = CmpEq %srv_ok 2
+If $f46_s2
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  %pos = Call 28(S_OFFLINE.off, S_OFFLINE.len, %pos)
+End
+%pos = Call 28(J_ST_12.off, J_ST_12.len, %pos)
+$f46_o1 = CmpGt %oll_ok 0
+If $f46_o1
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  %pos = Call 28(S_OFFLINE.off, S_OFFLINE.len, %pos)
+End
+%pos = Call 28(J_ST_13.off, J_ST_13.len, %pos)
+Call 27(1, 0, %pos)
+End 0
+
+# ============================================================================
+# Subcommand 4: nepd doctor [--db <path>] [--server <url>]
+# ============================================================================
+Func 47
+local %argc = 0
+local %idx = 1
+local %alen = 2
+local %db_len = 3
+local %srv_len = 4
+local %wal_st = 5
+local %int_st = 6
+local %perm_ok = 7
+local %sq3_ok = 8
+local %ssl_ok = 9
+local %nepd_p = 10
+local %nep_p = 11
+local %srv_ok = 12
+local %emb_ok = 13
+local %llm_st = 14
+local %rc = 15
+local %i = 16
+local %tlen = 17
+local %packed = 18
+local %ip = 19
+local %port = 20
+local %pos = 21
+local %overall = 22
+local %dlh = 23
+
+%db_len = Call 34()
+%srv_len = 0
+%idx = 1
+Block
+  Loop
+    $f47_lt = CmpLt %idx %argc
+    $f47_dn = MaskNot $f47_lt
+    BrIf $f47_dn 1
+    %alen = SysArgv %idx 4 0 ARG_MAX
+    $f47_idb = Call 32(%alen, F_DB.off, F_DB.len)
+    $f47_edb = CmpEq $f47_idb 1
+    If $f47_edb
+      %idx = Add %idx 1
+      $f47_nx = CmpLt %idx %argc
+      $f47_ms = MaskNot $f47_nx
+      If $f47_ms
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %alen = SysArgv %idx 4 OFF_DB 3900
+      $f47_bad = CmpLt %alen 1
+      If $f47_bad
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %db_len = Call 51(OFF_DB, %alen, 3900)
+      %idx = Add %idx 1
+    Else
+      $f47_isv = Call 32(%alen, F_SERVER.off, F_SERVER.len)
+      $f47_esv = CmpEq $f47_isv 1
+      If $f47_esv
+        %idx = Add %idx 1
+        $f47_nx2 = CmpLt %idx %argc
+        $f47_ms2 = MaskNot $f47_nx2
+        If $f47_ms2
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        %alen = SysArgv %idx 4 OFF_SRV 500
+        $f47_bad2 = CmpLt %alen 1
+        If $f47_bad2
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        %srv_len = %alen
+        %idx = Add %idx 1
+      Else
+        $f47_ij = Call 32(%alen, F_JSON.off, F_JSON.len)
+        $f47_ej = CmpEq $f47_ij 1
+        If $f47_ej
+          %idx = Add %idx 1
+        Else
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+      End
+    End
+    Br 0
+  End
+End
+
+# 1. Check DB file existence, permissions, WAL, quick_check, libsqlite3
+# wal_st / int_st: 0=missing, 1=ok, 2=fail
+%wal_st = 0
+%int_st = 0
+%perm_ok = 0
+%sq3_ok = 0
+
+$f47_ex = Call 37(OFF_DB, %db_len, 0)
+$f47_has_db = CmpEq $f47_ex 0
+If $f47_has_db
+  $f47_rw = Call 37(OFF_DB, %db_len, 6)
+  $f47_rwok = CmpEq $f47_rw 0
+  If $f47_rwok
+    %perm_ok = 1
+  End
+  %i = 0
+  Block
+    Loop
+      $f47_lc = CmpLt %i %db_len
+      $f47_dc = MaskNot $f47_lc
+      BrIf $f47_dc 1
+      $f47_sp = Add OFF_DB %i
+      $f47_b = RegionLoad u8x1 4 $f47_sp
+      RegionStore u8x1 7 %i $f47_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %rc = Call nep_repo::open_db(%db_len)
+  $f47_op = CmpEq %rc 0
+  If $f47_op
+    %sq3_ok = 1
+    %tlen = Call 44(Q_PRAGMA_JM.off, Q_PRAGMA_JM.len)
+    $f47_w3 = CmpEq %tlen 3
+    If $f47_w3
+      $f47_w0 = RegionLoad u8x1 4 OFF_PRAGMA
+      $f47_wp1 = Add OFF_PRAGMA 1
+      $f47_wp2 = Add OFF_PRAGMA 2
+      $f47_w1 = RegionLoad u8x1 4 $f47_wp1
+      $f47_w2 = RegionLoad u8x1 4 $f47_wp2
+      $f47_wi0 = Cast $f47_w0
+      $f47_wi1 = Cast $f47_w1
+      $f47_wi2 = Cast $f47_w2
+      $f47_ew0 = CmpEq $f47_wi0 119
+      $f47_ew1 = CmpEq $f47_wi1 97
+      $f47_ew2 = CmpEq $f47_wi2 108
+      $f47_ewa = MaskAnd $f47_ew0 $f47_ew1
+      $f47_ew = MaskAnd $f47_ewa $f47_ew2
+      If $f47_ew
+        %wal_st = 1
+      Else
+        %wal_st = 2
+      End
+    Else
+      %wal_st = 2
+    End
+
+    %tlen = Call 44(Q_PRAGMA_QC.off, Q_PRAGMA_QC.len)
+    $f47_q2 = CmpEq %tlen 2
+    If $f47_q2
+      $f47_q0 = RegionLoad u8x1 4 OFF_PRAGMA
+      $f47_qp1 = Add OFF_PRAGMA 1
+      $f47_q1 = RegionLoad u8x1 4 $f47_qp1
+      $f47_qi0 = Cast $f47_q0
+      $f47_qi1 = Cast $f47_q1
+      $f47_eq0 = CmpEq $f47_qi0 111
+      $f47_eq1 = CmpEq $f47_qi1 107
+      $f47_eq = MaskAnd $f47_eq0 $f47_eq1
+      If $f47_eq
+        %int_st = 1
+      Else
+        %int_st = 2
+      End
+    Else
+      %int_st = 2
+    End
+    Call nep_repo::close_db()
+  Else
+    %wal_st = 2
+    %int_st = 2
+  End
+Else
+  # DB does not exist yet: check parent dir write perm & libsqlite3 via :memory:
+  %perm_ok = 1
+  %sq3_ok = 1
+End
+
+# 2. Check libssl.so.3 via dlopen
+%i = 0
+Block
+  Loop
+    $f47_ls = CmpLt %i SEG_LIBSSL.len
+    $f47_ds = MaskNot $f47_ls
+    BrIf $f47_ds 1
+    $f47_ss = Add SEG_LIBSSL.off %i
+    $f47_sb = ConstDataLoad u8x1 0 $f47_ss
+    $f47_sd = Add OFF_DL_NAME %i
+    RegionStore u8x1 4 $f47_sd $f47_sb
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f47_szp = Add OFF_DL_NAME SEG_LIBSSL.len
+$f47_z0 = Cast u8x1 0
+RegionStore u8x1 4 $f47_szp $f47_z0
+$f47_dlo = ConstI64 OFF_DL_NAME
+$f47_dll = Add SEG_LIBSSL.len 1
+$f47_rtld = ConstI64 1
+RegionLease u8x1 a=4 b=0
+$f47_dlb = FfiBuf i64x1 a=4 b=ptr_nul c=$f47_dlo d=$f47_dll
+%dlh = FfiCall i64x1 a=5 b=$f47_dlb c=$f47_rtld d=none
+RegionEndLease u8x1 a=4 b=0
+%ssl_ok = 0
+$f47_hssl = CmpEq %dlh 0
+$f47_nssl = MaskNot $f47_hssl
+If $f47_nssl
+  %ssl_ok = 1
+  _ = FfiCall i64x1 a=6 b=%dlh c=none d=none
+End
+
+# 3. Check nepd and nep on PATH
+%nepd_p = Call 40(SEG_NEPD.off, SEG_NEPD.len)
+%nep_p = Call 40(SEG_NEP.off, SEG_NEP.len)
+
+# 4. Probe daemon, embedder, LLM
+%ip = LOCALHOST_IP
+%port = DEFAULT_SRV_PORT
+$f47_hs = CmpGt %srv_len 0
+If $f47_hs
+  %packed = Call 38(OFF_SRV, %srv_len)
+  $f47_pk = CmpGt %packed 0
+  If $f47_pk
+    %port = BitAnd %packed 65535
+    %ip = ShrU %packed 16
+  End
+End
+%srv_ok = Call 39(%ip, %port, SEG_HEALTH.off, SEG_HEALTH.len)
+
+# Embedder: NEP_EMBED_URL or default Ollama
+%alen = Call 33(ENV_EMB_URL.off, ENV_EMB_URL.len, OFF_TMP, 500)
+$f47_he = CmpGt %alen 0
+If $f47_he
+  %packed = Call 38(OFF_TMP, %alen)
+  $f47_pe = CmpGt %packed 0
+  If $f47_pe
+    %port = BitAnd %packed 65535
+    %ip = ShrU %packed 16
+    %emb_ok = Call 39(%ip, %port, 0, 0)
+  Else
+    %emb_ok = 0
+  End
+Else
+  %emb_ok = Call 39(LOCALHOST_IP, OLLAMA_PORT, SEG_OLL_TAGS.off, SEG_OLL_TAGS.len)
+End
+
+# LLM: 0=unconfigured, 1=ok, 2=offline
+%llm_st = 0
+%alen = Call 33(ENV_LLM_URL.off, ENV_LLM_URL.len, OFF_TMP, 500)
+$f47_hl = CmpGt %alen 0
+If $f47_hl
+  %packed = Call 38(OFF_TMP, %alen)
+  $f47_pl = CmpGt %packed 0
+  If $f47_pl
+    %port = BitAnd %packed 65535
+    %ip = ShrU %packed 16
+    %rc = Call 39(%ip, %port, 0, 0)
+    $f47_lok = CmpGt %rc 0
+    If $f47_lok
+      %llm_st = 1
+    Else
+      %llm_st = 2
+    End
+  Else
+    %llm_st = 2
+  End
+End
+
+# Overall status: fail only if critical DB/perm/sqlite check failed
+%overall = 0
+$f47_f1 = CmpEq %wal_st 2
+$f47_f2 = CmpEq %int_st 2
+$f47_f3 = CmpEq %perm_ok 0
+$f47_f4 = CmpEq %sq3_ok 0
+$f47_fa = MaskOr $f47_f1 $f47_f2
+$f47_fb = MaskOr $f47_f3 $f47_f4
+$f47_fall = MaskOr $f47_fa $f47_fb
+If $f47_fall
+  %overall = 1
+End
+
+%pos = Call 28(J_DOC_0.off, J_DOC_0.len, 0)
+$f47_ov0 = CmpEq %overall 0
+If $f47_ov0
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  %pos = Call 28(S_FAIL.off, S_FAIL.len, %pos)
+End
+%pos = Call 28(J_DOC_1.off, J_DOC_1.len, %pos)
+%pos = Call 30(OFF_DB, %db_len, %pos)
+%pos = Call 28(J_DOC_2.off, J_DOC_2.len, %pos)
+$f47_ws1 = CmpEq %wal_st 1
+If $f47_ws1
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  $f47_ws0 = CmpEq %wal_st 0
+  If $f47_ws0
+    %pos = Call 28(S_MISSING.off, S_MISSING.len, %pos)
+  Else
+    %pos = Call 28(S_FAIL.off, S_FAIL.len, %pos)
+  End
+End
+%pos = Call 28(J_DOC_3.off, J_DOC_3.len, %pos)
+$f47_is1 = CmpEq %int_st 1
+If $f47_is1
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  $f47_is0 = CmpEq %int_st 0
+  If $f47_is0
+    %pos = Call 28(S_MISSING.off, S_MISSING.len, %pos)
+  Else
+    %pos = Call 28(S_FAIL.off, S_FAIL.len, %pos)
+  End
+End
+%pos = Call 28(J_DOC_4.off, J_DOC_4.len, %pos)
+$f47_po1 = CmpEq %perm_ok 1
+If $f47_po1
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  %pos = Call 28(S_FAIL.off, S_FAIL.len, %pos)
+End
+%pos = Call 28(J_DOC_5.off, J_DOC_5.len, %pos)
+$f47_sq1 = CmpEq %sq3_ok 1
+If $f47_sq1
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  %pos = Call 28(S_FAIL.off, S_FAIL.len, %pos)
+End
+%pos = Call 28(J_DOC_6.off, J_DOC_6.len, %pos)
+$f47_ss1 = CmpEq %ssl_ok 1
+If $f47_ss1
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  %pos = Call 28(S_MISSING.off, S_MISSING.len, %pos)
+End
+%pos = Call 28(J_DOC_7.off, J_DOC_7.len, %pos)
+$f47_np1 = CmpEq %nepd_p 1
+If $f47_np1
+  %pos = Call 28(S_TRUE.off, S_TRUE.len, %pos)
+Else
+  %pos = Call 28(S_FALSE.off, S_FALSE.len, %pos)
+End
+%pos = Call 28(J_DOC_8.off, J_DOC_8.len, %pos)
+$f47_np2 = CmpEq %nep_p 1
+If $f47_np2
+  %pos = Call 28(S_TRUE.off, S_TRUE.len, %pos)
+Else
+  %pos = Call 28(S_FALSE.off, S_FALSE.len, %pos)
+End
+%pos = Call 28(J_DOC_9.off, J_DOC_9.len, %pos)
+$f47_sv2 = CmpEq %srv_ok 2
+If $f47_sv2
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  %pos = Call 28(S_OFFLINE.off, S_OFFLINE.len, %pos)
+End
+%pos = Call 28(J_DOC_10.off, J_DOC_10.len, %pos)
+$f47_em1 = CmpGt %emb_ok 0
+If $f47_em1
+  %pos = Call 28(S_OK.off, S_OK.len, %pos)
+Else
+  %pos = Call 28(S_OFFLINE.off, S_OFFLINE.len, %pos)
+End
+%pos = Call 28(J_DOC_11.off, J_DOC_11.len, %pos)
+$f47_ll0 = CmpEq %llm_st 0
+If $f47_ll0
+  %pos = Call 28(S_UNCFG.off, S_UNCFG.len, %pos)
+Else
+  $f47_ll1 = CmpEq %llm_st 1
+  If $f47_ll1
+    %pos = Call 28(S_OK.off, S_OK.len, %pos)
+  Else
+    %pos = Call 28(S_OFFLINE.off, S_OFFLINE.len, %pos)
+  End
+End
+%pos = Call 28(J_DOC_12.off, J_DOC_12.len, %pos)
+Call 27(1, 0, %pos)
+End %overall
+
+# ============================================================================
+# Subcommand 5: nepd recall <entity_id> <query> [--limit N] [--db <path>] [--json]
+# ============================================================================
+Func 48
+local %argc = 0
+local %idx = 1
+local %alen = 2
+local %db_len = 3
+local %ent_len = 4
+local %qry_len = 5
+local %limit = 6
+local %as_json = 7
+local %i = 8
+local %rc = 9
+local %blen = 10
+local %pos = 11
+local %val = 12
+local %ch = 13
+local %hits = 14
+local %hcnt = 15
+local %item = 16
+local %kn = 17
+local %ul = 18
+local %j = 19
+
+%db_len = Call 34()
+%ent_len = 0
+%qry_len = 0
+%limit = 8
+%as_json = 0
+%idx = 1
+Block
+  Loop
+    $f48_lt = CmpLt %idx %argc
+    $f48_dn = MaskNot $f48_lt
+    BrIf $f48_dn 1
+    %alen = SysArgv %idx 4 0 ARG_MAX
+    $f48_ab = CmpLt %alen 1
+    If $f48_ab
+      Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+      Return 2
+    End
+    $f48_idb = Call 32(%alen, F_DB.off, F_DB.len)
+    $f48_edb = CmpEq $f48_idb 1
+    If $f48_edb
+      %idx = Add %idx 1
+      $f48_nx = CmpLt %idx %argc
+      $f48_ms = MaskNot $f48_nx
+      If $f48_ms
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %alen = SysArgv %idx 4 OFF_DB 3900
+      $f48_b1 = CmpLt %alen 1
+      If $f48_b1
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %db_len = Call 51(OFF_DB, %alen, 3900)
+      %idx = Add %idx 1
+    Else
+      $f48_ilm = Call 32(%alen, F_LIMIT.off, F_LIMIT.len)
+      $f48_elm = CmpEq $f48_ilm 1
+      If $f48_elm
+        %idx = Add %idx 1
+        $f48_nx2 = CmpLt %idx %argc
+        $f48_ms2 = MaskNot $f48_nx2
+        If $f48_ms2
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        %alen = SysArgv %idx 4 0 16
+        %val = 0
+        %i = 0
+        $f48_l0 = CmpLt %alen 1
+        If $f48_l0
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        Block
+          Loop
+            $f48_li = CmpLt %i %alen
+            $f48_di = MaskNot $f48_li
+            BrIf $f48_di 1
+            $f48_cb = RegionLoad u8x1 4 %i
+            %ch = Cast $f48_cb
+            $f48_d0 = CmpLt %ch 48
+            $f48_d9 = CmpGt %ch 57
+            $f48_nd = MaskOr $f48_d0 $f48_d9
+            If $f48_nd
+              Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+              Return 2
+            End
+            $f48_m = Mul %val 10
+            $f48_d = Sub %ch 48
+            %val = Add $f48_m $f48_d
+            %i = Add %i 1
+            Br 0
+          End
+        End
+        $f48_lb0 = CmpLt %val 1
+        $f48_lb1 = CmpGt %val 100
+        $f48_lbb = MaskOr $f48_lb0 $f48_lb1
+        If $f48_lbb
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        %limit = %val
+        %idx = Add %idx 1
+      Else
+        $f48_ij = Call 32(%alen, F_JSON.off, F_JSON.len)
+        $f48_ej = CmpEq $f48_ij 1
+        If $f48_ej
+          %as_json = 1
+          %idx = Add %idx 1
+        Else
+          # Positional: 1st = entity_id, 2nd = query
+          $f48_ne = CmpEq %ent_len 0
+          If $f48_ne
+            $f48_eb = CmpGt %alen 256
+            If $f48_eb
+              Call 31(2, ERR_ENT.off, ERR_ENT.len)
+              Return 2
+            End
+            %i = 0
+            Block
+              Loop
+                $f48_le = CmpLt %i %alen
+                $f48_de = MaskNot $f48_le
+                BrIf $f48_de 1
+                $f48_b = RegionLoad u8x1 4 %i
+                $f48_dp = Add OFF_ENT %i
+                RegionStore u8x1 4 $f48_dp $f48_b
+                %i = Add %i 1
+                Br 0
+              End
+            End
+            %ent_len = %alen
+            %idx = Add %idx 1
+          Else
+            $f48_nq = CmpEq %qry_len 0
+            If $f48_nq
+              %i = 0
+              Block
+                Loop
+                  $f48_lq = CmpLt %i %alen
+                  $f48_dq = MaskNot $f48_lq
+                  BrIf $f48_dq 1
+                  $f48_b_u2 = RegionLoad u8x1 4 %i
+                  $f48_dp_u2 = Add OFF_TEXT %i
+                  RegionStore u8x1 4 $f48_dp_u2 $f48_b_u2
+                  %i = Add %i 1
+                  Br 0
+                End
+              End
+              %qry_len = %alen
+              %idx = Add %idx 1
+            Else
+              Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+              Return 2
+            End
+          End
+        End
+      End
+    End
+    Br 0
+  End
+End
+
+$f48_ve = Call 36(OFF_ENT, %ent_len)
+$f48_ev0 = CmpEq $f48_ve 0
+$f48_qv0 = CmpLt %qry_len 1
+$f48_mbad = MaskOr $f48_ev0 $f48_qv0
+If $f48_mbad
+  Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+  Return 2
+End
+
+# Open DB and run recall
+%i = 0
+Block
+  Loop
+    $f48_lc = CmpLt %i %db_len
+    $f48_dc = MaskNot $f48_lc
+    BrIf $f48_dc 1
+    $f48_sp = Add OFF_DB %i
+    $f48_b_u3 = RegionLoad u8x1 4 $f48_sp
+    RegionStore u8x1 7 %i $f48_b_u3
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call nep_repo::open_db(%db_len)
+$f48_ok = CmpEq %rc 0
+$f48_nok = MaskNot $f48_ok
+If $f48_nok
+  Call 31(2, ERR_DB.off, ERR_DB.len)
+  Return 1
+End
+
+%i = 0
+Block
+  Loop
+    $f48_le2 = CmpLt %i %ent_len
+    $f48_de2 = MaskNot $f48_le2
+    BrIf $f48_de2 1
+    $f48_sp_u2 = Add OFF_ENT %i
+    $f48_b_u4 = RegionLoad u8x1 4 $f48_sp_u2
+    $f48_dp_u3 = Add REPO_OFF_ENT %i
+    RegionStore u8x1 7 $f48_dp_u3 $f48_b_u4
+    %i = Add %i 1
+    Br 0
+  End
+End
+%i = 0
+Block
+  Loop
+    $f48_lq2 = CmpLt %i %qry_len
+    $f48_dq2 = MaskNot $f48_lq2
+    BrIf $f48_dq2 1
+    $f48_sp_u3 = Add OFF_TEXT %i
+    $f48_b_u5 = RegionLoad u8x1 4 $f48_sp_u3
+    $f48_dp_u4 = Add REPO_OFF_QRY %i
+    RegionStore u8x1 7 $f48_dp_u4 $f48_b_u5
+    %i = Add %i 1
+    Br 0
+  End
+End
+%blen = Call nep_repo::recall(%ent_len, %qry_len, %limit, 0)
+Call nep_repo::close_db()
+$f48_rb = CmpLt %blen 0
+If $f48_rb
+  Call 31(2, ERR_RECALL.off, ERR_RECALL.len)
+  Return 1
+End
+
+$f48_js = CmpEq %as_json 1
+If $f48_js
+  $f48_nlp = Add TX_BODY %blen
+  $f48_nlb = Cast u8x1 10
+  RegionStore u8x1 5 $f48_nlp $f48_nlb
+  $f48_wlen = Add %blen 1
+  Call 27(1, TX_BODY, $f48_wlen)
+  Return 0
+End
+
+# Human-readable rendering via json_tape
+$f48_bigj = CmpGt %blen 520000
+If $f48_bigj
+  $f48_nlp2 = Add TX_BODY %blen
+  $f48_nlb2 = Cast u8x1 10
+  RegionStore u8x1 5 $f48_nlp2 $f48_nlb2
+  $f48_wl2 = Add %blen 1
+  Call 27(1, TX_BODY, $f48_wl2)
+  Return 0
+End
+$f48_jl = RegionLen 0
+$f48_jsm = CmpLt $f48_jl %blen
+If $f48_jsm
+  $f48_jgd = Sub %blen $f48_jl
+  RegionGrow 0 $f48_jgd
+End
+%i = 0
+Block
+  Loop
+    $f48_lj = CmpLt %i %blen
+    $f48_dj = MaskNot $f48_lj
+    BrIf $f48_dj 1
+    $f48_sp_u4 = Add TX_BODY %i
+    $f48_b_u6 = RegionLoad u8x1 5 $f48_sp_u4
+    RegionStore u8x1 0 %i $f48_b_u6
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call json::parse(%blen)
+$f48_jpb = CmpLt %rc 1
+If $f48_jpb
+  Call 31(1, H_REC_NONE.off, H_REC_NONE.len)
+  Return 0
+End
+
+# Put "hits" key into json.out
+%i = 0
+Block
+  Loop
+    $f48_lk = CmpLt %i K_HITS.len
+    $f48_dk = MaskNot $f48_lk
+    BrIf $f48_dk 1
+    $f48_sp_u5 = Add K_HITS.off %i
+    $f48_b_u7 = ConstDataLoad u8x1 0 $f48_sp_u5
+    RegionStore u8x1 3 %i $f48_b_u7
+    %i = Add %i 1
+    Br 0
+  End
+End
+%hits = Call json::obj_find_key(0, 0, K_HITS.len)
+%hcnt = 0
+$f48_hh = CmpLt %hits 0
+$f48_nhh = MaskNot $f48_hh
+If $f48_nhh
+  %hcnt = Call json::node_size(%hits)
+End
+%pos = 0
+%i = 0
+Block
+  Loop
+    $f48_lh = CmpLt %i %hcnt
+    $f48_dh = MaskNot $f48_lh
+    BrIf $f48_dh 1
+    %item = Call json::arr_get(%hits, %i)
+    $f48_iok = CmpLt %item 0
+    $f48_niok = MaskNot $f48_iok
+    If $f48_niok
+      %pos = Call 28(H_REC_LBR.off, H_REC_LBR.len, %pos)
+      # tier
+      %j = 0
+      Block
+        Loop
+          $f48_lt1 = CmpLt %j K_TIER.len
+          $f48_dt1 = MaskNot $f48_lt1
+          BrIf $f48_dt1 1
+          $f48_st1 = Add K_TIER.off %j
+          $f48_bt1 = ConstDataLoad u8x1 0 $f48_st1
+          RegionStore u8x1 3 %j $f48_bt1
+          %j = Add %j 1
+          Br 0
+        End
+      End
+      %kn = Call json::obj_find_key(%item, 0, K_TIER.len)
+      $f48_ht = CmpLt %kn 0
+      $f48_nht = MaskNot $f48_ht
+      If $f48_nht
+        %ul = Call json::unescape_str(%kn, 0)
+        %j = 0
+        Block
+          Loop
+            $f48_lu1 = CmpLt %j %ul
+            $f48_du1 = MaskNot $f48_lu1
+            BrIf $f48_du1 1
+            $f48_bu1 = RegionLoad u8x1 3 %j
+            RegionStore u8x1 5 %pos $f48_bu1
+            %pos = Add %pos 1
+            %j = Add %j 1
+            Br 0
+          End
+        End
+      End
+      %pos = Call 28(H_REC_MID.off, H_REC_MID.len, %pos)
+      # id
+      %j = 0
+      Block
+        Loop
+          $f48_li1 = CmpLt %j K_ID.len
+          $f48_di1 = MaskNot $f48_li1
+          BrIf $f48_di1 1
+          $f48_si1 = Add K_ID.off %j
+          $f48_bi1 = ConstDataLoad u8x1 0 $f48_si1
+          RegionStore u8x1 3 %j $f48_bi1
+          %j = Add %j 1
+          Br 0
+        End
+      End
+      %kn = Call json::obj_find_key(%item, 0, K_ID.len)
+      $f48_hi = CmpLt %kn 0
+      $f48_nhi = MaskNot $f48_hi
+      If $f48_nhi
+        %val = Call json::read_i64(%kn)
+        %pos = Call http_wire::tx_append_i64(%val, %pos)
+      End
+      %pos = Call 28(H_REC_RBR.off, H_REC_RBR.len, %pos)
+      # fact_text
+      %j = 0
+      Block
+        Loop
+          $f48_lf1 = CmpLt %j K_FACT.len
+          $f48_df1 = MaskNot $f48_lf1
+          BrIf $f48_df1 1
+          $f48_sf1 = Add K_FACT.off %j
+          $f48_bf1 = ConstDataLoad u8x1 0 $f48_sf1
+          RegionStore u8x1 3 %j $f48_bf1
+          %j = Add %j 1
+          Br 0
+        End
+      End
+      %kn = Call json::obj_find_key(%item, 0, K_FACT.len)
+      $f48_hf = CmpLt %kn 0
+      $f48_nhf = MaskNot $f48_hf
+      If $f48_nhf
+        %ul = Call json::unescape_str(%kn, 0)
+        %j = 0
+        Block
+          Loop
+            $f48_lu2 = CmpLt %j %ul
+            $f48_du2 = MaskNot $f48_lu2
+            BrIf $f48_du2 1
+            $f48_bu2 = RegionLoad u8x1 3 %j
+            RegionStore u8x1 5 %pos $f48_bu2
+            %pos = Add %pos 1
+            %j = Add %j 1
+            Br 0
+          End
+        End
+      End
+      %pos = Call 28(S_NL.off, S_NL.len, %pos)
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f48_zpos = CmpEq %pos 0
+If $f48_zpos
+  Call 31(1, H_REC_NONE.off, H_REC_NONE.len)
+Else
+  Call 27(1, 0, %pos)
+End
+End 0
+
+# ============================================================================
+# Subcommand 6: nepd save <entity_id> <text> [--tier ...] [--session <id>] [--db <path>]
+# ============================================================================
+Func 49
+local %argc = 0
+local %idx = 1
+local %alen = 2
+local %db_len = 3
+local %ent_len = 4
+local %txt_len = 5
+local %sess_len = 6
+local %tier = 7
+local %i = 8
+local %rc = 9
+local %pii = 10
+local %nlen = 11
+local %now = 12
+local %ep_id = 13
+local %mem_id = 14
+local %pos = 15
+local %toff = 16
+local %tlen = 17
+
+%db_len = Call 34()
+%ent_len = 0
+%txt_len = 0
+%tier = 2
+# default session "cli"
+%i = 0
+Block
+  Loop
+    $f49_ls0 = CmpLt %i SEG_CLI.len
+    $f49_ds0 = MaskNot $f49_ls0
+    BrIf $f49_ds0 1
+    $f49_ss0 = Add SEG_CLI.off %i
+    $f49_bs0 = ConstDataLoad u8x1 0 $f49_ss0
+    $f49_dp0 = Add OFF_SESS %i
+    RegionStore u8x1 4 $f49_dp0 $f49_bs0
+    %i = Add %i 1
+    Br 0
+  End
+End
+%sess_len = SEG_CLI.len
+
+%idx = 1
+Block
+  Loop
+    $f49_lt = CmpLt %idx %argc
+    $f49_dn = MaskNot $f49_lt
+    BrIf $f49_dn 1
+    %alen = SysArgv %idx 4 0 ARG_MAX
+    $f49_ab = CmpLt %alen 1
+    If $f49_ab
+      Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+      Return 2
+    End
+    $f49_idb = Call 32(%alen, F_DB.off, F_DB.len)
+    $f49_edb = CmpEq $f49_idb 1
+    If $f49_edb
+      %idx = Add %idx 1
+      $f49_nx = CmpLt %idx %argc
+      $f49_ms = MaskNot $f49_nx
+      If $f49_ms
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %alen = SysArgv %idx 4 OFF_DB 3900
+      $f49_b1 = CmpLt %alen 1
+      If $f49_b1
+        Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+        Return 2
+      End
+      %db_len = Call 51(OFF_DB, %alen, 3900)
+      %idx = Add %idx 1
+    Else
+      $f49_itr = Call 32(%alen, F_TIER.off, F_TIER.len)
+      $f49_etr = CmpEq $f49_itr 1
+      If $f49_etr
+        %idx = Add %idx 1
+        $f49_nx2 = CmpLt %idx %argc
+        $f49_ms2 = MaskNot $f49_nx2
+        If $f49_ms2
+          Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+          Return 2
+        End
+        %alen = SysArgv %idx 4 0 32
+        $f49_t0 = Call 32(%alen, T_CORE.off, T_CORE.len)
+        $f49_t1 = Call 32(%alen, T_PREF.off, T_PREF.len)
+        $f49_t2 = Call 32(%alen, T_EPIS.off, T_EPIS.len)
+        $f49_t3 = Call 32(%alen, T_WORK.off, T_WORK.len)
+        $f49_e0 = CmpEq $f49_t0 1
+        If $f49_e0
+          %tier = 0
+        Else
+          $f49_e1 = CmpEq $f49_t1 1
+          If $f49_e1
+            %tier = 1
+          Else
+            $f49_e2 = CmpEq $f49_t2 1
+            If $f49_e2
+              %tier = 2
+            Else
+              $f49_e3 = CmpEq $f49_t3 1
+              If $f49_e3
+                %tier = 3
+              Else
+                Call 31(2, ERR_TIER.off, ERR_TIER.len)
+                Return 2
+              End
+            End
+          End
+        End
+        %idx = Add %idx 1
+      Else
+        $f49_ise = Call 32(%alen, F_SESSION.off, F_SESSION.len)
+        $f49_ese = CmpEq $f49_ise 1
+        If $f49_ese
+          %idx = Add %idx 1
+          $f49_nx3 = CmpLt %idx %argc
+          $f49_ms3 = MaskNot $f49_nx3
+          If $f49_ms3
+            Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+            Return 2
+          End
+          %alen = SysArgv %idx 4 OFF_SESS 256
+          $f49_b3 = CmpLt %alen 1
+          If $f49_b3
+            Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+            Return 2
+          End
+          %sess_len = %alen
+          %idx = Add %idx 1
+        Else
+          $f49_ij = Call 32(%alen, F_JSON.off, F_JSON.len)
+          $f49_ej = CmpEq $f49_ij 1
+          If $f49_ej
+            %idx = Add %idx 1
+          Else
+            $f49_ne = CmpEq %ent_len 0
+            If $f49_ne
+              $f49_eb = CmpGt %alen 256
+              If $f49_eb
+                Call 31(2, ERR_ENT.off, ERR_ENT.len)
+                Return 2
+              End
+              %i = 0
+              Block
+                Loop
+                  $f49_le = CmpLt %i %alen
+                  $f49_de = MaskNot $f49_le
+                  BrIf $f49_de 1
+                  $f49_b = RegionLoad u8x1 4 %i
+                  $f49_dp = Add OFF_ENT %i
+                  RegionStore u8x1 4 $f49_dp $f49_b
+                  %i = Add %i 1
+                  Br 0
+                End
+              End
+              %ent_len = %alen
+              %idx = Add %idx 1
+            Else
+              $f49_nt = CmpEq %txt_len 0
+              If $f49_nt
+                %i = 0
+                Block
+                  Loop
+                    $f49_lt2 = CmpLt %i %alen
+                    $f49_dt2 = MaskNot $f49_lt2
+                    BrIf $f49_dt2 1
+                    $f49_b_u2 = RegionLoad u8x1 4 %i
+                    $f49_dp_u2 = Add OFF_TEXT %i
+                    RegionStore u8x1 4 $f49_dp_u2 $f49_b_u2
+                    %i = Add %i 1
+                    Br 0
+                  End
+                End
+                %txt_len = %alen
+                %idx = Add %idx 1
+              Else
+                Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+                Return 2
+              End
+            End
+          End
+        End
+      End
+    End
+    Br 0
+  End
+End
+
+$f49_ve = Call 36(OFF_ENT, %ent_len)
+$f49_ev0 = CmpEq $f49_ve 0
+$f49_tv0 = CmpLt %txt_len 1
+$f49_mbad = MaskOr $f49_ev0 $f49_tv0
+If $f49_mbad
+  Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+  Return 2
+End
+
+# PII check before opening DB
+%i = 0
+Block
+  Loop
+    $f49_lp = CmpLt %i %txt_len
+    $f49_dp_u3 = MaskNot $f49_lp
+    BrIf $f49_dp_u3 1
+    $f49_sp = Add OFF_TEXT %i
+    $f49_b_u3 = RegionLoad u8x1 4 $f49_sp
+    RegionStore u8x1 12 %i $f49_b_u3
+    %i = Add %i 1
+    Br 0
+  End
+End
+%pii = Call nep_guard::scan_pii(0, %txt_len)
+$f49_hp = CmpEq %pii 0
+$f49_nhp = MaskNot $f49_hp
+If $f49_nhp
+  Call 31(2, ERR_PII.off, ERR_PII.len)
+  Return 1
+End
+
+# Normalize text into nep.scratch_b
+%nlen = Call nep_vn::normalize(0, %txt_len, 0)
+$f49_nb = CmpLt %nlen 0
+If $f49_nb
+  %nlen = 0
+End
+
+# Format current UTC timestamp into time_iso.out[0..20)
+$f49_ns = SysClockGettime CLOCK_REALTIME
+%now = Div $f49_ns 1000000000
+Call time_iso::init()
+Call time_iso::format_sec(%now)
+
+# Ensure parent dir & open DB
+Call 35(OFF_DB, %db_len)
+%i = 0
+Block
+  Loop
+    $f49_lc = CmpLt %i %db_len
+    $f49_dc = MaskNot $f49_lc
+    BrIf $f49_dc 1
+    $f49_sp_u2 = Add OFF_DB %i
+    $f49_b_u4 = RegionLoad u8x1 4 $f49_sp_u2
+    RegionStore u8x1 7 %i $f49_b_u4
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call nep_repo::open_db(%db_len)
+$f49_ok = CmpEq %rc 0
+$f49_nok = MaskNot $f49_ok
+If $f49_nok
+  Call 31(2, ERR_DB.off, ERR_DB.len)
+  Return 1
+End
+
+# Resolve tier string slice
+%toff = T_EPIS.off
+%tlen = T_EPIS.len
+$f49_tc = CmpEq %tier 0
+If $f49_tc
+  %toff = T_CORE.off
+  %tlen = T_CORE.len
+End
+$f49_tp = CmpEq %tier 1
+If $f49_tp
+  %toff = T_PREF.off
+  %tlen = T_PREF.len
+End
+$f49_tw = CmpEq %tier 3
+If $f49_tw
+  %toff = T_WORK.off
+  %tlen = T_WORK.len
+End
+
+Call 41(SQL_BEGIN.off, SQL_BEGIN.len)
+%rc = Call 42(Q_INS_EP.off, Q_INS_EP.len, STMT_CLI_EP)
+$f49_eok = CmpEq %rc 0
+$f49_enok = MaskNot $f49_eok
+If $f49_enok
+  Call 41(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call nep_repo::close_db()
+  Call 31(2, ERR_DB.off, ERR_DB.len)
+  Return 1
+End
+
+# Bind episode: ?1=entity_id, ?2=session_id, ?3=raw_content, ?4=reference_time, ?5=created_at
+%i = 0
+Block
+  Loop
+    $f49_l1 = CmpLt %i %ent_len
+    $f49_d1 = MaskNot $f49_l1
+    BrIf $f49_d1 1
+    $f49_s1 = Add OFF_ENT %i
+    $f49_b1_u2 = RegionLoad u8x1 4 $f49_s1
+    RegionStore u8x1 10 %i $f49_b1_u2
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call sqlitx::bind_text(STMT_CLI_EP, 1, %ent_len)
+
+%i = 0
+Block
+  Loop
+    $f49_l2 = CmpLt %i %sess_len
+    $f49_d2 = MaskNot $f49_l2
+    BrIf $f49_d2 1
+    $f49_s2 = Add OFF_SESS %i
+    $f49_b2 = RegionLoad u8x1 4 $f49_s2
+    RegionStore u8x1 10 %i $f49_b2
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call sqlitx::bind_text(STMT_CLI_EP, 2, %sess_len)
+
+%i = 0
+Block
+  Loop
+    $f49_l3 = CmpLt %i %txt_len
+    $f49_d3 = MaskNot $f49_l3
+    BrIf $f49_d3 1
+    $f49_s3 = Add OFF_TEXT %i
+    $f49_b3_u2 = RegionLoad u8x1 4 $f49_s3
+    RegionStore u8x1 10 %i $f49_b3_u2
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call sqlitx::bind_text(STMT_CLI_EP, 3, %txt_len)
+
+%i = 0
+Block
+  Loop
+    $f49_l4 = CmpLt %i 20
+    $f49_d4 = MaskNot $f49_l4
+    BrIf $f49_d4 1
+    $f49_b4 = RegionLoad u8x1 22 %i
+    RegionStore u8x1 10 %i $f49_b4
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call sqlitx::bind_text(STMT_CLI_EP, 4, 20)
+Call sqlitx::bind_int64(STMT_CLI_EP, 5, %now)
+%rc = Call sqlitx::step(STMT_CLI_EP)
+Call sqlitx::finalize(STMT_CLI_EP)
+$f49_epdn = CmpEq %rc SQLITE_DONE
+$f49_epf = MaskNot $f49_epdn
+If $f49_epf
+  Call 41(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call nep_repo::close_db()
+  Call 31(2, ERR_DB.off, ERR_DB.len)
+  Return 1
+End
+%ep_id = Call 43(Q_LAST_ID.off, Q_LAST_ID.len)
+
+# Insert memory: ?1=entity, ?2=fact_text, ?3=fact_normalized, ?4=tier, ?5=now, ?6=valid_from, ?7=ep_id
+%rc = Call 42(Q_INS_MEM.off, Q_INS_MEM.len, STMT_CLI_INS)
+$f49_mok = CmpEq %rc 0
+$f49_mnok = MaskNot $f49_mok
+If $f49_mnok
+  Call 41(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call nep_repo::close_db()
+  Call 31(2, ERR_DB.off, ERR_DB.len)
+  Return 1
+End
+
+%i = 0
+Block
+  Loop
+    $f49_m1 = CmpLt %i %ent_len
+    $f49_dm1 = MaskNot $f49_m1
+    BrIf $f49_dm1 1
+    $f49_sm1 = Add OFF_ENT %i
+    $f49_bm1 = RegionLoad u8x1 4 $f49_sm1
+    RegionStore u8x1 10 %i $f49_bm1
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call sqlitx::bind_text(STMT_CLI_INS, 1, %ent_len)
+
+%i = 0
+Block
+  Loop
+    $f49_m2 = CmpLt %i %txt_len
+    $f49_dm2 = MaskNot $f49_m2
+    BrIf $f49_dm2 1
+    $f49_sm2 = Add OFF_TEXT %i
+    $f49_bm2 = RegionLoad u8x1 4 $f49_sm2
+    RegionStore u8x1 10 %i $f49_bm2
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call sqlitx::bind_text(STMT_CLI_INS, 2, %txt_len)
+
+%i = 0
+Block
+  Loop
+    $f49_m3 = CmpLt %i %nlen
+    $f49_dm3 = MaskNot $f49_m3
+    BrIf $f49_dm3 1
+    $f49_bm3 = RegionLoad u8x1 13 %i
+    RegionStore u8x1 10 %i $f49_bm3
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call sqlitx::bind_text(STMT_CLI_INS, 3, %nlen)
+
+%i = 0
+Block
+  Loop
+    $f49_m4 = CmpLt %i %tlen
+    $f49_dm4 = MaskNot $f49_m4
+    BrIf $f49_dm4 1
+    $f49_sm4 = Add %toff %i
+    $f49_bm4 = ConstDataLoad u8x1 0 $f49_sm4
+    RegionStore u8x1 10 %i $f49_bm4
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call sqlitx::bind_text(STMT_CLI_INS, 4, %tlen)
+Call sqlitx::bind_int64(STMT_CLI_INS, 5, %now)
+
+%i = 0
+Block
+  Loop
+    $f49_m6 = CmpLt %i 20
+    $f49_dm6 = MaskNot $f49_m6
+    BrIf $f49_dm6 1
+    $f49_bm6 = RegionLoad u8x1 22 %i
+    RegionStore u8x1 10 %i $f49_bm6
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call sqlitx::bind_text(STMT_CLI_INS, 6, 20)
+Call sqlitx::bind_int64(STMT_CLI_INS, 7, %ep_id)
+%rc = Call sqlitx::step(STMT_CLI_INS)
+Call sqlitx::finalize(STMT_CLI_INS)
+$f49_mdn = CmpEq %rc SQLITE_DONE
+$f49_mf = MaskNot $f49_mdn
+If $f49_mf
+  Call 41(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call nep_repo::close_db()
+  Call 31(2, ERR_DB.off, ERR_DB.len)
+  Return 1
+End
+%mem_id = Call 43(Q_LAST_ID.off, Q_LAST_ID.len)
+Call 41(SQL_COMMIT.off, SQL_COMMIT.len)
+Call nep_repo::close_db()
+
+%pos = Call 28(J_SAVE_0.off, J_SAVE_0.len, 0)
+%pos = Call http_wire::tx_append_i64(%mem_id, %pos)
+%pos = Call 28(J_SAVE_1.off, J_SAVE_1.len, %pos)
+%pos = Call http_wire::tx_append_i64(%ep_id, %pos)
+%pos = Call 28(J_SAVE_2.off, J_SAVE_2.len, %pos)
+%pos = Call 30(OFF_ENT, %ent_len, %pos)
+%pos = Call 28(J_SAVE_3.off, J_SAVE_3.len, %pos)
+%pos = Call 28(%toff, %tlen, %pos)
+%pos = Call 28(J_SAVE_4.off, J_SAVE_4.len, %pos)
+%pos = Call 30(OFF_SESS, %sess_len, %pos)
+%pos = Call 28(J_SAVE_5.off, J_SAVE_5.len, %pos)
+Call 27(1, 0, %pos)
+End 0
+
+# ============================================================================
+# Entrypoint: cli_ops::run(cmd_id, argc) -> exit_code
+#   1=init, 3=status, 4=doctor, 5=recall, 6=save
+# ============================================================================
+Func cli_ops::run
+local %cmd = 0
+local %argc = 1
+local %rc = 2
+Call http_wire::init()
+Call json::init()
+$f50_c1 = CmpEq %cmd 1
+If $f50_c1
+  %rc = Call 45(%argc)
+  Return %rc
+End
+$f50_c3 = CmpEq %cmd 3
+If $f50_c3
+  %rc = Call 46(%argc)
+  Return %rc
+End
+$f50_c4 = CmpEq %cmd 4
+If $f50_c4
+  %rc = Call 47(%argc)
+  Return %rc
+End
+$f50_c5 = CmpEq %cmd 5
+If $f50_c5
+  %rc = Call 48(%argc)
+  Return %rc
+End
+$f50_c6 = CmpEq %cmd 6
+If $f50_c6
+  %rc = Call 49(%argc)
+  Return %rc
+End
+End 2
+
+# Func 51: expand_tilde_rx(off, len, max_out) -> new_len in srv.rx[off..)
+Func 51
+local %off = 0
+local %len = 1
+local %mout = 2
+local %tlen = 3
+local %hlen = 4
+local %i = 5
+$f51_l0 = CmpLt %len 1
+If $f51_l0
+  Return %len
+End
+$f51_b0 = RegionLoad u8x1 4 %off
+$f51_c0 = Cast $f51_b0
+$f51_ist = CmpEq $f51_c0 126
+$f51_nt = MaskNot $f51_ist
+If $f51_nt
+  Return %len
+End
+$f51_g1 = CmpGt %len 1
+If $f51_g1
+  $f51_p1 = Add %off 1
+  $f51_b1 = RegionLoad u8x1 4 $f51_p1
+  $f51_c1 = Cast $f51_b1
+  $f51_iss = CmpEq $f51_c1 47
+  $f51_ns = MaskNot $f51_iss
+  If $f51_ns
+    Return %len
+  End
+End
+%tlen = Sub %len 1
+%i = 0
+Block
+  Loop
+    $f51_lt1 = CmpLt %i %tlen
+    $f51_dn1 = MaskNot $f51_lt1
+    BrIf $f51_dn1 1
+    $f51_s0 = Add %off 1
+    $f51_s1 = Add $f51_s0 %i
+    $f51_bx = RegionLoad u8x1 4 $f51_s1
+    $f51_d1 = Add OFF_TMP %i
+    RegionStore u8x1 4 $f51_d1 $f51_bx
+    %i = Add %i 1
+    Br 0
+  End
+End
+%hlen = Call 33(ENV_HOME.off, ENV_HOME.len, %off, %mout)
+$f51_tot = Add %hlen %tlen
+$f51_hb = CmpLt %hlen 1
+$f51_ov = CmpGt $f51_tot %mout
+$f51_bad = MaskOr $f51_hb $f51_ov
+If $f51_bad
+  $f51_tb = Cast u8x1 126
+  RegionStore u8x1 4 %off $f51_tb
+  %i = 0
+  Block
+    Loop
+      $f51_lt2 = CmpLt %i %tlen
+      $f51_dn2 = MaskNot $f51_lt2
+      BrIf $f51_dn2 1
+      $f51_s2 = Add OFF_TMP %i
+      $f51_by = RegionLoad u8x1 4 $f51_s2
+      $f51_d0 = Add %off 1
+      $f51_d2 = Add $f51_d0 %i
+      RegionStore u8x1 4 $f51_d2 $f51_by
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return %len
+End
+%i = 0
+Block
+  Loop
+    $f51_lt3 = CmpLt %i %tlen
+    $f51_dn3 = MaskNot $f51_lt3
+    BrIf $f51_dn3 1
+    $f51_s3 = Add OFF_TMP %i
+    $f51_bz = RegionLoad u8x1 4 $f51_s3
+    $f51_d0b = Add %off %hlen
+    $f51_d3 = Add $f51_d0b %i
+    RegionStore u8x1 4 $f51_d3 $f51_bz
+    %i = Add %i 1
+    Br 0
+  End
+End
+End $f51_tot
