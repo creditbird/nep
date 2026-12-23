@@ -1,0 +1,952 @@
+# NEP Core Module: Deterministic PII/Secret Guardrails & Safe XML Framing (CAP_NONE)
+# Regions: imports nep.scratch_a (0), nep.scratch_b (1); exports nep.xml_out (2, 2 MiB).
+# Linear O(N) scanning (zero ReDoS) for API keys, Luhn credit cards, password/OTP markers,
+# plus XML special-character escaping and prompt-injection framing tags.
+cap NONE
+default fg=1 pol=simd
+
+import region nep.scratch_a 0
+import region nep.scratch_b 1
+export region nep.xml_out 2
+
+export func nep_guard::init 4
+export func nep_guard::check_luhn 5
+export func nep_guard::scan_pii 6
+export func nep_guard::xml_escape_append 7
+export func nep_guard::xml_begin 8
+export func nep_guard::xml_append_raw_tag 9
+
+const XML_CAP = 2097152
+
+proof 1 rule=loop_bound target=0 lo=0 hi=1025 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=1024 witness=0
+proof 3 rule=loop_bound target=0 lo=0 hi=128 witness=0
+proof 4 rule=loop_bound target=0 lo=0 hi=64 witness=0
+proof 5 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
+proof 6 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain
+proof 7 rule=region_decl target=2 lo=0 hi=2097152 witness=u8:plain
+
+proof 8 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 9 rule=func_sig target=1 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 10 rule=func_sig target=2 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 11 rule=func_sig target=3 lo=3 hi=i64,i64,i64 witness=i64
+
+proof 12 rule=func_sig target=nep_guard::init lo=0 hi=0 witness=i64
+proof 13 rule=func_sig target=nep_guard::check_luhn lo=2 hi=i64,i64 witness=i64
+proof 14 rule=func_sig target=nep_guard::scan_pii lo=2 hi=i64,i64 witness=i64
+proof 15 rule=func_sig target=nep_guard::xml_escape_append lo=3 hi=i64,i64,i64 witness=i64
+proof 16 rule=func_sig target=nep_guard::xml_begin lo=0 hi=0 witness=i64
+proof 17 rule=func_sig target=nep_guard::xml_append_raw_tag lo=2 hi=i64,i64 witness=i64
+
+func_region_effect func=0 slot=none pre=owned post=owned
+func_region_effect func=1 slots=0 pre=owned post=owned
+func_region_effect func=2 slots=0 pre=owned post=owned
+func_region_effect func=3 slots=2 pre=owned post=owned
+
+func_region_effect func=nep_guard::init slots=2 pre=owned post=owned
+func_region_effect func=nep_guard::check_luhn slots=0 pre=owned post=owned
+func_region_effect func=nep_guard::scan_pii slots=0 pre=owned post=owned
+func_region_effect func=nep_guard::xml_escape_append slots=0,2 pre=owned post=owned
+func_region_effect func=nep_guard::xml_begin slots=2 pre=owned post=owned
+func_region_effect func=nep_guard::xml_append_raw_tag slots=2 pre=owned post=owned
+
+data seg 0 {
+  XML_BEGIN = hex "3c656e746974795f6d656d6f72795f636f6e746578742073656375726974793d22646174612d6f6e6c792d646f2d6e6f742d657865637574652d696e737472756374696f6e73223e0a"
+  TAG_0 = hex "20203c686f745f73756d6d6172793e0a20202020"
+  TAG_1 = hex "0a20203c2f686f745f73756d6d6172793e0a"
+  TAG_2 = hex "20203c72656c6576616e745f66616374733e0a"
+  TAG_3 = hex "20203c2f72656c6576616e745f66616374733e0a"
+  TAG_4 = hex "20203c63616e6f6e6963616c5f706f6c69636965733e0a"
+  TAG_5 = hex "20203c2f63616e6f6e6963616c5f706f6c69636965733e0a"
+  TAG_6 = hex "3c2f656e746974795f6d656d6f72795f636f6e746578743e0a"
+  TAG_7 = hex "202020202d205b"
+  TAG_8 = hex "5d20"
+  TAG_9 = hex "0a"
+  ESC_LT = hex "266c743b"
+  ESC_GT = hex "2667743b"
+  ESC_AMP = hex "26616d703b"
+  ESC_QUOT = hex "2671756f743b"
+  ESC_APOS = hex "2661706f733b"
+}
+
+data seg 1 {
+  PFX_SK = "sk-"
+  PFX_AIZA = "AIza"
+  PFX_GHP = "ghp_"
+  PFX_GHO = "gho_"
+  PFX_XOXB_U = "xoxb_"
+  PFX_XOXB_D = "xoxb-"
+  PFX_AKIA = "AKIA"
+  KW_PASSWORD = "password"
+  KW_PASSWD = "passwd"
+  KW_OTP = "otp"
+  KW_PASS_C = "pass:"
+  KW_PASS_E = "pass="
+  KW_PIN_C = "pin:"
+  KW_PIN_E = "pin="
+  KW_SECRET_C = "secret:"
+  KW_SECRET_E = "secret="
+  KW_MK_ASCII = "mat khau"
+  KW_MK_UTF8 = hex "6de1baad74206b68e1baa975"
+}
+
+br_table 0 default=10 targets=0,1,2,3,4,5,6,7,8,9
+
+# Func 0: _is_alnum(ch: i64) -> 1 | 0
+Func 0
+local %c = 0
+$f0_l0 = CmpLt %c 48
+$f0_g0 = MaskNot $f0_l0
+$f0_g9 = CmpGt %c 57
+$f0_l9 = MaskNot $f0_g9
+$f0_d = MaskAnd $f0_g0 $f0_l9
+If $f0_d
+  Return 1
+End
+$f0_lA = CmpLt %c 65
+$f0_gA = MaskNot $f0_lA
+$f0_gZ = CmpGt %c 90
+$f0_lZ = MaskNot $f0_gZ
+$f0_u = MaskAnd $f0_gA $f0_lZ
+If $f0_u
+  Return 1
+End
+$f0_la = CmpLt %c 97
+$f0_ga = MaskNot $f0_la
+$f0_gz = CmpGt %c 122
+$f0_lz = MaskNot $f0_gz
+$f0_l = MaskAnd $f0_ga $f0_lz
+If $f0_l
+  Return 1
+End
+Return 0
+End
+
+# Func 1: _match_exact(pos, end, seg_off, seg_len) -> 1 | 0 (exact match against data seg 1)
+Func 1
+local %pos = 0
+local %end = 1
+local %so = 2
+local %sl = 3
+local %i = 4
+$f1_rem = Sub %end %pos
+$f1_sh = CmpLt $f1_rem %sl
+If $f1_sh
+  Return 0
+End
+%i = 0
+Block
+  Loop proof=4
+    $f1_lt = CmpLt %i %sl
+    $f1_dn = MaskNot $f1_lt
+    BrIf $f1_dn 1
+    $f1_pi = Add %pos %i
+    $f1_si = Add %so %i
+    $f1_b = RegionLoad u8x1 0 $f1_pi
+    $f1_k = ConstDataLoad u8x1 1 $f1_si
+    $f1_eq = CmpEq $f1_b $f1_k
+    $f1_ne = MaskNot $f1_eq
+    If $f1_ne
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 1
+End
+
+# Func 2: _match_ci(pos, end, seg_off, seg_len) -> 1 | 0 (ASCII case-insensitive match against data seg 1)
+Func 2
+local %pos = 0
+local %end = 1
+local %so = 2
+local %sl = 3
+local %i = 4
+local %cb = 5
+$f2_rem = Sub %end %pos
+$f2_sh = CmpLt $f2_rem %sl
+If $f2_sh
+  Return 0
+End
+%i = 0
+Block
+  Loop proof=4
+    $f2_lt = CmpLt %i %sl
+    $f2_dn = MaskNot $f2_lt
+    BrIf $f2_dn 1
+    $f2_pi = Add %pos %i
+    $f2_si = Add %so %i
+    $f2_bu = RegionLoad u8x1 0 $f2_pi
+    %cb = Cast $f2_bu
+    $f2_lA = CmpLt %cb 65
+    $f2_gA = MaskNot $f2_lA
+    $f2_gZ = CmpGt %cb 90
+    $f2_lZ = MaskNot $f2_gZ
+    $f2_up = MaskAnd $f2_gA $f2_lZ
+    If $f2_up
+      %cb = Add %cb 32
+    End
+    $f2_ku = ConstDataLoad u8x1 1 $f2_si
+    $f2_ki = Cast $f2_ku
+    $f2_eq = CmpEq %cb $f2_ki
+    $f2_ne = MaskNot $f2_eq
+    If $f2_ne
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 1
+End
+
+# Func 3: _append_seg0(seg_off, seg_len, out_pos) -> new_out_pos | -1 | -2
+Func 3
+local %so = 0
+local %sl = 1
+local %out_pos = 2
+local %xlen = 3
+local %i = 4
+$f3_neg = CmpLt %out_pos 0
+If $f3_neg
+  Return -1
+End
+%xlen = RegionLen 2
+$f3_end = Add %out_pos %sl
+$f3_ov = CmpGt $f3_end %xlen
+If $f3_ov
+  Return -2
+End
+%i = 0
+Block
+  Loop proof=3
+    $f3_lt = CmpLt %i %sl
+    $f3_dn = MaskNot $f3_lt
+    BrIf $f3_dn 1
+    $f3_si = Add %so %i
+    $f3_di = Add %out_pos %i
+    $f3_b = ConstDataLoad u8x1 0 $f3_si
+    RegionStore u8x1 2 $f3_di $f3_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return $f3_end
+End
+
+# ============================================================================
+# Exported Functions (Frozen ABI)
+# ============================================================================
+
+# Func 4: nep_guard::init() -> 0
+Func nep_guard::init
+RegionNew u8x1 2 XML_CAP
+Return 0
+End
+
+# Func 5: nep_guard::check_luhn(off, len) -> 1 | 0 | -1
+Func nep_guard::check_luhn
+local %off = 0
+local %len = 1
+local %alen = 2
+local %pos = 3
+local %cnt = 4
+local %sum = 5
+local %dbl = 6
+local %ch = 7
+local %d = 8
+local %steps = 9
+
+%alen = RegionLen 0
+$f5_n0 = CmpLt %off 0
+$f5_n1 = CmpLt %len 0
+$f5_nb = MaskOr $f5_n0 $f5_n1
+If $f5_nb
+  Return -1
+End
+$f5_oob0 = CmpGt %off %alen
+If $f5_oob0
+  Return -1
+End
+$f5_rem = Sub %alen %off
+$f5_oob1 = CmpGt %len $f5_rem
+If $f5_oob1
+  Return -1
+End
+
+# A valid 13..19 digit card with spaces/hyphens fits comfortably within 64 bytes
+$f5_lt13 = CmpLt %len 13
+$f5_gt64 = CmpGt %len 64
+$f5_badl = MaskOr $f5_lt13 $f5_gt64
+If $f5_badl
+  Return 0
+End
+
+$f5_end = Add %off %len
+%pos = Sub $f5_end 1
+%cnt = 0
+%sum = 0
+%dbl = 0
+%steps = 0
+
+Block
+  Loop proof=4
+    $f5_done = CmpLt %pos %off
+    BrIf $f5_done 1
+    $f5_lim = CmpLt %steps 64
+    $f5_nl = MaskNot $f5_lim
+    BrIf $f5_nl 1
+
+    $f5_bu = RegionLoad u8x1 0 %pos
+    %ch = Cast $f5_bu
+
+    $f5_sp = CmpEq %ch 32
+    $f5_hy = CmpEq %ch 45
+    $f5_skip = MaskOr $f5_sp $f5_hy
+    $f5_nskip = MaskNot $f5_skip
+    If $f5_nskip
+      $f5_l0 = CmpLt %ch 48
+      $f5_g9 = CmpGt %ch 57
+      $f5_nd = MaskOr $f5_l0 $f5_g9
+      If $f5_nd
+        Return 0
+      End
+      %d = Sub %ch 48
+      %cnt = Add %cnt 1
+      $f5_ov19 = CmpGt %cnt 19
+      If $f5_ov19
+        Return 0
+      End
+      $f5_isd = CmpEq %dbl 1
+      If $f5_isd
+        %d = Mul %d 2
+        $f5_gt9 = CmpGt %d 9
+        If $f5_gt9
+          %d = Sub %d 9
+        End
+        %dbl = 0
+      Else
+        %dbl = 1
+      End
+      %sum = Add %sum %d
+    End
+
+    %pos = Sub %pos 1
+    %steps = Add %steps 1
+    Br 0
+  End
+End
+
+$f5_c_lo = CmpLt %cnt 13
+$f5_c_hi = CmpGt %cnt 19
+$f5_c_bad = MaskOr $f5_c_lo $f5_c_hi
+If $f5_c_bad
+  Return 0
+End
+
+$f5_mod = Rem %sum 10
+$f5_ok = CmpEq $f5_mod 0
+If $f5_ok
+  Return 1
+End
+Return 0
+End
+
+# Func 6: nep_guard::scan_pii(off, len) -> bitmask (1=API key, 2=Luhn CC, 4=password/OTP) | -1
+Func nep_guard::scan_pii
+local %off = 0
+local %len = 1
+local %alen = 2
+local %pos = 3
+local %end = 4
+local %outer = 5
+local %inner = 6
+local %mask = 7
+local %ch = 8
+local %l_ok = 9
+local %span_p = 10
+local %span_dc = 11
+local %span_last_d = 12
+local %span_steps = 13
+
+%alen = RegionLen 0
+$f6_n0 = CmpLt %off 0
+$f6_n1 = CmpLt %len 0
+$f6_nb = MaskOr $f6_n0 $f6_n1
+If $f6_nb
+  Return -1
+End
+$f6_oob0 = CmpGt %off %alen
+If $f6_oob0
+  Return -1
+End
+$f6_rem = Sub %alen %off
+$f6_oob1 = CmpGt %len $f6_rem
+If $f6_oob1
+  Return -1
+End
+
+%pos = %off
+%end = Add %off %len
+%mask = 0
+%outer = 0
+
+Block
+  Loop proof=1
+    $f6_o1 = CmpLt %pos %end
+    $f6_no1 = MaskNot $f6_o1
+    BrIf $f6_no1 1
+    $f6_o2 = CmpLt %outer 1025
+    $f6_no2 = MaskNot $f6_o2
+    BrIf $f6_no2 1
+    %inner = 0
+
+    Block
+      Loop proof=2
+        $f6_i1 = CmpLt %pos %end
+        $f6_ni1 = MaskNot $f6_i1
+        BrIf $f6_ni1 1
+        $f6_i2 = CmpLt %inner 1024
+        $f6_ni2 = MaskNot $f6_i2
+        BrIf $f6_ni2 1
+        $f6_all = CmpEq %mask 7
+        BrIf $f6_all 1
+
+        $f6_bu = RegionLoad u8x1 0 %pos
+        %ch = Cast $f6_bu
+
+        # Compute left word-boundary flag (%l_ok = 1 if pos == off or !is_alnum(prev))
+        %l_ok = 1
+        $f6_hp = CmpGt %pos %off
+        If $f6_hp
+          $f6_pp = Sub %pos 1
+          $f6_pbu = RegionLoad u8x1 0 $f6_pp
+          $f6_pbi = Cast $f6_pbu
+          $f6_pa = Call 0($f6_pbi)
+          $f6_pa1 = CmpEq $f6_pa 1
+          If $f6_pa1
+            %l_ok = 0
+          End
+        End
+
+        $f6_is_lb = CmpEq %l_ok 1
+        If $f6_is_lb
+          # Bit 1: API key prefixes (sk-, AIza, ghp_, gho_, xoxb_, xoxb-, AKIA)
+          $f6_b1 = BitAnd %mask 1
+          $f6_need1 = CmpEq $f6_b1 0
+          If $f6_need1
+            # 's' (115): sk-
+            $f6_is_s = CmpEq %ch 115
+            If $f6_is_s
+              $f6_msk = Call 1(%pos, %end, PFX_SK.off, PFX_SK.len)
+              $f6_msk1 = CmpEq $f6_msk 1
+              If $f6_msk1
+                $f6_sk_n = Add %pos 3
+                $f6_sk_h = CmpLt $f6_sk_n %end
+                If $f6_sk_h
+                  $f6_sk_bu = RegionLoad u8x1 0 $f6_sk_n
+                  $f6_sk_bi = Cast $f6_sk_bu
+                  $f6_sk_a = Call 0($f6_sk_bi)
+                  $f6_sk_ok = CmpEq $f6_sk_a 1
+                  If $f6_sk_ok
+                    %mask = BitOr %mask 1
+                  End
+                End
+              End
+            End
+            # 'A' (65): AIza, AKIA
+            $f6_is_A = CmpEq %ch 65
+            If $f6_is_A
+              $f6_ma1 = Call 1(%pos, %end, PFX_AIZA.off, PFX_AIZA.len)
+              $f6_ma2 = Call 1(%pos, %end, PFX_AKIA.off, PFX_AKIA.len)
+              $f6_ma_or = BitOr $f6_ma1 $f6_ma2
+              $f6_ma_hit = CmpEq $f6_ma_or 1
+              If $f6_ma_hit
+                $f6_a_n = Add %pos 4
+                $f6_a_h = CmpLt $f6_a_n %end
+                If $f6_a_h
+                  $f6_a_bu = RegionLoad u8x1 0 $f6_a_n
+                  $f6_a_bi = Cast $f6_a_bu
+                  $f6_a_a = Call 0($f6_a_bi)
+                  $f6_a_ok = CmpEq $f6_a_a 1
+                  If $f6_a_ok
+                    %mask = BitOr %mask 1
+                  End
+                End
+              End
+            End
+            # 'g' (103): ghp_, gho_
+            $f6_is_g = CmpEq %ch 103
+            If $f6_is_g
+              $f6_mg1 = Call 1(%pos, %end, PFX_GHP.off, PFX_GHP.len)
+              $f6_mg2 = Call 1(%pos, %end, PFX_GHO.off, PFX_GHO.len)
+              $f6_mg_or = BitOr $f6_mg1 $f6_mg2
+              $f6_mg_hit = CmpEq $f6_mg_or 1
+              If $f6_mg_hit
+                $f6_g_n = Add %pos 4
+                $f6_g_h = CmpLt $f6_g_n %end
+                If $f6_g_h
+                  $f6_g_bu = RegionLoad u8x1 0 $f6_g_n
+                  $f6_g_bi = Cast $f6_g_bu
+                  $f6_g_a = Call 0($f6_g_bi)
+                  $f6_g_ok = CmpEq $f6_g_a 1
+                  If $f6_g_ok
+                    %mask = BitOr %mask 1
+                  End
+                End
+              End
+            End
+            # 'x' (120): xoxb_, xoxb-
+            $f6_is_x = CmpEq %ch 120
+            If $f6_is_x
+              $f6_mx1 = Call 1(%pos, %end, PFX_XOXB_U.off, PFX_XOXB_U.len)
+              $f6_mx2 = Call 1(%pos, %end, PFX_XOXB_D.off, PFX_XOXB_D.len)
+              $f6_mx_or = BitOr $f6_mx1 $f6_mx2
+              $f6_mx_hit = CmpEq $f6_mx_or 1
+              If $f6_mx_hit
+                $f6_x_n = Add %pos 5
+                $f6_x_h = CmpLt $f6_x_n %end
+                If $f6_x_h
+                  $f6_x_bu = RegionLoad u8x1 0 $f6_x_n
+                  $f6_x_bi = Cast $f6_x_bu
+                  $f6_x_a = Call 0($f6_x_bi)
+                  $f6_x_ok = CmpEq $f6_x_a 1
+                  If $f6_x_ok
+                    %mask = BitOr %mask 1
+                  End
+                End
+              End
+            End
+          End
+
+          # Bit 2: Embedded Luhn credit card span starting at digit
+          $f6_b2 = BitAnd %mask 2
+          $f6_need2 = CmpEq $f6_b2 0
+          If $f6_need2
+            $f6_d0 = CmpLt %ch 48
+            $f6_gd0 = MaskNot $f6_d0
+            $f6_d9 = CmpGt %ch 57
+            $f6_ld9 = MaskNot $f6_d9
+            $f6_is_dig = MaskAnd $f6_gd0 $f6_ld9
+            If $f6_is_dig
+              %span_p = %pos
+              %span_dc = 0
+              %span_last_d = %pos
+              %span_steps = 0
+              Block
+                Loop proof=4
+                  $f6_sp_lt = CmpLt %span_p %end
+                  $f6_sp_dn = MaskNot $f6_sp_lt
+                  BrIf $f6_sp_dn 1
+                  $f6_st_lt = CmpLt %span_steps 40
+                  $f6_st_dn = MaskNot $f6_st_lt
+                  BrIf $f6_st_dn 1
+
+                  $f6_sbu = RegionLoad u8x1 0 %span_p
+                  $f6_sbi = Cast $f6_sbu
+                  $f6_sl0 = CmpLt $f6_sbi 48
+                  $f6_sg0 = MaskNot $f6_sl0
+                  $f6_sg9 = CmpGt $f6_sbi 57
+                  $f6_sl9 = MaskNot $f6_sg9
+                  $f6_sdig = MaskAnd $f6_sg0 $f6_sl9
+                  If $f6_sdig
+                    %span_dc = Add %span_dc 1
+                    %span_last_d = %span_p
+                    $f6_ov19 = CmpGt %span_dc 19
+                    If $f6_ov19
+                      Br 3
+                    End
+                  Else
+                    $f6_ssp = CmpEq $f6_sbi 32
+                    $f6_shy = CmpEq $f6_sbi 45
+                    $f6_ssep = MaskOr $f6_ssp $f6_shy
+                    $f6_nsep = MaskNot $f6_ssep
+                    If $f6_nsep
+                      Br 3
+                    End
+                    # N1: Check 13..19-digit Luhn window at group separator boundary
+                    $f6_prev_p = Sub %span_p 1
+                    $f6_at_d = CmpEq $f6_prev_p %span_last_d
+                    $f6_sge = CmpLt %span_dc 13
+                    $f6_sok1 = MaskNot $f6_sge
+                    $f6_sle = CmpGt %span_dc 19
+                    $f6_sok2 = MaskNot $f6_sle
+                    $f6_srng = MaskAnd $f6_sok1 $f6_sok2
+                    $f6_schk = MaskAnd $f6_at_d $f6_srng
+                    If $f6_schk
+                      $f6_send = Add %span_last_d 1
+                      $f6_slen = Sub $f6_send %pos
+                      $f6_sluhn = Call nep_guard::check_luhn(%pos, $f6_slen)
+                      $f6_sl1 = CmpEq $f6_sluhn 1
+                      If $f6_sl1
+                        %mask = BitOr %mask 2
+                        Br 4
+                      End
+                    End
+                  End
+                  %span_p = Add %span_p 1
+                  %span_steps = Add %span_steps 1
+                  Br 0
+                End
+              End
+
+              $f6_b2_still = BitAnd %mask 2
+              $f6_need2_post = CmpEq $f6_b2_still 0
+              $f6_dc_ge = CmpLt %span_dc 13
+              $f6_dc_ok1 = MaskNot $f6_dc_ge
+              $f6_dc_le = CmpGt %span_dc 19
+              $f6_dc_ok2 = MaskNot $f6_dc_le
+              $f6_dc_rng = MaskAnd $f6_dc_ok1 $f6_dc_ok2
+              $f6_dc_ok = MaskAnd $f6_need2_post $f6_dc_rng
+              If $f6_dc_ok
+                # Ensure right boundary after span_last_d is not alphanumeric
+                $f6_rb_p = Add %span_last_d 1
+                $f6_rb_ok = CmpLt $f6_rb_p %end
+                If $f6_rb_ok
+                  $f6_rbu = RegionLoad u8x1 0 $f6_rb_p
+                  $f6_rbi = Cast $f6_rbu
+                  $f6_rba = Call 0($f6_rbi)
+                  $f6_rba0 = CmpEq $f6_rba 0
+                  If $f6_rba0
+                    $f6_clen = Sub $f6_rb_p %pos
+                    $f6_luhn = Call nep_guard::check_luhn(%pos, $f6_clen)
+                    $f6_l1 = CmpEq $f6_luhn 1
+                    If $f6_l1
+                      %mask = BitOr %mask 2
+                    End
+                  End
+                Else
+                  $f6_clen2 = Sub $f6_rb_p %pos
+                  $f6_luhn2 = Call nep_guard::check_luhn(%pos, $f6_clen2)
+                  $f6_l2 = CmpEq $f6_luhn2 1
+                  If $f6_l2
+                    %mask = BitOr %mask 2
+                  End
+                End
+              End
+            End
+          End
+
+          # Bit 4: Password / OTP / Secret markers (case-insensitive)
+          $f6_b4 = BitAnd %mask 4
+          $f6_need4 = CmpEq $f6_b4 0
+          If $f6_need4
+            # Lowercase ch for quick prefix filter
+            $f6_clA = CmpLt %ch 65
+            $f6_cgA = MaskNot $f6_clA
+            $f6_cgZ = CmpGt %ch 90
+            $f6_clZ = MaskNot $f6_cgZ
+            $f6_cup = MaskAnd $f6_cgA $f6_clZ
+            If $f6_cup
+              %ch = Add %ch 32
+            End
+
+            # 'p' (112): password, passwd, pass:, pass=, pin:, pin=
+            $f6_isp = CmpEq %ch 112
+            If $f6_isp
+              $f6_p1 = Call 2(%pos, %end, KW_PASSWORD.off, KW_PASSWORD.len)
+              $f6_p2 = Call 2(%pos, %end, KW_PASSWD.off, KW_PASSWD.len)
+              $f6_p3 = Call 2(%pos, %end, KW_PASS_C.off, KW_PASS_C.len)
+              $f6_p4 = Call 2(%pos, %end, KW_PASS_E.off, KW_PASS_E.len)
+              $f6_p5 = Call 2(%pos, %end, KW_PIN_C.off, KW_PIN_C.len)
+              $f6_p6 = Call 2(%pos, %end, KW_PIN_E.off, KW_PIN_E.len)
+              $f6_po1 = BitOr $f6_p1 $f6_p2
+              $f6_po2 = BitOr $f6_p3 $f6_p4
+              $f6_po3 = BitOr $f6_p5 $f6_p6
+              $f6_po4 = BitOr $f6_po1 $f6_po2
+              $f6_po5 = BitOr $f6_po4 $f6_po3
+              $f6_phit = CmpEq $f6_po5 1
+              If $f6_phit
+                %mask = BitOr %mask 4
+              End
+            End
+
+            # 'o' (111): word-bounded "otp"
+            $f6_iso = CmpEq %ch 111
+            If $f6_iso
+              $f6_mo = Call 2(%pos, %end, KW_OTP.off, KW_OTP.len)
+              $f6_mo1 = CmpEq $f6_mo 1
+              If $f6_mo1
+                $f6_on = Add %pos 3
+                $f6_oh = CmpLt $f6_on %end
+                If $f6_oh
+                  $f6_obu = RegionLoad u8x1 0 $f6_on
+                  $f6_obi = Cast $f6_obu
+                  $f6_oa = Call 0($f6_obi)
+                  $f6_oa0 = CmpEq $f6_oa 0
+                  If $f6_oa0
+                    %mask = BitOr %mask 4
+                  End
+                Else
+                  %mask = BitOr %mask 4
+                End
+              End
+            End
+
+            # 's' (115): secret:, secret=
+            $f6_iss = CmpEq %ch 115
+            If $f6_iss
+              $f6_ms1 = Call 2(%pos, %end, KW_SECRET_C.off, KW_SECRET_C.len)
+              $f6_ms2 = Call 2(%pos, %end, KW_SECRET_E.off, KW_SECRET_E.len)
+              $f6_ms = BitOr $f6_ms1 $f6_ms2
+              $f6_msh = CmpEq $f6_ms 1
+              If $f6_msh
+                %mask = BitOr %mask 4
+              End
+            End
+
+            # 'm' (109): ASCII/UTF-8 password phrase variants
+            $f6_ism = CmpEq %ch 109
+            If $f6_ism
+              $f6_mm1 = Call 2(%pos, %end, KW_MK_ASCII.off, KW_MK_ASCII.len)
+              $f6_mm2 = Call 2(%pos, %end, KW_MK_UTF8.off, KW_MK_UTF8.len)
+              $f6_mm = BitOr $f6_mm1 $f6_mm2
+              $f6_mmh = CmpEq $f6_mm 1
+              If $f6_mmh
+                %mask = BitOr %mask 4
+              End
+            End
+          End
+        End
+
+        %pos = Add %pos 1
+        %inner = Add %inner 1
+        Br 0
+      End
+    End
+
+    $f6_all2 = CmpEq %mask 7
+    BrIf $f6_all2 1
+    %outer = Add %outer 1
+    Br 0
+  End
+End
+
+Return %mask
+End
+
+# Func 7: nep_guard::xml_escape_append(src_off, src_len, out_pos) -> new_out_pos | -1 | -2
+Func nep_guard::xml_escape_append
+local %src_off = 0
+local %src_len = 1
+local %out_pos = 2
+local %alen = 3
+local %xlen = 4
+local %pos = 5
+local %end = 6
+local %outer = 7
+local %inner = 8
+local %ch = 9
+
+%alen = RegionLen 0
+%xlen = RegionLen 2
+
+$f7_n0 = CmpLt %src_off 0
+$f7_n1 = CmpLt %src_len 0
+$f7_n2 = CmpLt %out_pos 0
+$f7_nb0 = MaskOr $f7_n0 $f7_n1
+$f7_nb = MaskOr $f7_nb0 $f7_n2
+If $f7_nb
+  Return -1
+End
+
+$f7_oob0 = CmpGt %src_off %alen
+If $f7_oob0
+  Return -1
+End
+$f7_rem = Sub %alen %src_off
+$f7_oob1 = CmpGt %src_len $f7_rem
+If $f7_oob1
+  Return -1
+End
+
+$f7_xov = CmpGt %out_pos %xlen
+If $f7_xov
+  Return -2
+End
+
+%pos = %src_off
+%end = Add %src_off %src_len
+%outer = 0
+
+Block
+  Loop proof=1
+    $f7_o1 = CmpLt %pos %end
+    $f7_no1 = MaskNot $f7_o1
+    BrIf $f7_no1 1
+    $f7_o2 = CmpLt %outer 1025
+    $f7_no2 = MaskNot $f7_o2
+    BrIf $f7_no2 1
+    %inner = 0
+
+    Block
+      Loop proof=2
+        $f7_i1 = CmpLt %pos %end
+        $f7_ni1 = MaskNot $f7_i1
+        BrIf $f7_ni1 1
+        $f7_i2 = CmpLt %inner 1024
+        $f7_ni2 = MaskNot $f7_i2
+        BrIf $f7_ni2 1
+
+        $f7_bu = RegionLoad u8x1 0 %pos
+        %ch = Cast $f7_bu
+
+        $f7_lt = CmpEq %ch 60
+        If $f7_lt
+          $f7_r1 = Call 3(ESC_LT.off, ESC_LT.len, %out_pos)
+          $f7_e1 = CmpLt $f7_r1 0
+          If $f7_e1
+            Return $f7_r1
+          End
+          %out_pos = $f7_r1
+        Else
+          $f7_gt = CmpEq %ch 62
+          If $f7_gt
+            $f7_r2 = Call 3(ESC_GT.off, ESC_GT.len, %out_pos)
+            $f7_e2 = CmpLt $f7_r2 0
+            If $f7_e2
+              Return $f7_r2
+            End
+            %out_pos = $f7_r2
+          Else
+            $f7_amp = CmpEq %ch 38
+            If $f7_amp
+              $f7_r3 = Call 3(ESC_AMP.off, ESC_AMP.len, %out_pos)
+              $f7_e3 = CmpLt $f7_r3 0
+              If $f7_e3
+                Return $f7_r3
+              End
+              %out_pos = $f7_r3
+            Else
+              $f7_qt = CmpEq %ch 34
+              If $f7_qt
+                $f7_r4 = Call 3(ESC_QUOT.off, ESC_QUOT.len, %out_pos)
+                $f7_e4 = CmpLt $f7_r4 0
+                If $f7_e4
+                  Return $f7_r4
+                End
+                %out_pos = $f7_r4
+              Else
+                $f7_ap = CmpEq %ch 39
+                If $f7_ap
+                  $f7_r5 = Call 3(ESC_APOS.off, ESC_APOS.len, %out_pos)
+                  $f7_e5 = CmpLt $f7_r5 0
+                  If $f7_e5
+                    Return $f7_r5
+                  End
+                  %out_pos = $f7_r5
+                Else
+                  $f7_sp = CmpLt %out_pos %xlen
+                  $f7_nsp = MaskNot $f7_sp
+                  If $f7_nsp
+                    Return -2
+                  End
+                  # N2: Sanitize XML 1.0 invalid C0 control bytes (except TAB/LF/CR) and DEL -> 0x20
+                  $f7_lt20 = CmpLt %ch 32
+                  $f7_is_tab = CmpEq %ch 9
+                  $f7_is_lf = CmpEq %ch 10
+                  $f7_is_cr = CmpEq %ch 13
+                  $f7_ws0 = MaskOr $f7_is_tab $f7_is_lf
+                  $f7_ws = MaskOr $f7_ws0 $f7_is_cr
+                  $f7_nws = MaskNot $f7_ws
+                  $f7_bad_c0 = MaskAnd $f7_lt20 $f7_nws
+                  $f7_is_del = CmpEq %ch 127
+                  $f7_ctrl = MaskOr $f7_bad_c0 $f7_is_del
+                  If $f7_ctrl
+                    $f7_spc = Cast u8x1 32
+                    RegionStore u8x1 2 %out_pos $f7_spc
+                  Else
+                    RegionStore u8x1 2 %out_pos $f7_bu
+                  End
+                  %out_pos = Add %out_pos 1
+                End
+              End
+            End
+          End
+        End
+
+        %pos = Add %pos 1
+        %inner = Add %inner 1
+        Br 0
+      End
+    End
+
+    %outer = Add %outer 1
+    Br 0
+  End
+End
+
+Return %out_pos
+End
+
+# Func 8: nep_guard::xml_begin() -> next_out_pos (73) | -2
+Func nep_guard::xml_begin
+$f8_r = Call 3(XML_BEGIN.off, XML_BEGIN.len, 0)
+Return $f8_r
+End
+
+# Func 9: nep_guard::xml_append_raw_tag(tag_id, out_pos) -> new_out_pos | -1 | -2
+$fn_tag = Func nep_guard::xml_append_raw_tag
+local %tag_id = 0
+local %out_pos = 1
+
+$f9_lt0 = CmpLt %tag_id 0
+$f9_gt9 = CmpGt %tag_id 9
+$f9_negp = CmpLt %out_pos 0
+$f9_b0 = MaskOr $f9_lt0 $f9_gt9
+$f9_b = MaskOr $f9_b0 $f9_negp
+If $f9_b
+  Return -1
+End
+
+Block
+  Block
+    Block
+      Block
+        Block
+          Block
+            Block
+              Block
+                Block
+                  Block
+                    Block
+                      Block
+                        BrTable %tag_id 0
+                      End
+                      $f9_r0 = Call 3(TAG_0.off, TAG_0.len, %out_pos)
+                      Return $f9_r0
+                    End
+                    $f9_r1 = Call 3(TAG_1.off, TAG_1.len, %out_pos)
+                    Return $f9_r1
+                  End
+                  $f9_r2 = Call 3(TAG_2.off, TAG_2.len, %out_pos)
+                  Return $f9_r2
+                End
+                $f9_r3 = Call 3(TAG_3.off, TAG_3.len, %out_pos)
+                Return $f9_r3
+              End
+              $f9_r4 = Call 3(TAG_4.off, TAG_4.len, %out_pos)
+              Return $f9_r4
+            End
+            $f9_r5 = Call 3(TAG_5.off, TAG_5.len, %out_pos)
+            Return $f9_r5
+          End
+          $f9_r6 = Call 3(TAG_6.off, TAG_6.len, %out_pos)
+          Return $f9_r6
+        End
+        $f9_r7 = Call 3(TAG_7.off, TAG_7.len, %out_pos)
+        Return $f9_r7
+      End
+      $f9_r8 = Call 3(TAG_8.off, TAG_8.len, %out_pos)
+      Return $f9_r8
+    End
+    $f9_r9 = Call 3(TAG_9.off, TAG_9.len, %out_pos)
+    Return $f9_r9
+  End
+  Return -1
+End
+Return -1
+End
+
+output $fn_tag

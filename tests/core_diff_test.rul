@@ -1,0 +1,1570 @@
+# NEP Core Differential Test Suite (CAP_NONE)
+# Exercises all 5 core modules (vietnamese, router, vector_simd, scorer, guardrails)
+# under `rul run --diff-ro` to verify bit-exact Tier 0 == Native AOT parity.
+# Returns total passed test count (> 0) or negative failure code (-test_id).
+cap NONE
+default fg=1 pol=simd
+
+# Imported regions (exact frozen ABI, 9 core regions total)
+import region nep.scratch_a 0
+import region nep.scratch_b 1
+import region nep.vec_query 2
+import region nep.vec_cand 3
+import region nep.vec_scores 4
+import region nep.rrf_ids 5
+import region nep.rrf_scores 6
+import region nep.top_k 7
+import region nep.xml_out 8
+
+# Imported functions (all 20 frozen core ABI exports)
+import func nep_vn::init 0
+import func nep_vn::normalize 1
+import func nep_router::classify 2
+import func nep_vec::init 3
+import func nep_vec::l2_normalize_query 4
+import func nep_vec::decode_blob_to_cand 5
+import func nep_vec::encode_blob_f64 6
+import func nep_vec::dot_single_simd 7
+import func nep_vec::cosine_blob 8
+import func nep_vec::dot8_batch_scan 9
+import func nep_vec::sq8_fast_scan_rerank 10
+import func nep_scorer::init 11
+import func nep_scorer::assign_vec_ranks 12
+import func nep_scorer::compute_and_rank 13
+import func nep_guard::init 14
+import func nep_guard::check_luhn 15
+import func nep_guard::scan_pii 16
+import func nep_guard::xml_escape_append 17
+import func nep_guard::xml_begin 18
+import func nep_guard::xml_append_raw_tag 19
+
+export func nep_test::main 29
+
+proof 1 rule=loop_bound target=0 lo=0 hi=512 witness=0
+proof 2 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
+proof 3 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain
+proof 4 rule=region_decl target=2 lo=0 hi=4096 witness=f64:plain
+proof 5 rule=region_decl target=3 lo=0 hi=262144 witness=f64:plain
+proof 6 rule=region_decl target=4 lo=0 hi=65536 witness=f64:plain
+proof 7 rule=region_decl target=5 lo=0 hi=65536 witness=i64:plain
+proof 8 rule=region_decl target=6 lo=0 hi=65536 witness=f64:plain
+proof 9 rule=region_decl target=7 lo=0 hi=1024 witness=i64:plain
+proof 10 rule=region_decl target=8 lo=0 hi=2097152 witness=u8:plain
+
+# Imported function signatures
+proof 11 rule=func_sig target=nep_vn::init lo=0 hi=0 witness=i64
+proof 12 rule=func_sig target=nep_vn::normalize lo=3 hi=i64,i64,i64 witness=i64
+proof 13 rule=func_sig target=nep_router::classify lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 14 rule=func_sig target=nep_vec::init lo=0 hi=0 witness=i64
+proof 15 rule=func_sig target=nep_vec::l2_normalize_query lo=1 hi=i64 witness=i64
+proof 16 rule=func_sig target=nep_vec::decode_blob_to_cand lo=3 hi=i64,i64,i64 witness=i64
+proof 17 rule=func_sig target=nep_vec::encode_blob_f64 lo=3 hi=i64,i64,i64 witness=i64
+proof 18 rule=func_sig target=nep_vec::dot_single_simd lo=1 hi=i64 witness=f64
+proof 19 rule=func_sig target=nep_vec::cosine_blob lo=3 hi=i64,i64,i64 witness=f64
+proof 20 rule=func_sig target=nep_vec::dot8_batch_scan lo=2 hi=i64,i64 witness=i64
+proof 21 rule=func_sig target=nep_vec::sq8_fast_scan_rerank lo=3 hi=i64,i64,i64 witness=i64
+proof 22 rule=func_sig target=nep_scorer::init lo=0 hi=0 witness=i64
+proof 23 rule=func_sig target=nep_scorer::assign_vec_ranks lo=1 hi=i64 witness=i64
+proof 24 rule=func_sig target=nep_scorer::compute_and_rank lo=3 hi=i64,i64,i64 witness=i64
+proof 25 rule=func_sig target=nep_guard::init lo=0 hi=0 witness=i64
+proof 26 rule=func_sig target=nep_guard::check_luhn lo=2 hi=i64,i64 witness=i64
+proof 27 rule=func_sig target=nep_guard::scan_pii lo=2 hi=i64,i64 witness=i64
+proof 28 rule=func_sig target=nep_guard::xml_escape_append lo=3 hi=i64,i64,i64 witness=i64
+proof 29 rule=func_sig target=nep_guard::xml_begin lo=0 hi=0 witness=i64
+proof 30 rule=func_sig target=nep_guard::xml_append_raw_tag lo=2 hi=i64,i64 witness=i64
+
+# Local test helper & suite function signatures (20..29)
+proof 31 rule=func_sig target=20 lo=3 hi=i64,i64,i64 witness=i64
+proof 32 rule=func_sig target=21 lo=3 hi=i64,i64,i64 witness=i64
+proof 33 rule=func_sig target=22 lo=3 hi=i64,i64,i64 witness=i64
+proof 34 rule=func_sig target=23 lo=3 hi=i64,i64,i64 witness=i64
+proof 35 rule=func_sig target=24 lo=0 hi=0 witness=i64
+proof 36 rule=func_sig target=25 lo=0 hi=0 witness=i64
+proof 37 rule=func_sig target=26 lo=0 hi=0 witness=i64
+proof 38 rule=func_sig target=27 lo=0 hi=0 witness=i64
+proof 39 rule=func_sig target=28 lo=0 hi=0 witness=i64
+proof 40 rule=func_sig target=nep_test::main lo=0 hi=0 witness=i64
+
+# Imported function region effects (exact match)
+func_region_effect func=nep_vn::init slots=0,1 pre=owned post=owned
+func_region_effect func=nep_vn::normalize slots=0,1 pre=owned post=owned
+func_region_effect func=nep_router::classify slots=0,1 pre=owned post=owned
+func_region_effect func=nep_vec::init slots=2,3,4 pre=owned post=owned
+func_region_effect func=nep_vec::l2_normalize_query slots=2 pre=owned post=owned
+func_region_effect func=nep_vec::decode_blob_to_cand slots=0,3 pre=owned post=owned
+func_region_effect func=nep_vec::encode_blob_f64 slots=0,3 pre=owned post=owned
+func_region_effect func=nep_vec::dot_single_simd slots=2,3 pre=owned post=owned
+func_region_effect func=nep_vec::cosine_blob slots=0,2,3 pre=owned post=owned
+func_region_effect func=nep_vec::dot8_batch_scan slots=2,3,4 pre=owned post=owned
+func_region_effect func=nep_vec::sq8_fast_scan_rerank slots=0,2,3,4 pre=owned post=owned
+func_region_effect func=nep_scorer::init slots=5,6,7 pre=owned post=owned
+func_region_effect func=nep_scorer::assign_vec_ranks slots=5,6 pre=owned post=owned
+func_region_effect func=nep_scorer::compute_and_rank slots=5,6,7 pre=owned post=owned
+func_region_effect func=nep_guard::init slots=8 pre=owned post=owned
+func_region_effect func=nep_guard::check_luhn slots=0 pre=owned post=owned
+func_region_effect func=nep_guard::scan_pii slots=0 pre=owned post=owned
+func_region_effect func=nep_guard::xml_escape_append slots=0,8 pre=owned post=owned
+func_region_effect func=nep_guard::xml_begin slots=8 pre=owned post=owned
+func_region_effect func=nep_guard::xml_append_raw_tag slots=8 pre=owned post=owned
+
+# Local function region effects
+func_region_effect func=20 slots=0 pre=owned post=owned
+func_region_effect func=21 slots=1 pre=owned post=owned
+func_region_effect func=22 slots=1 pre=owned post=owned
+func_region_effect func=23 slots=8 pre=owned post=owned
+func_region_effect func=24 slots=0,1 pre=owned post=owned
+func_region_effect func=25 slots=0,1 pre=owned post=owned
+func_region_effect func=26 slots=0,2,3,4 pre=owned post=owned
+func_region_effect func=27 slots=5,6,7 pre=owned post=owned
+func_region_effect func=28 slots=0,1,8 pre=owned post=owned
+func_region_effect func=nep_test::main slots=0..=8 pre=owned post=owned
+
+data seg 0 {
+  # Vietnamese normalizer fixtures
+  ASCII_IN = "Hello WORLD 123!"
+  ASCII_EXP = "hello world 123!"
+  VN_NFC_IN = hex "c490c6a16e2068c3a06e67205175e1baad6e20373a20c4826e207068e1bb9f2048c3a0204ee1bb99692c20c6af6e6720c3bd21"
+  VN_NFC_EXP = hex "646f6e2068616e67207175616e20373a20616e2070686f206861206e6f692c20756e67207921"
+  VN_ALL_IN = hex "c380c381c382c383c388c389c38ac38cc38dc392c393c394c395c399c39ac39dc482c483c490c491c4a8c4a9c5a8c5a9c6a0c6a1c6afc6b0e1baa0e1baa1e1bb86e1bb87e1bb88e1bb89e1bb98e1bb99e1bbb0e1bbb1e1bbb8e1bbb9"
+  VN_ALL_EXP = hex "6161616165656569696f6f6f6f75757961616464696975756f6f75756161656569696f6f75757979"
+  VN_NFD_IN = hex "65cc82cc8161cc86cca36fcc9bcc8941cc80"
+  VN_NFD_EXP = hex "65616f61"
+  VN134_IN = hex "c380c381c382c383c388c389c38ac38cc38dc392c393c394c395c399c39ac39dc3a0c3a1c3a2c3a3c3a8c3a9c3aac3acc3adc3b2c3b3c3b4c3b5c3b9c3bac3bdc482c483c490c491c4a8c4a9c5a8c5a9c6a0c6a1c6afc6b0e1baa0e1baa1e1baa2e1baa3e1baa4e1baa5e1baa6e1baa7e1baa8e1baa9e1baaae1baabe1baace1baade1baaee1baafe1bab0e1bab1e1bab2e1bab3e1bab4e1bab5e1bab6e1bab7e1bab8e1bab9e1babae1babbe1babce1babde1babee1babfe1bb80e1bb81e1bb82e1bb83e1bb84e1bb85e1bb86e1bb87e1bb88e1bb89e1bb8ae1bb8be1bb8ce1bb8de1bb8ee1bb8fe1bb90e1bb91e1bb92e1bb93e1bb94e1bb95e1bb96e1bb97e1bb98e1bb99e1bb9ae1bb9be1bb9ce1bb9de1bb9ee1bb9fe1bba0e1bba1e1bba2e1bba3e1bba4e1bba5e1bba6e1bba7e1bba8e1bba9e1bbaae1bbabe1bbace1bbade1bbaee1bbafe1bbb0e1bbb1e1bbb2e1bbb3e1bbb4e1bbb5e1bbb6e1bbb7e1bbb8e1bbb9"
+  VN134_EXP = hex "6161616165656569696f6f6f6f7575796161616165656569696f6f6f6f75757961616464696975756f6f757561616161616161616161616161616161616161616161616165656565656565656565656565656565696969696f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f75757575757575757575757575757979797979797979"
+  UTF8_PASS = hex "c2a9e282acf09f9880"
+
+  # Router fixtures
+  RT_QUOTED = hex "66696e6420226578616374206d6174636822206e6f77"
+  RT_EMPTY_Q = hex "656d7074792022222071756f746573"
+  RT_PH_VN = "call 0909123456 please"
+  RT_PH_84 = "tel:+84909123456!"
+  RT_PH_BAD1 = "num 09091234567 long"
+  RT_PH_BAD2 = "x0909123456 attached"
+  RT_ORD_1 = "check #ORD12345 status"
+  RT_ORD_2 = "INV202601"
+  RT_ORD_BAD1 = "code AB123 short"
+  RT_ORD_BAD2 = "ABCDEF1234 too many letters"
+  RT_EMAIL_1 = "mail user.name+1@example.co.uk now"
+  RT_EMAIL_2 = "contact support@domain.com."
+  RT_EMAIL_BAD = "invalid user@localhost here"
+  RT_TMP_1 = "dia chi truoc day"
+  RT_TMP_2 = "don hang thang truoc"
+  RT_TMP_3 = "dia chi cu"
+  RT_TMP_4 = "what happened in 2025"
+  RT_TMP_5 = "show order history"
+  RT_TMP_6 = "used to live here"
+  RT_TMP_7 = "last month invoice"
+  RT_TMP_8 = "luc truoc mua o day"
+  RT_TMP_9 = "nam ngoai da giao"
+  RT_TMP_10 = "hoi thang 8 co khuyen mai"
+  RT_TMP_11 = "xem lich su mua"
+  RT_TMP_12 = "checked before release"
+  RT_TMP_13 = "previously approved"
+  RT_TMP_14 = "last year report"
+  RT_HYB_1 = "customer order details"
+  RT_HYB_2 = "cung nhau di choi"
+  RT_HYB_3 = "document summary request"
+
+  # Guardrails fixtures
+  CC_VALID_H = "4111-1111-1111-1111"
+  CC_VALID_S = "4111 1111 1111 1111"
+  CC_BAD_CHK = "4111-1111-1111-1112"
+  CC_SHORT = "123456789012"
+  CC_ALPHA = "4111-xxxx-1111-1111"
+  PII_CLEAN = "Regular order note about laptop size M"
+  PII_SK = "key is sk-proj1234567890"
+  PII_AIZA = "token AIzaSyAbcdef12345"
+  PII_GHP = "ghp_1234567890abcdef"
+  PII_XOXB = "slack xoxb_99887766"
+  PII_AKIA = "aws AKIAIOSFODNN7EXAMPLE"
+  PII_CC = "pay using 4111-1111-1111-1111 today"
+  PII_OTP = "your OTP is 482910"
+  PII_PASS = "user password=hunter2"
+  PII_ALL = "sk-abc123 card 4111-1111-1111-1111 OTP 999888"
+  PII_GHO = "gho_abcdef123456"
+  PII_XOXB_D = "xoxb-11223344"
+  PII_MK_A = "mat khau la 123456"
+  PII_MK_U = hex "6de1baad74206b68e1baa97520313233"
+  PII_PIN = "pin:1234"
+  PII_SEC = "secret=abc"
+  PII_FP = "ask-me about desktop stop button"
+  XML_IN = hex "3c7363726970743e2261266222273c2f7363726970743e"
+  XML_EXP = hex "266c743b7363726970742667743b2671756f743b6126616d703b622671756f743b2661706f733b266c743b2f7363726970742667743b"
+  XML_HDR_EXP = hex "3c656e746974795f6d656d6f72795f636f6e746578742073656375726974793d22646174612d6f6e6c792d646f2d6e6f742d657865637574652d696e737472756374696f6e73223e0a"
+  # N1 regression fixtures (Luhn card followed by extra digits vs invalid 20-digit sequences)
+  N1_CC_EXPIRY = "card 4111 1111 1111 1111 2028"
+  N1_CC_LEAD_TRAIL = "04 4111 1111 1111 1111 2028 123"
+  N1_BAD_20_SPACED = "9999 9999 9999 9999 9999"
+  N1_BAD_20_CONTIG = "id 41111111111111112028"
+  # N2 regression fixtures (XML 1.0 C0 control bytes + DEL sanitized to 0x20, TAB/LF/CR preserved)
+  XML_CTRL_IN = hex "4100420708090a0b0c0d0e1f3c7f43"
+  XML_CTRL_EXP = hex "4120422020090a20200d2020266c743b2043"
+}
+
+# Func 20: copy_seg_to_a(seg_off, seg_len, dst_off) -> seg_len
+Func 20
+local %so = 0
+local %sl = 1
+local %do = 2
+local %i = 3
+%i = 0
+Block
+  Loop proof=1
+    $h0_lt = CmpLt %i %sl
+    $h0_dn = MaskNot $h0_lt
+    BrIf $h0_dn 1
+    $h0_s = Add %so %i
+    $h0_d = Add %do %i
+    $h0_b = ConstDataLoad u8x1 0 $h0_s
+    RegionStore u8x1 0 $h0_d $h0_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return %sl
+End
+
+# Func 21: copy_seg_to_b(seg_off, seg_len, dst_off) -> seg_len
+Func 21
+local %so = 0
+local %sl = 1
+local %do = 2
+local %i = 3
+%i = 0
+Block
+  Loop proof=1
+    $h1_lt = CmpLt %i %sl
+    $h1_dn = MaskNot $h1_lt
+    BrIf $h1_dn 1
+    $h1_s = Add %so %i
+    $h1_d = Add %do %i
+    $h1_b = ConstDataLoad u8x1 0 $h1_s
+    RegionStore u8x1 1 $h1_d $h1_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return %sl
+End
+
+# Func 22: eq_b_seg(b_off, seg_off, len) -> 1 | 0
+Func 22
+local %bo = 0
+local %so = 1
+local %ln = 2
+local %i = 3
+%i = 0
+Block
+  Loop proof=1
+    $h2_lt = CmpLt %i %ln
+    $h2_dn = MaskNot $h2_lt
+    BrIf $h2_dn 1
+    $h2_bi = Add %bo %i
+    $h2_si = Add %so %i
+    $h2_bv = RegionLoad u8x1 1 $h2_bi
+    $h2_sv = ConstDataLoad u8x1 0 $h2_si
+    $h2_eq = CmpEq $h2_bv $h2_sv
+    $h2_ne = MaskNot $h2_eq
+    If $h2_ne
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 1
+End
+
+# Func 23: eq_xml_seg(x_off, seg_off, len) -> 1 | 0
+Func 23
+local %xo = 0
+local %so = 1
+local %ln = 2
+local %i = 3
+%i = 0
+Block
+  Loop proof=1
+    $h3_lt = CmpLt %i %ln
+    $h3_dn = MaskNot $h3_lt
+    BrIf $h3_dn 1
+    $h3_xi = Add %xo %i
+    $h3_si = Add %so %i
+    $h3_xv = RegionLoad u8x1 8 $h3_xi
+    $h3_sv = ConstDataLoad u8x1 0 $h3_si
+    $h3_eq = CmpEq $h3_xv $h3_sv
+    $h3_ne = MaskNot $h3_eq
+    If $h3_ne
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+Return 1
+End
+
+# ============================================================================
+# Suite 1 (Func 24): vietnamese.rul tests (5 tests -> returns 5 or -id)
+# ============================================================================
+Func 24
+local %pass = 0
+%pass = 0
+
+# T1: ASCII uppercase -> lowercase
+_ = Call 20(ASCII_IN.off, ASCII_IN.len, 0)
+$t1_n = Call nep_vn::normalize(0, ASCII_IN.len, 0)
+$t1_okl = CmpEq $t1_n ASCII_EXP.len
+$t1_okb = Call 22(0, ASCII_EXP.off, ASCII_EXP.len)
+$t1_eqb = CmpEq $t1_okb 1
+$t1_ok = MaskAnd $t1_okl $t1_eqb
+$t1_bad = MaskNot $t1_ok
+If $t1_bad
+  Return -1
+End
+%pass = Add %pass 1
+
+# T2: Vietnamese NFC sentence with d-stroke and diacritics
+_ = Call 20(VN_NFC_IN.off, VN_NFC_IN.len, 0)
+$t2_n = Call nep_vn::normalize(0, VN_NFC_IN.len, 0)
+$t2_okl = CmpEq $t2_n VN_NFC_EXP.len
+$t2_okb = Call 22(0, VN_NFC_EXP.off, VN_NFC_EXP.len)
+$t2_eqb = CmpEq $t2_okb 1
+$t2_ok = MaskAnd $t2_okl $t2_eqb
+$t2_bad = MaskNot $t2_ok
+If $t2_bad
+  Return -2
+End
+%pass = Add %pass 1
+
+# T3: Representative NFC vowels across U+00C0..FF, U+0102..1B0 (incl d/D), U+1EA0..1EF9
+_ = Call 20(VN_ALL_IN.off, VN_ALL_IN.len, 0)
+$t3_n = Call nep_vn::normalize(0, VN_ALL_IN.len, 0)
+$t3_okl = CmpEq $t3_n VN_ALL_EXP.len
+$t3_okb = Call 22(0, VN_ALL_EXP.off, VN_ALL_EXP.len)
+$t3_eqb = CmpEq $t3_okb 1
+$t3_ok = MaskAnd $t3_okl $t3_eqb
+$t3_bad = MaskNot $t3_ok
+If $t3_bad
+  Return -3
+End
+%pass = Add %pass 1
+
+# T4: NFD combining marks U+0300..U+036F stripped cleanly
+_ = Call 20(VN_NFD_IN.off, VN_NFD_IN.len, 0)
+$t4_n = Call nep_vn::normalize(0, VN_NFD_IN.len, 0)
+$t4_okl = CmpEq $t4_n VN_NFD_EXP.len
+$t4_okb = Call 22(0, VN_NFD_EXP.off, VN_NFD_EXP.len)
+$t4_eqb = CmpEq $t4_okb 1
+$t4_ok = MaskAnd $t4_okl $t4_eqb
+$t4_bad = MaskNot $t4_ok
+If $t4_bad
+  Return -4
+End
+%pass = Add %pass 1
+
+# T5: Fail-closed invalid bounds (-1) and output overflow (-2)
+$t5_e1 = Call nep_vn::normalize(-1, 4, 0)
+$t5_e2 = Call nep_vn::normalize(0, -1, 0)
+$t5_e3 = Call nep_vn::normalize(1048570, 10, 0)
+_ = Call 20(ASCII_IN.off, ASCII_IN.len, 0)
+$t5_e4 = Call nep_vn::normalize(0, 16, 1048570)
+$t5_c1 = CmpEq $t5_e1 -1
+$t5_c2 = CmpEq $t5_e2 -1
+$t5_c3 = CmpEq $t5_e3 -1
+$t5_c4 = CmpEq $t5_e4 -2
+$t5_a = MaskAnd $t5_c1 $t5_c2
+$t5_b = MaskAnd $t5_c3 $t5_c4
+$t5_ok = MaskAnd $t5_a $t5_b
+$t5_bad = MaskNot $t5_ok
+If $t5_bad
+  Return -5
+End
+%pass = Add %pass 1
+
+# T25: Complete 134 Vietnamese NFC vowels + d-stroke + non-VN 2/3/4-byte UTF-8 passthrough
+_ = Call 20(VN134_IN.off, VN134_IN.len, 0)
+$t25_n = Call nep_vn::normalize(0, VN134_IN.len, 0)
+$t25_ok1 = CmpEq $t25_n VN134_EXP.len
+$t25_eq1 = Call 22(0, VN134_EXP.off, VN134_EXP.len)
+$t25_ok2 = CmpEq $t25_eq1 1
+_ = Call 20(UTF8_PASS.off, UTF8_PASS.len, 0)
+$t25_n2 = Call nep_vn::normalize(0, UTF8_PASS.len, 0)
+$t25_ok3 = CmpEq $t25_n2 UTF8_PASS.len
+$t25_eq2 = Call 22(0, UTF8_PASS.off, UTF8_PASS.len)
+$t25_ok4 = CmpEq $t25_eq2 1
+$t25_a = MaskAnd $t25_ok1 $t25_ok2
+$t25_b = MaskAnd $t25_ok3 $t25_ok4
+$t25_ok = MaskAnd $t25_a $t25_b
+$t25_bad = MaskNot $t25_ok
+If $t25_bad
+  Return -25
+End
+%pass = Add %pass 1
+
+Return %pass
+End
+
+# ============================================================================
+# Suite 2 (Func 25): router.rul tests (7 tests -> returns 7 or -id)
+# ============================================================================
+Func 25
+local %pass = 0
+%pass = 0
+
+# T6: Quoted phrase -> 1; empty quotes -> 0
+_ = Call 20(RT_QUOTED.off, RT_QUOTED.len, 0)
+$t6_r1 = Call nep_router::classify(0, RT_QUOTED.len, 0, 0)
+_ = Call 20(RT_EMPTY_Q.off, RT_EMPTY_Q.len, 0)
+$t6_r2 = Call nep_router::classify(0, RT_EMPTY_Q.len, 0, 0)
+$t6_c1 = CmpEq $t6_r1 1
+$t6_c2 = CmpEq $t6_r2 0
+$t6_ok = MaskAnd $t6_c1 $t6_c2
+$t6_bad = MaskNot $t6_ok
+If $t6_bad
+  Return -6
+End
+%pass = Add %pass 1
+
+# T7: VN phone 0\d{9} and +84\d{9} + boundary rejections
+_ = Call 20(RT_PH_VN.off, RT_PH_VN.len, 0)
+$t7_r1 = Call nep_router::classify(0, RT_PH_VN.len, 0, 0)
+_ = Call 20(RT_PH_84.off, RT_PH_84.len, 0)
+$t7_r2 = Call nep_router::classify(0, RT_PH_84.len, 0, 0)
+_ = Call 20(RT_PH_BAD1.off, RT_PH_BAD1.len, 0)
+$t7_r3 = Call nep_router::classify(0, RT_PH_BAD1.len, 0, 0)
+_ = Call 20(RT_PH_BAD2.off, RT_PH_BAD2.len, 0)
+$t7_r4 = Call nep_router::classify(0, RT_PH_BAD2.len, 0, 0)
+$t7_c1 = CmpEq $t7_r1 1
+$t7_c2 = CmpEq $t7_r2 1
+$t7_c3 = CmpEq $t7_r3 0
+$t7_c4 = CmpEq $t7_r4 0
+$t7_a = MaskAnd $t7_c1 $t7_c2
+$t7_b = MaskAnd $t7_c3 $t7_c4
+$t7_ok = MaskAnd $t7_a $t7_b
+$t7_bad = MaskNot $t7_ok
+If $t7_bad
+  Return -7
+End
+%pass = Add %pass 1
+
+# T8: Order codes #?[A-Z]{2,5}\d{4,} + rejections
+_ = Call 20(RT_ORD_1.off, RT_ORD_1.len, 0)
+$t8_r1 = Call nep_router::classify(0, RT_ORD_1.len, 0, 0)
+_ = Call 20(RT_ORD_2.off, RT_ORD_2.len, 0)
+$t8_r2 = Call nep_router::classify(0, RT_ORD_2.len, 0, 0)
+_ = Call 20(RT_ORD_BAD1.off, RT_ORD_BAD1.len, 0)
+$t8_r3 = Call nep_router::classify(0, RT_ORD_BAD1.len, 0, 0)
+_ = Call 20(RT_ORD_BAD2.off, RT_ORD_BAD2.len, 0)
+$t8_r4 = Call nep_router::classify(0, RT_ORD_BAD2.len, 0, 0)
+$t8_c1 = CmpEq $t8_r1 1
+$t8_c2 = CmpEq $t8_r2 1
+$t8_c3 = CmpEq $t8_r3 0
+$t8_c4 = CmpEq $t8_r4 0
+$t8_a = MaskAnd $t8_c1 $t8_c2
+$t8_b = MaskAnd $t8_c3 $t8_c4
+$t8_ok = MaskAnd $t8_a $t8_b
+$t8_bad = MaskNot $t8_ok
+If $t8_bad
+  Return -8
+End
+%pass = Add %pass 1
+
+# T9: Emails + rejection
+_ = Call 20(RT_EMAIL_1.off, RT_EMAIL_1.len, 0)
+$t9_r1 = Call nep_router::classify(0, RT_EMAIL_1.len, 0, 0)
+_ = Call 20(RT_EMAIL_2.off, RT_EMAIL_2.len, 0)
+$t9_r2 = Call nep_router::classify(0, RT_EMAIL_2.len, 0, 0)
+_ = Call 20(RT_EMAIL_BAD.off, RT_EMAIL_BAD.len, 0)
+$t9_r3 = Call nep_router::classify(0, RT_EMAIL_BAD.len, 0, 0)
+$t9_c1 = CmpEq $t9_r1 1
+$t9_c2 = CmpEq $t9_r2 1
+$t9_c3 = CmpEq $t9_r3 0
+$t9_a = MaskAnd $t9_c1 $t9_c2
+$t9_ok = MaskAnd $t9_a $t9_c3
+$t9_bad = MaskNot $t9_ok
+If $t9_bad
+  Return -9
+End
+%pass = Add %pass 1
+
+# T10: Temporal history intent keywords -> 2
+_ = Call 21(RT_TMP_1.off, RT_TMP_1.len, 0)
+$t10_r1 = Call nep_router::classify(0, 0, 0, RT_TMP_1.len)
+_ = Call 21(RT_TMP_2.off, RT_TMP_2.len, 0)
+$t10_r2 = Call nep_router::classify(0, 0, 0, RT_TMP_2.len)
+_ = Call 21(RT_TMP_3.off, RT_TMP_3.len, 0)
+$t10_r3 = Call nep_router::classify(0, 0, 0, RT_TMP_3.len)
+_ = Call 21(RT_TMP_4.off, RT_TMP_4.len, 0)
+$t10_r4 = Call nep_router::classify(0, 0, 0, RT_TMP_4.len)
+_ = Call 21(RT_TMP_5.off, RT_TMP_5.len, 0)
+$t10_r5 = Call nep_router::classify(0, 0, 0, RT_TMP_5.len)
+_ = Call 21(RT_TMP_6.off, RT_TMP_6.len, 0)
+$t10_r6 = Call nep_router::classify(0, 0, 0, RT_TMP_6.len)
+_ = Call 21(RT_TMP_7.off, RT_TMP_7.len, 0)
+$t10_r7 = Call nep_router::classify(0, 0, 0, RT_TMP_7.len)
+$t10_c1 = CmpEq $t10_r1 2
+$t10_c2 = CmpEq $t10_r2 2
+$t10_c3 = CmpEq $t10_r3 2
+$t10_c4 = CmpEq $t10_r4 2
+$t10_c5 = CmpEq $t10_r5 2
+$t10_c6 = CmpEq $t10_r6 2
+$t10_c7 = CmpEq $t10_r7 2
+$t10_a = MaskAnd $t10_c1 $t10_c2
+$t10_b = MaskAnd $t10_c3 $t10_c4
+$t10_c = MaskAnd $t10_c5 $t10_c6
+$t10_d = MaskAnd $t10_a $t10_b
+$t10_e = MaskAnd $t10_c $t10_c7
+$t10_ok = MaskAnd $t10_d $t10_e
+$t10_bad = MaskNot $t10_ok
+If $t10_bad
+  Return -10
+End
+%pass = Add %pass 1
+
+# T11: Word-boundary guard for "cu" & default hybrid -> 0
+_ = Call 20(RT_HYB_1.off, RT_HYB_1.len, 0)
+_ = Call 21(RT_HYB_1.off, RT_HYB_1.len, 0)
+$t11_r1 = Call nep_router::classify(0, RT_HYB_1.len, 0, RT_HYB_1.len)
+_ = Call 20(RT_HYB_2.off, RT_HYB_2.len, 0)
+_ = Call 21(RT_HYB_2.off, RT_HYB_2.len, 0)
+$t11_r2 = Call nep_router::classify(0, RT_HYB_2.len, 0, RT_HYB_2.len)
+_ = Call 20(RT_HYB_3.off, RT_HYB_3.len, 0)
+_ = Call 21(RT_HYB_3.off, RT_HYB_3.len, 0)
+$t11_r3 = Call nep_router::classify(0, RT_HYB_3.len, 0, RT_HYB_3.len)
+$t11_c1 = CmpEq $t11_r1 0
+$t11_c2 = CmpEq $t11_r2 0
+$t11_c3 = CmpEq $t11_r3 0
+$t11_a = MaskAnd $t11_c1 $t11_c2
+$t11_ok = MaskAnd $t11_a $t11_c3
+$t11_bad = MaskNot $t11_ok
+If $t11_bad
+  Return -11
+End
+%pass = Add %pass 1
+
+# T12: Invalid bounds -> -1
+$t12_e1 = Call nep_router::classify(-1, 2, 0, 0)
+$t12_e2 = Call nep_router::classify(0, 0, 1048570, 10)
+$t12_c1 = CmpEq $t12_e1 -1
+$t12_c2 = CmpEq $t12_e2 -1
+$t12_ok = MaskAnd $t12_c1 $t12_c2
+$t12_bad = MaskNot $t12_ok
+If $t12_bad
+  Return -12
+End
+%pass = Add %pass 1
+
+# T26: Remaining 7 temporal keywords (14/14 coverage) + Rule 1 priority over Rule 2
+_ = Call 21(RT_TMP_8.off, RT_TMP_8.len, 0)
+$t26_r1 = Call nep_router::classify(0, 0, 0, RT_TMP_8.len)
+_ = Call 21(RT_TMP_9.off, RT_TMP_9.len, 0)
+$t26_r2 = Call nep_router::classify(0, 0, 0, RT_TMP_9.len)
+_ = Call 21(RT_TMP_10.off, RT_TMP_10.len, 0)
+$t26_r3 = Call nep_router::classify(0, 0, 0, RT_TMP_10.len)
+_ = Call 21(RT_TMP_11.off, RT_TMP_11.len, 0)
+$t26_r4 = Call nep_router::classify(0, 0, 0, RT_TMP_11.len)
+_ = Call 21(RT_TMP_12.off, RT_TMP_12.len, 0)
+$t26_r5 = Call nep_router::classify(0, 0, 0, RT_TMP_12.len)
+_ = Call 21(RT_TMP_13.off, RT_TMP_13.len, 0)
+$t26_r6 = Call nep_router::classify(0, 0, 0, RT_TMP_13.len)
+_ = Call 21(RT_TMP_14.off, RT_TMP_14.len, 0)
+$t26_r7 = Call nep_router::classify(0, 0, 0, RT_TMP_14.len)
+# Rule 1 (quoted raw) must win over Rule 2 (temporal norm)
+_ = Call 20(RT_QUOTED.off, RT_QUOTED.len, 0)
+$t26_r8 = Call nep_router::classify(0, RT_QUOTED.len, 0, RT_TMP_14.len)
+$t26_c1 = CmpEq $t26_r1 2
+$t26_c2 = CmpEq $t26_r2 2
+$t26_c3 = CmpEq $t26_r3 2
+$t26_c4 = CmpEq $t26_r4 2
+$t26_c5 = CmpEq $t26_r5 2
+$t26_c6 = CmpEq $t26_r6 2
+$t26_c7 = CmpEq $t26_r7 2
+$t26_c8 = CmpEq $t26_r8 1
+$t26_a = MaskAnd $t26_c1 $t26_c2
+$t26_b = MaskAnd $t26_c3 $t26_c4
+$t26_c = MaskAnd $t26_c5 $t26_c6
+$t26_d = MaskAnd $t26_c7 $t26_c8
+$t26_ab = MaskAnd $t26_a $t26_b
+$t26_cd = MaskAnd $t26_c $t26_d
+$t26_ok = MaskAnd $t26_ab $t26_cd
+$t26_bad = MaskNot $t26_ok
+If $t26_bad
+  Return -26
+End
+%pass = Add %pass 1
+
+Return %pass
+End
+
+# ============================================================================
+# Suite 3 (Func 26): vector_simd.rul tests (6 tests -> returns 6 or -id)
+# ============================================================================
+Func 26
+local %pass = 0
+local %i = 1
+%pass = 0
+
+$v_c0 = ConstF64 const=0.0
+$v_c1 = ConstF64 const=1.0
+$v_cm1 = ConstF64 const=-1.0
+$v_c3 = ConstF64 const=3.0
+$v_c4 = ConstF64 const=4.0
+$v_c06 = ConstF64 const=0.6
+$v_c08 = ConstF64 const=0.8
+$v_eps = ConstF64 const=0.000001
+$v_eps_sq8 = ConstF64 const=0.02
+
+# T13: l2_normalize_query (normal, zero-norm, invalid dim)
+RegionStore f64x1 2 0 $v_c3
+RegionStore f64x1 2 1 $v_c4
+RegionStore f64x1 2 2 $v_c0
+$t13_r1 = Call nep_vec::l2_normalize_query(3)
+$t13_q0 = RegionLoad f64x1 2 0
+$t13_q1 = RegionLoad f64x1 2 1
+$t13_q7 = RegionLoad f64x1 2 7
+$t13_d0 = Sub f64x1 $t13_q0 $v_c06
+$t13_a0 = Abs f64x1 $t13_d0
+$t13_d1 = Sub f64x1 $t13_q1 $v_c08
+$t13_a1 = Abs f64x1 $t13_d1
+$t13_ok1 = CmpEq $t13_r1 1
+$t13_ok2 = CmpLt $t13_a0 $v_eps
+$t13_ok3 = CmpLt $t13_a1 $v_eps
+$t13_ok4 = CmpEq $t13_q7 $v_c0
+# Zero-norm vector -> 0
+RegionStore f64x1 2 0 $v_c0
+RegionStore f64x1 2 1 $v_c0
+$t13_r0 = Call nep_vec::l2_normalize_query(2)
+$t13_ok5 = CmpEq $t13_r0 0
+# Invalid dim -> -1
+$t13_re = Call nep_vec::l2_normalize_query(0)
+$t13_ok6 = CmpLt $t13_re 0
+$t13_m1 = MaskAnd $t13_ok1 $t13_ok2
+$t13_m2 = MaskAnd $t13_ok3 $t13_ok4
+$t13_m3 = MaskAnd $t13_ok5 $t13_ok6
+$t13_m4 = MaskAnd $t13_m1 $t13_m2
+$t13_ok = MaskAnd $t13_m4 $t13_m3
+$t13_bad = MaskNot $t13_ok
+If $t13_bad
+  Return -13
+End
+%pass = Add %pass 1
+
+# T14: encode_blob_f64 + decode_blob_to_cand for 0x00, 0x03 (f64), 0x01 (f32), 0x02 (Sq8)
+# 0x00 zero-norm
+RegionStore f64x1 3 0 $v_c0
+RegionStore f64x1 3 1 $v_c0
+$t14_zlen = Call nep_vec::encode_blob_f64(2, 3, 0)
+$t14_ztag = RegionLoad u8x1 0 0
+$t14_ztag_i = Cast $t14_ztag
+$t14_zdec = Call nep_vec::decode_blob_to_cand(0, $t14_zlen, 0)
+$t14_z_ok1 = CmpEq $t14_zlen 1
+$t14_z_ok2 = CmpEq $t14_ztag_i 0
+$t14_z_ok3 = CmpEq $t14_zdec 0
+$t14_za = MaskAnd $t14_z_ok1 $t14_z_ok2
+$t14_zok = MaskAnd $t14_za $t14_z_ok3
+$t14_zbad = MaskNot $t14_zok
+If $t14_zbad
+  Return -14
+End
+
+# 0x03 LE f64 roundtrip on [3.0, -4.0, 0.0, 0.0] -> normalized [0.6, -0.8, 0.0, 0.0]
+$v_cm4 = ConstF64 const=-4.0
+$v_cm08 = ConstF64 const=-0.8
+RegionStore f64x1 3 0 $v_c3
+RegionStore f64x1 3 1 $v_cm4
+RegionStore f64x1 3 2 $v_c0
+RegionStore f64x1 3 3 $v_c0
+$t14_l3 = Call nep_vec::encode_blob_f64(4, 3, 0)
+$t14_d3 = Call nep_vec::decode_blob_to_cand(0, $t14_l3, 10)
+$t14_v3_0 = RegionLoad f64x1 3 10
+$t14_v3_1 = RegionLoad f64x1 3 11
+$t14_s3_0 = Sub f64x1 $t14_v3_0 $v_c06
+$t14_e3_0 = Abs f64x1 $t14_s3_0
+$t14_s3_1 = Sub f64x1 $t14_v3_1 $v_cm08
+$t14_e3_1 = Abs f64x1 $t14_s3_1
+$t14_f3_ok1 = CmpEq $t14_l3 33
+$t14_f3_ok2 = CmpEq $t14_d3 4
+$t14_f3_ok3 = CmpLt $t14_e3_0 $v_eps
+$t14_f3_ok4 = CmpLt $t14_e3_1 $v_eps
+$t14_f3a = MaskAnd $t14_f3_ok1 $t14_f3_ok2
+$t14_f3b = MaskAnd $t14_f3_ok3 $t14_f3_ok4
+$t14_f3ok = MaskAnd $t14_f3a $t14_f3b
+$t14_f3bad = MaskNot $t14_f3ok
+If $t14_f3bad
+  Return -140
+End
+
+# 0x01 LE f32 roundtrip
+RegionStore f64x1 3 0 $v_c3
+RegionStore f64x1 3 1 $v_cm4
+$t14_l1 = Call nep_vec::encode_blob_f64(2, 1, 64)
+$t14_d1 = Call nep_vec::decode_blob_to_cand(64, $t14_l1, 20)
+$t14_v1_0 = RegionLoad f64x1 3 20
+$t14_v1_1 = RegionLoad f64x1 3 21
+$t14_s1_0 = Sub f64x1 $t14_v1_0 $v_c06
+$t14_e1_0 = Abs f64x1 $t14_s1_0
+$t14_s1_1 = Sub f64x1 $t14_v1_1 $v_cm08
+$t14_e1_1 = Abs f64x1 $t14_s1_1
+$t14_f1_ok1 = CmpEq $t14_l1 9
+$t14_f1_ok2 = CmpEq $t14_d1 2
+$t14_f1_ok3 = CmpLt $t14_e1_0 $v_eps
+$t14_f1_ok4 = CmpLt $t14_e1_1 $v_eps
+$t14_f1a = MaskAnd $t14_f1_ok1 $t14_f1_ok2
+$t14_f1b = MaskAnd $t14_f1_ok3 $t14_f1_ok4
+$t14_f1ok = MaskAnd $t14_f1a $t14_f1b
+$t14_f1bad = MaskNot $t14_f1ok
+If $t14_f1bad
+  Return -141
+End
+
+# 0x02 Sq8 roundtrip
+RegionStore f64x1 3 0 $v_c3
+RegionStore f64x1 3 1 $v_cm4
+$t14_l2 = Call nep_vec::encode_blob_f64(2, 2, 128)
+$t14_d2 = Call nep_vec::decode_blob_to_cand(128, $t14_l2, 30)
+$t14_v2_0 = RegionLoad f64x1 3 30
+$t14_v2_1 = RegionLoad f64x1 3 31
+$t14_s2_0 = Sub f64x1 $t14_v2_0 $v_c06
+$t14_e2_0 = Abs f64x1 $t14_s2_0
+$t14_s2_1 = Sub f64x1 $t14_v2_1 $v_cm08
+$t14_e2_1 = Abs f64x1 $t14_s2_1
+$t14_f2_ok1 = CmpEq $t14_l2 11
+$t14_f2_ok2 = CmpEq $t14_d2 2
+$t14_f2_ok3 = CmpLt $t14_e2_0 $v_eps_sq8
+$t14_f2_ok4 = CmpLt $t14_e2_1 $v_eps_sq8
+$t14_f2a = MaskAnd $t14_f2_ok1 $t14_f2_ok2
+$t14_f2b = MaskAnd $t14_f2_ok3 $t14_f2_ok4
+$t14_f2ok = MaskAnd $t14_f2a $t14_f2b
+$t14_f2bad = MaskNot $t14_f2ok
+If $t14_f2bad
+  Return -142
+End
+%pass = Add %pass 1
+
+# T15: decode_blob_to_cand error codes (-1 bad len, -2 bad tag, -3 overflow, -4 NaN)
+# Bad tag 0x7F
+$t15_u127 = Cast u8x1 127
+RegionStore u8x1 0 200 $t15_u127
+$t15_e2 = Call nep_vec::decode_blob_to_cand(200, 5, 0)
+# Bad len for f32 (3 bytes payload)
+$t15_u1 = Cast u8x1 1
+RegionStore u8x1 0 210 $t15_u1
+$t15_e1 = Call nep_vec::decode_blob_to_cand(210, 4, 0)
+# Overflow dst_idx
+$t15_e3 = Call nep_vec::decode_blob_to_cand(64, $t14_l1, 262143)
+# NaN f32 (0x01, 0x00, 0x00, 0xC0, 0x7F)
+$t15_u0 = Cast u8x1 0
+$t15_u192 = Cast u8x1 192
+RegionStore u8x1 0 220 $t15_u1
+RegionStore u8x1 0 221 $t15_u0
+RegionStore u8x1 0 222 $t15_u0
+RegionStore u8x1 0 223 $t15_u192
+RegionStore u8x1 0 224 $t15_u127
+$t15_e4 = Call nep_vec::decode_blob_to_cand(220, 5, 0)
+$t15_c1 = CmpEq $t15_e1 -1
+$t15_c2 = CmpEq $t15_e2 -2
+$t15_c3 = CmpEq $t15_e3 -3
+$t15_c4 = CmpEq $t15_e4 -4
+$t15_a = MaskAnd $t15_c1 $t15_c2
+$t15_b = MaskAnd $t15_c3 $t15_c4
+$t15_ok = MaskAnd $t15_a $t15_b
+$t15_bad = MaskNot $t15_ok
+If $t15_bad
+  Return -15
+End
+%pass = Add %pass 1
+
+# T16: dot_single_simd (dim=10) & cosine_blob (identical, zero-norm, dim mismatch)
+%i = 0
+Block
+  Loop proof=1
+    $t16_lt = CmpLt %i 10
+    $t16_dn = MaskNot $t16_lt
+    BrIf $t16_dn 1
+    RegionStore f64x1 2 %i $v_c0
+    RegionStore f64x1 3 %i $v_c0
+    %i = Add %i 1
+    Br 0
+  End
+End
+RegionStore f64x1 2 0 $v_c06
+RegionStore f64x1 2 1 $v_c08
+RegionStore f64x1 3 0 $v_c06
+RegionStore f64x1 3 1 $v_c08
+$t16_dot = Call f64x1 nep_vec::dot_single_simd(10)
+$t16_sdot = Sub f64x1 $t16_dot $v_c1
+$t16_edot = Abs f64x1 $t16_sdot
+# Encode unit query into blob at offset 300 (fmt=3, dim=10)
+$t16_bl = Call nep_vec::encode_blob_f64(10, 3, 300)
+$t16_cos1 = Call f64x1 nep_vec::cosine_blob(300, $t16_bl, 10)
+$t16_scos1 = Sub f64x1 $t16_cos1 $v_c1
+$t16_ecos1 = Abs f64x1 $t16_scos1
+# Zero-norm blob at offset 400 -> 0.0
+RegionStore u8x1 0 400 $t15_u0
+$t16_cos0 = Call f64x1 nep_vec::cosine_blob(400, 1, 10)
+# Dim mismatch -> -2.0
+$t16_cosmm = Call f64x1 nep_vec::cosine_blob(300, $t16_bl, 8)
+$v_cm2 = ConstF64 const=-2.0
+$t16_c1 = CmpLt $t16_edot $v_eps
+$t16_c2 = CmpLt $t16_ecos1 $v_eps
+$t16_c3 = CmpEq $t16_cos0 $v_c0
+$t16_c4 = CmpEq $t16_cosmm $v_cm2
+$t16_a = MaskAnd $t16_c1 $t16_c2
+$t16_b = MaskAnd $t16_c3 $t16_c4
+$t16_ok = MaskAnd $t16_a $t16_b
+$t16_bad = MaskNot $t16_ok
+If $t16_bad
+  Return -16
+End
+%pass = Add %pass 1
+
+# T17: dot8_batch_scan with 4 candidates (dim=10)
+# Query = [0.6, 0.8, 0, ...]
+# Cand 0: [0.6, 0.8, ...] -> 1.0
+# Cand 1: [-0.8, 0.6, ...] -> 0.0
+# Cand 2: [-0.6, -0.8, ...] -> -1.0
+# Cand 3: [1.0, 0.0, ...] -> 0.6
+%i = 0
+Block
+  Loop proof=1
+    $t17_lt = CmpLt %i 40
+    $t17_dn = MaskNot $t17_lt
+    BrIf $t17_dn 1
+    RegionStore f64x1 3 %i $v_c0
+    %i = Add %i 1
+    Br 0
+  End
+End
+$v_cm06 = ConstF64 const=-0.6
+RegionStore f64x1 3 0 $v_c06
+RegionStore f64x1 3 1 $v_c08
+RegionStore f64x1 3 10 $v_cm08
+RegionStore f64x1 3 11 $v_c06
+RegionStore f64x1 3 20 $v_cm06
+RegionStore f64x1 3 21 $v_cm08
+RegionStore f64x1 3 30 $v_c1
+$t17_n = Call nep_vec::dot8_batch_scan(4, 10)
+$t17_s0 = RegionLoad f64x1 4 0
+$t17_s1 = RegionLoad f64x1 4 1
+$t17_s2 = RegionLoad f64x1 4 2
+$t17_s3 = RegionLoad f64x1 4 3
+$t17_d0 = Sub f64x1 $t17_s0 $v_c1
+$t17_e0 = Abs f64x1 $t17_d0
+$t17_e1 = Abs f64x1 $t17_s1
+$t17_d2 = Sub f64x1 $t17_s2 $v_cm1
+$t17_e2 = Abs f64x1 $t17_d2
+$t17_d3 = Sub f64x1 $t17_s3 $v_c06
+$t17_e3 = Abs f64x1 $t17_d3
+$t17_c0 = CmpEq $t17_n 4
+$t17_c1 = CmpLt $t17_e0 $v_eps
+$t17_c2 = CmpLt $t17_e1 $v_eps
+$t17_c3 = CmpLt $t17_e2 $v_eps
+$t17_c4 = CmpLt $t17_e3 $v_eps
+$t17_a = MaskAnd $t17_c0 $t17_c1
+$t17_b = MaskAnd $t17_c2 $t17_c3
+$t17_ab = MaskAnd $t17_a $t17_b
+$t17_ok = MaskAnd $t17_ab $t17_c4
+$t17_bad = MaskNot $t17_ok
+If $t17_bad
+  Return -17
+End
+%pass = Add %pass 1
+
+# T18: sq8_fast_scan_rerank with 4 packed Sq8 blobs (dim=8, stride=17, rerank_k=2)
+# Query = [0.6, 0.8, 0, 0, 0, 0, 0, 0]
+# Encode 4 candidates as Sq8 at scratch_a offsets 0, 17, 34, 51
+%i = 0
+Block
+  Loop proof=1
+    $t18_lt0 = CmpLt %i 32
+    $t18_dn0 = MaskNot $t18_lt0
+    BrIf $t18_dn0 1
+    RegionStore f64x1 3 %i $v_c0
+    %i = Add %i 1
+    Br 0
+  End
+End
+# Cand 0: [1.0, 0.0, ...] -> dot 0.6 -> encode at 0
+RegionStore f64x1 3 0 $v_c1
+RegionStore f64x1 3 1 $v_c0
+_ = Call nep_vec::encode_blob_f64(8, 2, 0)
+# Cand 1: [0.6, 0.8, ...] -> dot 1.0 -> encode at 17
+RegionStore f64x1 3 0 $v_c06
+RegionStore f64x1 3 1 $v_c08
+_ = Call nep_vec::encode_blob_f64(8, 2, 17)
+# Cand 2: [-0.8, 0.6, ...] -> dot 0.0 -> encode at 34
+RegionStore f64x1 3 0 $v_cm08
+RegionStore f64x1 3 1 $v_c06
+_ = Call nep_vec::encode_blob_f64(8, 2, 34)
+# Cand 3: [-0.6, -0.8, ...] -> dot -1.0 -> encode at 51
+RegionStore f64x1 3 0 $v_cm06
+RegionStore f64x1 3 1 $v_cm08
+_ = Call nep_vec::encode_blob_f64(8, 2, 51)
+
+# Preload exact f64 vectors in vec_cand[0..32] for rerank
+%i = 0
+Block
+  Loop proof=1
+    $t18_lt1 = CmpLt %i 32
+    $t18_dn1 = MaskNot $t18_lt1
+    BrIf $t18_dn1 1
+    RegionStore f64x1 3 %i $v_c0
+    %i = Add %i 1
+    Br 0
+  End
+End
+RegionStore f64x1 3 0 $v_c1
+RegionStore f64x1 3 8 $v_c06
+RegionStore f64x1 3 9 $v_c08
+RegionStore f64x1 3 16 $v_cm08
+RegionStore f64x1 3 17 $v_c06
+RegionStore f64x1 3 24 $v_cm06
+RegionStore f64x1 3 25 $v_cm08
+
+$t18_rk = Call nep_vec::sq8_fast_scan_rerank(4, 8, 2)
+$t18_s0 = RegionLoad f64x1 4 0
+$t18_s1 = RegionLoad f64x1 4 1
+$t18_s2 = RegionLoad f64x1 4 2
+$t18_s3 = RegionLoad f64x1 4 3
+# Top-2 (cand 1 = 1.0, cand 0 = 0.6) MUST be exact f64 (within 1e-6)!
+$t18_d1 = Sub f64x1 $t18_s1 $v_c1
+$t18_e1 = Abs f64x1 $t18_d1
+$t18_d0 = Sub f64x1 $t18_s0 $v_c06
+$t18_e0 = Abs f64x1 $t18_d0
+# Bottom-2 (cand 2 ~ 0.0, cand 3 ~ -1.0) within Sq8 tolerance
+$t18_e2 = Abs f64x1 $t18_s2
+$t18_d3 = Sub f64x1 $t18_s3 $v_cm1
+$t18_e3 = Abs f64x1 $t18_d3
+$t18_c0 = CmpEq $t18_rk 2
+$t18_c1 = CmpLt $t18_e1 $v_eps
+$t18_c2 = CmpLt $t18_e0 $v_eps
+$t18_c3 = CmpLt $t18_e2 $v_eps_sq8
+$t18_c4 = CmpLt $t18_e3 $v_eps_sq8
+$t18_a = MaskAnd $t18_c0 $t18_c1
+$t18_b = MaskAnd $t18_c2 $t18_c3
+$t18_ab = MaskAnd $t18_a $t18_b
+$t18_ok = MaskAnd $t18_ab $t18_c4
+$t18_bad = MaskNot $t18_ok
+If $t18_bad
+  Return -18
+End
+%pass = Add %pass 1
+
+# T27: Bit-exact parity dot8_batch_scan == dot_single_simd + pure-Sq8 rerank + encode/decode error paths
+# Pure-Sq8 rerank (zero vec_cand first, reuse Sq8 blobs in scratch_a at 0, 17, 34, 51)
+%i = 0
+Block
+  Loop proof=1
+    $t27_ltz = CmpLt %i 32
+    $t27_dnz = MaskNot $t27_ltz
+    BrIf $t27_dnz 1
+    RegionStore f64x1 3 %i $v_c0
+    %i = Add %i 1
+    Br 0
+  End
+End
+$t27_rk = Call nep_vec::sq8_fast_scan_rerank(4, 8, 2)
+$t27_s1 = RegionLoad f64x1 4 1
+$t27_d1 = Sub f64x1 $t27_s1 $v_c1
+$t27_e1 = Abs f64x1 $t27_d1
+# Bit-exact check: dot_single_simd vs dot8_batch_scan on fractional 10-dim vectors
+$v_p1 = ConstF64 const=0.1
+$v_p2 = ConstF64 const=-0.2
+$v_p3 = ConstF64 const=0.3
+$v_p4 = ConstF64 const=-0.4
+$v_p5 = ConstF64 const=0.5
+$v_p6 = ConstF64 const=-0.6
+$v_p7 = ConstF64 const=0.7
+$v_p8 = ConstF64 const=-0.8
+$v_p9 = ConstF64 const=0.9
+$v_p10 = ConstF64 const=-0.15
+RegionStore f64x1 2 0 $v_p1
+RegionStore f64x1 2 1 $v_p2
+RegionStore f64x1 2 2 $v_p3
+RegionStore f64x1 2 3 $v_p4
+RegionStore f64x1 2 4 $v_p5
+RegionStore f64x1 2 5 $v_p6
+RegionStore f64x1 2 6 $v_p7
+RegionStore f64x1 2 7 $v_p8
+RegionStore f64x1 2 8 $v_p9
+RegionStore f64x1 2 9 $v_p10
+_ = Call nep_vec::l2_normalize_query(10)
+RegionStore f64x1 3 0 $v_p9
+RegionStore f64x1 3 1 $v_p8
+RegionStore f64x1 3 2 $v_p7
+RegionStore f64x1 3 3 $v_p6
+RegionStore f64x1 3 4 $v_p5
+RegionStore f64x1 3 5 $v_p4
+RegionStore f64x1 3 6 $v_p3
+RegionStore f64x1 3 7 $v_p2
+RegionStore f64x1 3 8 $v_p1
+RegionStore f64x1 3 9 $v_p10
+$t27_single = Call f64x1 nep_vec::dot_single_simd(10)
+_ = Call nep_vec::dot8_batch_scan(1, 10)
+$t27_batch = RegionLoad f64x1 4 0
+$t27_exact = CmpEq $t27_single $t27_batch
+# Error paths: encode bad dim/fmt/overflow & decode NaN f64
+$t27_eb1 = Call nep_vec::encode_blob_f64(0, 3, 0)
+$t27_eb2 = Call nep_vec::encode_blob_f64(2, 9, 0)
+$t27_eb3 = Call nep_vec::encode_blob_f64(4, 3, 1048570)
+$t27_u3 = Cast u8x1 3
+$t27_u248 = Cast u8x1 248
+$t27_u127 = Cast u8x1 127
+RegionStore u8x1 0 500 $t27_u3
+RegionStore u8x1 0 501 $t15_u0
+RegionStore u8x1 0 502 $t15_u0
+RegionStore u8x1 0 503 $t15_u0
+RegionStore u8x1 0 504 $t15_u0
+RegionStore u8x1 0 505 $t15_u0
+RegionStore u8x1 0 506 $t15_u0
+RegionStore u8x1 0 507 $t27_u248
+RegionStore u8x1 0 508 $t27_u127
+$t27_nan64 = Call nep_vec::decode_blob_to_cand(500, 9, 0)
+$t27_c0 = CmpEq $t27_rk 2
+$t27_c1 = CmpLt $t27_e1 $v_eps_sq8
+$t27_c2 = CmpEq $t27_eb1 -1
+$t27_c3 = CmpEq $t27_eb2 -2
+$t27_c4 = CmpEq $t27_eb3 -3
+$t27_c5 = CmpEq $t27_nan64 -4
+$t27_a = MaskAnd $t27_c0 $t27_c1
+$t27_b = MaskAnd $t27_exact $t27_c2
+$t27_c = MaskAnd $t27_c3 $t27_c4
+$t27_ab = MaskAnd $t27_a $t27_b
+$t27_cd = MaskAnd $t27_c $t27_c5
+$t27_ok = MaskAnd $t27_ab $t27_cd
+$t27_bad = MaskNot $t27_ok
+If $t27_bad
+  Return -27
+End
+%pass = Add %pass 1
+
+Return %pass
+End
+
+# ============================================================================
+# Suite 4 (Func 27): scorer.rul tests (3 tests -> returns 3 or -id)
+# ============================================================================
+Func 27
+local %pass = 0
+%pass = 0
+
+$s_c0 = ConstF64 const=0.0
+$s_c05 = ConstF64 const=0.5
+$s_c09 = ConstF64 const=0.9
+$s_c0001 = ConstF64 const=0.0001
+$s_cm02 = ConstF64 const=-0.2
+$s_c1 = ConstF64 const=1.0
+$s_cm05 = ConstF64 const=-0.5
+$s_c15 = ConstF64 const=1.5
+$s_c5 = ConstF64 const=5.0
+$s_c8 = ConstF64 const=8.0
+
+# T19: assign_vec_ranks (cutoff <= 0.0001, tie-break asc memory_id)
+# Cand 0: id=10, cos=0.9
+# Cand 1: id=30, cos=0.5
+# Cand 2: id=20, cos=0.5
+# Cand 3: id=40, cos=0.0001 (cutoff -> 0)
+# Cand 4: id=50, cos=-0.2   (cutoff -> 0)
+RegionStore i64x1 5 0 10
+RegionStore i64x1 5 8 30
+RegionStore i64x1 5 16 20
+RegionStore i64x1 5 24 40
+RegionStore i64x1 5 32 50
+RegionStore f64x1 6 0 $s_c09
+RegionStore f64x1 6 4 $s_c05
+RegionStore f64x1 6 8 $s_c05
+RegionStore f64x1 6 12 $s_c0001
+RegionStore f64x1 6 16 $s_cm02
+
+$t19_rc = Call nep_scorer::assign_vec_ranks(5)
+$t19_r0 = RegionLoad i64x1 5 5
+$t19_r1 = RegionLoad i64x1 5 13
+$t19_r2 = RegionLoad i64x1 5 21
+$t19_r3 = RegionLoad i64x1 5 29
+$t19_r4 = RegionLoad i64x1 5 37
+$t19_k0 = CmpEq $t19_rc 3
+$t19_k1 = CmpEq $t19_r0 1
+$t19_k2 = CmpEq $t19_r2 2
+$t19_k3 = CmpEq $t19_r1 3
+$t19_k4 = CmpEq $t19_r3 0
+$t19_k5 = CmpEq $t19_r4 0
+$t19_a = MaskAnd $t19_k0 $t19_k1
+$t19_b = MaskAnd $t19_k2 $t19_k3
+$t19_c = MaskAnd $t19_k4 $t19_k5
+$t19_ab = MaskAnd $t19_a $t19_b
+$t19_ok = MaskAnd $t19_ab $t19_c
+$t19_bad = MaskNot $t19_ok
+If $t19_bad
+  Return -19
+End
+%pass = Add %pass 1
+
+# T20: compute_and_rank -- 4 decay tiers, Hebbian boost, EMA clamp, exclude RRF==0, backfill vec_rank=35
+# now_sec = 10000000; 30 days ago = 10000000 - 2592000 = 7408000
+# Cand 0: core (tier=0), ac=0, la=7408000, fts=1, vec=1, fb=0.5
+# Cand 1: pref (tier=1), ac=0, la=7408000, fts=1, vec=1, fb=0.5
+# Cand 2: ep   (tier=2), ac=0, la=7408000, fts=1, vec=1, fb=0.5
+# Cand 3: work (tier=3), ac=0, la=7408000, fts=1, vec=1, fb=0.5
+# Cand 4: core (tier=0), ac=10, la=7408000, fts=1, vec=1, fb=1.5 (clamped to 1.0 -> mult 1.5 + Hebbian!)
+# Cand 5: excluded (fts=0, vec=0)
+# Cand 6: core (tier=0), ac=0, la=10000000, fts=1, vec=35 (backfill beyond Top-30!), fb=-0.5 (clamped to 0.0 -> mult 0.5)
+# Populate Cand 0
+RegionStore i64x1 5 0 100
+RegionStore i64x1 5 1 0
+RegionStore i64x1 5 2 0
+RegionStore i64x1 5 3 7408000
+RegionStore i64x1 5 4 1
+RegionStore i64x1 5 5 1
+RegionStore f64x1 6 1 $s_c1
+RegionStore f64x1 6 2 $s_c05
+# Cand 1
+RegionStore i64x1 5 8 101
+RegionStore i64x1 5 9 1
+RegionStore i64x1 5 10 0
+RegionStore i64x1 5 11 7408000
+RegionStore i64x1 5 12 1
+RegionStore i64x1 5 13 1
+RegionStore f64x1 6 5 $s_c1
+RegionStore f64x1 6 6 $s_c05
+# Cand 2
+RegionStore i64x1 5 16 102
+RegionStore i64x1 5 17 2
+RegionStore i64x1 5 18 0
+RegionStore i64x1 5 19 7408000
+RegionStore i64x1 5 20 1
+RegionStore i64x1 5 21 1
+RegionStore f64x1 6 9 $s_c1
+RegionStore f64x1 6 10 $s_c05
+# Cand 3
+RegionStore i64x1 5 24 103
+RegionStore i64x1 5 25 3
+RegionStore i64x1 5 26 0
+RegionStore i64x1 5 27 7408000
+RegionStore i64x1 5 28 1
+RegionStore i64x1 5 29 1
+RegionStore f64x1 6 13 $s_c1
+RegionStore f64x1 6 14 $s_c05
+# Cand 4 (Hebbian + clamped fb=1.5->1.0)
+RegionStore i64x1 5 32 104
+RegionStore i64x1 5 33 0
+RegionStore i64x1 5 34 10
+RegionStore i64x1 5 35 7408000
+RegionStore i64x1 5 36 1
+RegionStore i64x1 5 37 1
+RegionStore f64x1 6 17 $s_c1
+RegionStore f64x1 6 18 $s_c15
+# Cand 5 (RRF == 0 -> excluded)
+RegionStore i64x1 5 40 105
+RegionStore i64x1 5 41 0
+RegionStore i64x1 5 42 50
+RegionStore i64x1 5 43 10000000
+RegionStore i64x1 5 44 0
+RegionStore i64x1 5 45 0
+RegionStore f64x1 6 21 $s_c8
+RegionStore f64x1 6 22 $s_c1
+# Cand 6 (backfill vec_rank=35, fb=-0.5->0.0)
+RegionStore i64x1 5 48 106
+RegionStore i64x1 5 49 0
+RegionStore i64x1 5 50 0
+RegionStore i64x1 5 51 10000000
+RegionStore i64x1 5 52 1
+RegionStore i64x1 5 53 35
+RegionStore f64x1 6 25 $s_c1
+RegionStore f64x1 6 26 $s_cm05
+
+$t20_n = Call nep_scorer::compute_and_rank(7, 10000000, 10)
+# 6 eligible (cand 5 excluded)
+# Expected order: 4 (Hebbian+fb=1.5), 0 (core), 1 (pref), 2 (ep), 6 (backfill+fb=0.5 -> ~0.01345), 3 (work -> ~0.00036)
+$t20_k0 = RegionLoad i64x1 7 0
+$t20_k1 = RegionLoad i64x1 7 1
+$t20_k2 = RegionLoad i64x1 7 2
+$t20_k3 = RegionLoad i64x1 7 3
+$t20_k4 = RegionLoad i64x1 7 4
+$t20_k5 = RegionLoad i64x1 7 5
+$t20_s5 = RegionLoad f64x1 6 23
+$t20_c0 = CmpEq $t20_n 6
+$t20_c1 = CmpEq $t20_k0 4
+$t20_c2 = CmpEq $t20_k1 0
+$t20_c3 = CmpEq $t20_k2 1
+$t20_c4 = CmpEq $t20_k3 2
+$t20_c5 = CmpEq $t20_k4 6
+$t20_c6 = CmpEq $t20_k5 3
+$t20_c7 = CmpEq $t20_s5 $s_c0
+$t20_a = MaskAnd $t20_c0 $t20_c1
+$t20_b = MaskAnd $t20_c2 $t20_c3
+$t20_c = MaskAnd $t20_c4 $t20_c5
+$t20_d = MaskAnd $t20_c6 $t20_c7
+$t20_ab = MaskAnd $t20_a $t20_b
+$t20_cd = MaskAnd $t20_c $t20_d
+$t20_ok = MaskAnd $t20_ab $t20_cd
+$t20_bad = MaskNot $t20_ok
+If $t20_bad
+  Return -20
+End
+%pass = Add %pass 1
+
+# T21: Deterministic tie-break (desc final_score, desc bm25_score, asc memory_id)
+# 3 identical-final_score candidates:
+#   idx 0: id=50,  bm25=5.0
+#   idx 1: id=100, bm25=8.0
+#   idx 2: id=20,  bm25=5.0
+# Expected top_k order: [1, 2, 0]
+RegionStore i64x1 5 0 50
+RegionStore i64x1 5 1 0
+RegionStore i64x1 5 2 0
+RegionStore i64x1 5 3 1000
+RegionStore i64x1 5 4 2
+RegionStore i64x1 5 5 2
+RegionStore f64x1 6 1 $s_c5
+RegionStore f64x1 6 2 $s_c05
+
+RegionStore i64x1 5 8 100
+RegionStore i64x1 5 9 0
+RegionStore i64x1 5 10 0
+RegionStore i64x1 5 11 1000
+RegionStore i64x1 5 12 2
+RegionStore i64x1 5 13 2
+RegionStore f64x1 6 5 $s_c8
+RegionStore f64x1 6 6 $s_c05
+
+RegionStore i64x1 5 16 20
+RegionStore i64x1 5 17 0
+RegionStore i64x1 5 18 0
+RegionStore i64x1 5 19 1000
+RegionStore i64x1 5 20 2
+RegionStore i64x1 5 21 2
+RegionStore f64x1 6 9 $s_c5
+RegionStore f64x1 6 10 $s_c05
+
+$t21_n = Call nep_scorer::compute_and_rank(3, 1000, 3)
+$t21_k0 = RegionLoad i64x1 7 0
+$t21_k1 = RegionLoad i64x1 7 1
+$t21_k2 = RegionLoad i64x1 7 2
+$t21_c0 = CmpEq $t21_n 3
+$t21_c1 = CmpEq $t21_k0 1
+$t21_c2 = CmpEq $t21_k1 2
+$t21_c3 = CmpEq $t21_k2 0
+$t21_a = MaskAnd $t21_c0 $t21_c1
+$t21_b = MaskAnd $t21_c2 $t21_c3
+$t21_ok = MaskAnd $t21_a $t21_b
+$t21_bad = MaskNot $t21_ok
+If $t21_bad
+  Return -21
+End
+%pass = Add %pass 1
+
+# T28: Core zero-decay invariance (365 days == 0 days), future timestamp clamp, bounds
+# Cand 0: core, la=0 (365 days old at now=31536000)
+# Cand 1: core, la=31536000 (0 days old)
+# Cand 2: working, la=40000000 (future timestamp -> clamped delta=0 -> decay=1.0 == core!)
+RegionStore i64x1 5 0 201
+RegionStore i64x1 5 1 0
+RegionStore i64x1 5 2 3
+RegionStore i64x1 5 3 0
+RegionStore i64x1 5 4 1
+RegionStore i64x1 5 5 1
+RegionStore f64x1 6 1 $s_c1
+RegionStore f64x1 6 2 $s_c05
+
+RegionStore i64x1 5 8 202
+RegionStore i64x1 5 9 0
+RegionStore i64x1 5 10 3
+RegionStore i64x1 5 11 31536000
+RegionStore i64x1 5 12 1
+RegionStore i64x1 5 13 1
+RegionStore f64x1 6 5 $s_c1
+RegionStore f64x1 6 6 $s_c05
+
+RegionStore i64x1 5 16 203
+RegionStore i64x1 5 17 3
+RegionStore i64x1 5 18 3
+RegionStore i64x1 5 19 40000000
+RegionStore i64x1 5 20 1
+RegionStore i64x1 5 21 1
+RegionStore f64x1 6 9 $s_c1
+RegionStore f64x1 6 10 $s_c05
+
+$t28_n = Call nep_scorer::compute_and_rank(3, 31536000, 3)
+$t28_f0 = RegionLoad f64x1 6 3
+$t28_f1 = RegionLoad f64x1 6 7
+$t28_f2 = RegionLoad f64x1 6 11
+$t28_e1 = Call nep_scorer::assign_vec_ranks(-1)
+$t28_e2 = Call nep_scorer::assign_vec_ranks(0)
+$t28_e3 = Call nep_scorer::compute_and_rank(-1, 100, 5)
+$t28_e4 = Call nep_scorer::compute_and_rank(3, 100, -1)
+$t28_c0 = CmpEq $t28_n 3
+$t28_c1 = CmpEq $t28_f0 $t28_f1
+$t28_c2 = CmpEq $t28_f1 $t28_f2
+$t28_c3 = CmpEq $t28_e1 -1
+$t28_c4 = CmpEq $t28_e2 0
+$t28_c5 = CmpEq $t28_e3 -1
+$t28_c6 = CmpEq $t28_e4 -1
+$t28_a = MaskAnd $t28_c0 $t28_c1
+$t28_b = MaskAnd $t28_c2 $t28_c3
+$t28_c = MaskAnd $t28_c4 $t28_c5
+$t28_ab = MaskAnd $t28_a $t28_b
+$t28_cd = MaskAnd $t28_c $t28_c6
+$t28_ok = MaskAnd $t28_ab $t28_cd
+$t28_bad = MaskNot $t28_ok
+If $t28_bad
+  Return -28
+End
+%pass = Add %pass 1
+
+Return %pass
+End
+
+# ============================================================================
+# Suite 5 (Func 28): guardrails.rul tests (3 tests -> returns 3 or -id)
+# ============================================================================
+Func 28
+local %pass = 0
+local %pos = 1
+local %esc_start = 2
+%pass = 0
+
+# T22: check_luhn (valid hyphen, valid space, bad check, too short, non-digit, bad bounds)
+_ = Call 20(CC_VALID_H.off, CC_VALID_H.len, 0)
+$t22_r1 = Call nep_guard::check_luhn(0, CC_VALID_H.len)
+_ = Call 20(CC_VALID_S.off, CC_VALID_S.len, 0)
+$t22_r2 = Call nep_guard::check_luhn(0, CC_VALID_S.len)
+_ = Call 20(CC_BAD_CHK.off, CC_BAD_CHK.len, 0)
+$t22_r3 = Call nep_guard::check_luhn(0, CC_BAD_CHK.len)
+_ = Call 20(CC_SHORT.off, CC_SHORT.len, 0)
+$t22_r4 = Call nep_guard::check_luhn(0, CC_SHORT.len)
+_ = Call 20(CC_ALPHA.off, CC_ALPHA.len, 0)
+$t22_r5 = Call nep_guard::check_luhn(0, CC_ALPHA.len)
+$t22_r6 = Call nep_guard::check_luhn(-1, 16)
+$t22_c1 = CmpEq $t22_r1 1
+$t22_c2 = CmpEq $t22_r2 1
+$t22_c3 = CmpEq $t22_r3 0
+$t22_c4 = CmpEq $t22_r4 0
+$t22_c5 = CmpEq $t22_r5 0
+$t22_c6 = CmpEq $t22_r6 -1
+$t22_a = MaskAnd $t22_c1 $t22_c2
+$t22_b = MaskAnd $t22_c3 $t22_c4
+$t22_c = MaskAnd $t22_c5 $t22_c6
+$t22_ab = MaskAnd $t22_a $t22_b
+$t22_ok = MaskAnd $t22_ab $t22_c
+$t22_bad = MaskNot $t22_ok
+If $t22_bad
+  Return -22
+End
+%pass = Add %pass 1
+
+# T23: scan_pii (clean, API keys, Luhn CC, OTP/password, combined bitmask 7)
+_ = Call 20(PII_CLEAN.off, PII_CLEAN.len, 0)
+$t23_r0 = Call nep_guard::scan_pii(0, PII_CLEAN.len)
+_ = Call 20(PII_SK.off, PII_SK.len, 0)
+$t23_r1 = Call nep_guard::scan_pii(0, PII_SK.len)
+_ = Call 20(PII_AIZA.off, PII_AIZA.len, 0)
+$t23_r2 = Call nep_guard::scan_pii(0, PII_AIZA.len)
+_ = Call 20(PII_GHP.off, PII_GHP.len, 0)
+$t23_r3 = Call nep_guard::scan_pii(0, PII_GHP.len)
+_ = Call 20(PII_XOXB.off, PII_XOXB.len, 0)
+$t23_r4 = Call nep_guard::scan_pii(0, PII_XOXB.len)
+_ = Call 20(PII_AKIA.off, PII_AKIA.len, 0)
+$t23_r5 = Call nep_guard::scan_pii(0, PII_AKIA.len)
+_ = Call 20(PII_CC.off, PII_CC.len, 0)
+$t23_r6 = Call nep_guard::scan_pii(0, PII_CC.len)
+_ = Call 20(PII_OTP.off, PII_OTP.len, 0)
+$t23_r7 = Call nep_guard::scan_pii(0, PII_OTP.len)
+_ = Call 20(PII_PASS.off, PII_PASS.len, 0)
+$t23_r8 = Call nep_guard::scan_pii(0, PII_PASS.len)
+_ = Call 20(PII_ALL.off, PII_ALL.len, 0)
+$t23_r9 = Call nep_guard::scan_pii(0, PII_ALL.len)
+$t23_c0 = CmpEq $t23_r0 0
+$t23_c1 = CmpEq $t23_r1 1
+$t23_c2 = CmpEq $t23_r2 1
+$t23_c3 = CmpEq $t23_r3 1
+$t23_c4 = CmpEq $t23_r4 1
+$t23_c5 = CmpEq $t23_r5 1
+$t23_c6 = CmpEq $t23_r6 2
+$t23_c7 = CmpEq $t23_r7 4
+$t23_c8 = CmpEq $t23_r8 4
+$t23_c9 = CmpEq $t23_r9 7
+$t23_m0 = MaskAnd $t23_c0 $t23_c1
+$t23_m1 = MaskAnd $t23_c2 $t23_c3
+$t23_m2 = MaskAnd $t23_c4 $t23_c5
+$t23_m3 = MaskAnd $t23_c6 $t23_c7
+$t23_m4 = MaskAnd $t23_c8 $t23_c9
+$t23_m5 = MaskAnd $t23_m0 $t23_m1
+$t23_m6 = MaskAnd $t23_m2 $t23_m3
+$t23_m7 = MaskAnd $t23_m5 $t23_m6
+$t23_ok = MaskAnd $t23_m7 $t23_m4
+$t23_bad = MaskNot $t23_ok
+If $t23_bad
+  Return -23
+End
+%pass = Add %pass 1
+
+# T24: xml_begin + xml_append_raw_tag (0..9 + bad 10) + xml_escape_append (<>&"')
+%pos = Call nep_guard::xml_begin()
+$t24_ok0 = CmpEq %pos XML_HDR_EXP.len
+$t24_eq0 = Call 23(0, XML_HDR_EXP.off, XML_HDR_EXP.len)
+$t24_ok1 = CmpEq $t24_eq0 1
+%pos = Call nep_guard::xml_append_raw_tag(0, %pos)
+%esc_start = %pos
+_ = Call 20(XML_IN.off, XML_IN.len, 0)
+%pos = Call nep_guard::xml_escape_append(0, XML_IN.len, %pos)
+$t24_esc_len = Sub %pos %esc_start
+$t24_ok2 = CmpEq $t24_esc_len XML_EXP.len
+$t24_eq1 = Call 23(%esc_start, XML_EXP.off, XML_EXP.len)
+$t24_ok3 = CmpEq $t24_eq1 1
+# Append tags 1..9 sequentially to exercise full BrTable
+%pos = Call nep_guard::xml_append_raw_tag(1, %pos)
+%pos = Call nep_guard::xml_append_raw_tag(2, %pos)
+%pos = Call nep_guard::xml_append_raw_tag(7, %pos)
+%pos = Call nep_guard::xml_append_raw_tag(8, %pos)
+%pos = Call nep_guard::xml_append_raw_tag(9, %pos)
+%pos = Call nep_guard::xml_append_raw_tag(3, %pos)
+%pos = Call nep_guard::xml_append_raw_tag(4, %pos)
+%pos = Call nep_guard::xml_append_raw_tag(5, %pos)
+%pos = Call nep_guard::xml_append_raw_tag(6, %pos)
+$t24_ok4 = CmpGt %pos 200
+$t24_badt = Call nep_guard::xml_append_raw_tag(10, %pos)
+$t24_ok5 = CmpEq $t24_badt -1
+$t24_a = MaskAnd $t24_ok0 $t24_ok1
+$t24_b = MaskAnd $t24_ok2 $t24_ok3
+$t24_c = MaskAnd $t24_ok4 $t24_ok5
+$t24_ab = MaskAnd $t24_a $t24_b
+$t24_ok = MaskAnd $t24_ab $t24_c
+$t24_bad = MaskNot $t24_ok
+If $t24_bad
+  Return -24
+End
+%pass = Add %pass 1
+
+# T29: Extended PII markers (gho_, xoxb-, mat khau, UTF-8, pin:, secret=, false positives) + XML overflow
+_ = Call 20(PII_GHO.off, PII_GHO.len, 0)
+$t29_r1 = Call nep_guard::scan_pii(0, PII_GHO.len)
+_ = Call 20(PII_XOXB_D.off, PII_XOXB_D.len, 0)
+$t29_r2 = Call nep_guard::scan_pii(0, PII_XOXB_D.len)
+_ = Call 20(PII_MK_A.off, PII_MK_A.len, 0)
+$t29_r3 = Call nep_guard::scan_pii(0, PII_MK_A.len)
+_ = Call 20(PII_MK_U.off, PII_MK_U.len, 0)
+$t29_r4 = Call nep_guard::scan_pii(0, PII_MK_U.len)
+_ = Call 20(PII_PIN.off, PII_PIN.len, 0)
+$t29_r5 = Call nep_guard::scan_pii(0, PII_PIN.len)
+_ = Call 20(PII_SEC.off, PII_SEC.len, 0)
+$t29_r6 = Call nep_guard::scan_pii(0, PII_SEC.len)
+_ = Call 20(PII_FP.off, PII_FP.len, 0)
+$t29_r7 = Call nep_guard::scan_pii(0, PII_FP.len)
+$t29_r8 = Call nep_guard::scan_pii(-1, 5)
+_ = Call 20(XML_IN.off, XML_IN.len, 0)
+$t29_xov = Call nep_guard::xml_escape_append(0, XML_IN.len, 2097150)
+$t29_xbd = Call nep_guard::xml_escape_append(-1, 5, 0)
+$t29_c1 = CmpEq $t29_r1 1
+$t29_c2 = CmpEq $t29_r2 1
+$t29_c3 = CmpEq $t29_r3 4
+$t29_c4 = CmpEq $t29_r4 4
+$t29_c5 = CmpEq $t29_r5 4
+$t29_c6 = CmpEq $t29_r6 4
+$t29_c7 = CmpEq $t29_r7 0
+$t29_c8 = CmpEq $t29_r8 -1
+$t29_c9 = CmpEq $t29_xov -2
+$t29_c10 = CmpEq $t29_xbd -1
+$t29_m0 = MaskAnd $t29_c1 $t29_c2
+$t29_m1 = MaskAnd $t29_c3 $t29_c4
+$t29_m2 = MaskAnd $t29_c5 $t29_c6
+$t29_m3 = MaskAnd $t29_c7 $t29_c8
+$t29_m4 = MaskAnd $t29_c9 $t29_c10
+$t29_m5 = MaskAnd $t29_m0 $t29_m1
+$t29_m6 = MaskAnd $t29_m2 $t29_m3
+$t29_m7 = MaskAnd $t29_m5 $t29_m6
+$t29_ok = MaskAnd $t29_m7 $t29_m4
+$t29_bad = MaskNot $t29_ok
+If $t29_bad
+  Return -29
+End
+%pass = Add %pass 1
+
+# T30 (N1 regression): Luhn scan with trailing expiry year / leading digits vs invalid 20-digit spans
+_ = Call 20(N1_CC_EXPIRY.off, N1_CC_EXPIRY.len, 0)
+$t30_r1 = Call nep_guard::scan_pii(0, N1_CC_EXPIRY.len)
+_ = Call 20(N1_CC_LEAD_TRAIL.off, N1_CC_LEAD_TRAIL.len, 0)
+$t30_r2 = Call nep_guard::scan_pii(0, N1_CC_LEAD_TRAIL.len)
+_ = Call 20(N1_BAD_20_SPACED.off, N1_BAD_20_SPACED.len, 0)
+$t30_r3 = Call nep_guard::scan_pii(0, N1_BAD_20_SPACED.len)
+_ = Call 20(N1_BAD_20_CONTIG.off, N1_BAD_20_CONTIG.len, 0)
+$t30_r4 = Call nep_guard::scan_pii(0, N1_BAD_20_CONTIG.len)
+$t30_c1 = CmpEq $t30_r1 2
+$t30_c2 = CmpEq $t30_r2 2
+$t30_c3 = CmpEq $t30_r3 0
+$t30_c4 = CmpEq $t30_r4 0
+$t30_a = MaskAnd $t30_c1 $t30_c2
+$t30_b = MaskAnd $t30_c3 $t30_c4
+$t30_ok = MaskAnd $t30_a $t30_b
+$t30_bad = MaskNot $t30_ok
+If $t30_bad
+  Return -30
+End
+%pass = Add %pass 1
+
+# T31 (N2 regression): XML 1.0 C0 control bytes (0x00,0x07,0x08,0x0B,0x0C,0x0E,0x1F) & DEL -> 0x20, TAB/LF/CR kept
+_ = Call 20(XML_CTRL_IN.off, XML_CTRL_IN.len, 0)
+%pos = Call nep_guard::xml_escape_append(0, XML_CTRL_IN.len, 0)
+$t31_c1 = CmpEq %pos XML_CTRL_EXP.len
+$t31_eq = Call 23(0, XML_CTRL_EXP.off, XML_CTRL_EXP.len)
+$t31_c2 = CmpEq $t31_eq 1
+$t31_ok = MaskAnd $t31_c1 $t31_c2
+$t31_bad = MaskNot $t31_ok
+If $t31_bad
+  Return -31
+End
+%pass = Add %pass 1
+
+Return %pass
+End
+
+# ============================================================================
+# Entry point (Func 29): nep_test::main() -> total passed tests (31) | <0
+# ============================================================================
+$fn_main = Func nep_test::main
+local %total = 0
+%total = 0
+
+_ = Call nep_vn::init()
+_ = Call nep_vec::init()
+_ = Call nep_scorer::init()
+_ = Call nep_guard::init()
+
+$r1 = Call 24()
+$f1 = CmpLt $r1 0
+If $f1
+  Return $r1
+End
+%total = Add %total $r1
+
+$r2 = Call 25()
+$f2 = CmpLt $r2 0
+If $f2
+  Return $r2
+End
+%total = Add %total $r2
+
+$r3 = Call 26()
+$f3 = CmpLt $r3 0
+If $f3
+  Return $r3
+End
+%total = Add %total $r3
+
+$r4 = Call 27()
+$f4 = CmpLt $r4 0
+If $f4
+  Return $r4
+End
+%total = Add %total $r4
+
+$r5 = Call 28()
+$f5 = CmpLt $r5 0
+If $f5
+  Return $r5
+End
+%total = Add %total $r5
+
+Return %total
+End
+
+output $fn_main

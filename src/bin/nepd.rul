@@ -1,0 +1,505 @@
+# NEP Wave 1: Native Daemon CLI Entrypoint (`nepd`)
+# Capability: cap NET|CLOCK|STDIO|FFI|DIVERGE (1 new region: srv.cli_arg)
+#
+# Usage:
+#   nepd serve [--db <path>] [--listen <host:port>]
+#   nepd --help | -h
+#   nepd --version | -V
+
+cap NET|CLOCK|STDIO|FFI|DIVERGE
+default fg=1 pol=simd
+
+const CLI_ARG_CAP = 4096
+const DEFAULT_IPV4 = 2130706433
+const DEFAULT_PORT = 8080
+
+# 1 new region owned by this module
+export region srv.cli_arg 0
+
+# Imported regions required by nep_repo and nep_server
+import region srv.epoll_ev 1
+import region srv.addr 2
+import region srv.rx 3
+import region srv.tx 4
+import region srv.req_meta 5
+import region json.src 6
+import region json.tape 7
+import region json.stack 8
+import region json.out 9
+import region nep.hit_text 10
+import region sqlitx.handles 11
+import region sqlitx.sql 12
+import region sqlitx.buf 13
+import region sqlitx.null 14
+import region nep.scratch_a 15
+import region nep.scratch_b 16
+import region nep.vec_query 17
+import region nep.vec_cand 18
+import region nep.vec_scores 19
+import region nep.rrf_ids 20
+import region nep.rrf_scores 21
+import region nep.top_k 22
+import region nep.xml_out 23
+
+# Imported functions (0..3)
+import func nep_repo::init 0
+import func nep_repo::open_db 1
+import func nep_repo::close_db 2
+import func nep_server::serve 3
+
+# Exported entrypoint (last local function)
+export func nep::main 8
+
+data seg 0 {
+  ARG_SERVE = "serve"
+  ARG_DB = "--db"
+  ARG_LISTEN = "--listen"
+  ARG_HELP = "--help"
+  ARG_H = "-h"
+  ARG_VERSION = "--version"
+  ARG_V = "-V"
+  DEFAULT_DB = "./nep.db"
+  LOCALHOST = "localhost"
+  TXT_VERSION = "nepd 0.1.0\n"
+  TXT_USAGE = "Usage:\n  nepd serve [--db <path>] [--listen <host:port>]\n  nepd --help\n  nepd --version\n\nDefaults:\n  --db     ./nep.db\n  --listen 127.0.0.1:8080\n"
+  ERR_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
+  ERR_LISTEN = "nepd: invalid --listen address (expected <ipv4|localhost>:<port>)\n"
+  ERR_DB = "nepd: failed to open or initialize SQLite database\n"
+  ERR_BIND = "nepd: failed to bind or listen on TCP address\n"
+}
+
+# Region declarations
+proof auto rule=region_decl target=0 lo=0 hi=CLI_ARG_CAP witness=u8:plain
+proof auto rule=region_decl target=1 lo=0 hi=512 witness=i64:plain
+proof auto rule=region_decl target=2 lo=0 hi=64 witness=u8:plain
+proof auto rule=region_decl target=3 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=5 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=7 lo=0 hi=4194304 witness=i64:plain
+proof auto rule=region_decl target=8 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=9 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=10 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=11 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=12 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=13 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=14 lo=0 hi=16 witness=u8:plain
+proof auto rule=region_decl target=15 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=16 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=17 lo=0 hi=4096 witness=f64:plain
+proof auto rule=region_decl target=18 lo=0 hi=262144 witness=f64:plain
+proof auto rule=region_decl target=19 lo=0 hi=65536 witness=f64:plain
+proof auto rule=region_decl target=20 lo=0 hi=65536 witness=i64:plain
+proof auto rule=region_decl target=21 lo=0 hi=65536 witness=f64:plain
+proof auto rule=region_decl target=22 lo=0 hi=1024 witness=i64:plain
+proof auto rule=region_decl target=23 lo=0 hi=2097152 witness=u8:plain
+
+# Function signatures
+proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=2 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=3 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=4 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=5 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=6 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=7 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
+
+# Imported function region effects (exact match)
+func_region_effect func=0 slots=10..=23 pre=owned post=owned
+func_region_effect func=1 slots=10..=14 pre=owned post=owned
+func_region_effect func=2 slot=11 pre=owned post=owned
+func_region_effect func=3 slots=1..=23 pre=owned post=owned
+
+# Local function region effects
+func_region_effect func=4 slot=0 pre=owned post=owned
+func_region_effect func=5 slot=0 pre=owned post=owned
+func_region_effect func=6 slot=0 pre=owned post=owned
+func_region_effect func=7 slots=0,10 pre=owned post=owned
+func_region_effect func=nep::main slots=0..=23 pre=owned post=owned
+
+# Func 4: write_seg(fd, seg_off, seg_len) -> 0
+Func 4
+local %fd = 0
+local %soff = 1
+local %slen = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $fn0_f4_lt = CmpLt %i %slen
+    $fn0_f4_done = MaskNot $fn0_f4_lt
+    BrIf $fn0_f4_done 1
+    $fn0_f4_sp = Add %soff %i
+    $fn0_f4_b = ConstDataLoad u8x1 0 $fn0_f4_sp
+    RegionStore u8x1 0 %i $fn0_f4_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+SysWrite %fd 0 0 %slen
+End 0
+
+# Func 5: arg_eq_seg(arg_len, seg_off, seg_len) -> 1 if srv.cli_arg[0..arg_len] == seg
+Func 5
+local %alen = 0
+local %soff = 1
+local %slen = 2
+local %i = 3
+$fn1_f5_eq = CmpEq %alen %slen
+$fn1_f5_neq = MaskNot $fn1_f5_eq
+If $fn1_f5_neq
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $fn1_f5_lt = CmpLt %i %alen
+    $fn1_f5_done = MaskNot $fn1_f5_lt
+    BrIf $fn1_f5_done 1
+    $fn1_f5_sp = Add %soff %i
+    $fn1_f5_ab = RegionLoad u8x1 0 %i
+    $fn1_f5_sb = ConstDataLoad u8x1 0 $fn1_f5_sp
+    $fn1_f5_ai = Cast $fn1_f5_ab
+    $fn1_f5_si = Cast $fn1_f5_sb
+    $fn1_f5_eqb = CmpEq $fn1_f5_ai $fn1_f5_si
+    $fn1_f5_diff = MaskNot $fn1_f5_eqb
+    If $fn1_f5_diff
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 6: parse_listen(len) -> packed ((ipv4_u32 << 16) | port) or -1 on error
+# Parses srv.cli_arg[0..len] as "<ipv4|localhost>:<port>".
+Func 6
+local %len = 0
+local %colon = 1
+local %i = 2
+local %ip = 3
+local %oct = 4
+local %oct_cnt = 5
+local %dig_cnt = 6
+local %port = 7
+local %ch = 8
+
+%colon = -1
+%i = 0
+Block
+  Loop
+    $fn2_f6_lt = CmpLt %i %len
+    $fn2_f6_done = MaskNot $fn2_f6_lt
+    BrIf $fn2_f6_done 1
+    $fn2_f6_b = RegionLoad u8x1 0 %i
+    %ch = Cast $fn2_f6_b
+    $fn2_f6_ic = CmpEq %ch 58
+    If $fn2_f6_ic
+      %colon = %i
+      Br 2
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$fn2_f6_badc = CmpLt %colon 1
+$fn2_t_1 = Add %colon 2
+$fn2_f6_nop = CmpGt $fn2_t_1 %len
+$fn2_f6_bc = MaskOr $fn2_f6_badc $fn2_f6_nop
+If $fn2_f6_bc
+  Return -1
+End
+
+# Parse host [0..colon)
+$fn2_f6_is_lh = Call 5(%colon, LOCALHOST.off, LOCALHOST.len)
+$fn2_f6_lh1 = CmpEq $fn2_f6_is_lh 1
+If $fn2_f6_lh1
+  %ip = DEFAULT_IPV4
+Else
+  %ip = 0
+  %oct = 0
+  %oct_cnt = 0
+  %dig_cnt = 0
+  %i = 0
+  Block
+    Loop
+      $fn2_f6_lt_2 = CmpLt %i %colon
+      $fn2_f6_done_2 = MaskNot $fn2_f6_lt_2
+      BrIf $fn2_f6_done_2 1
+      $fn2_f6_b_2 = RegionLoad u8x1 0 %i
+      %ch = Cast $fn2_f6_b_2
+      $fn2_f6_dot = CmpEq %ch 46
+      If $fn2_f6_dot
+        $fn2_f6_nd = CmpEq %dig_cnt 0
+        $fn2_f6_o3 = CmpGt %oct_cnt 2
+        $fn2_f6_bo = MaskOr $fn2_f6_nd $fn2_f6_o3
+        If $fn2_f6_bo
+          Return -1
+        End
+        $fn2_f6_sh = Shl %ip 8
+        %ip = BitOr $fn2_f6_sh %oct
+        %oct = 0
+        %dig_cnt = 0
+        %oct_cnt = Add %oct_cnt 1
+      Else
+        $fn2_f6_lt0 = CmpLt %ch 48
+        $fn2_f6_gt9 = CmpGt %ch 57
+        $fn2_f6_ndig = MaskOr $fn2_f6_lt0 $fn2_f6_gt9
+        If $fn2_f6_ndig
+          Return -1
+        End
+        $fn2_f6_m10 = Mul %oct 10
+        $fn2_f6_d = Sub %ch 48
+        %oct = Add $fn2_f6_m10 $fn2_f6_d
+        $fn2_f6_ovf = CmpGt %oct 255
+        If $fn2_f6_ovf
+          Return -1
+        End
+        %dig_cnt = Add %dig_cnt 1
+      End
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $fn2_f6_nd2 = CmpEq %dig_cnt 0
+  $fn2_f6_c3 = CmpEq %oct_cnt 3
+  $fn2_f6_nc3 = MaskNot $fn2_f6_c3
+  $fn2_f6_badip = MaskOr $fn2_f6_nd2 $fn2_f6_nc3
+  If $fn2_f6_badip
+    Return -1
+  End
+  $fn2_f6_sh2 = Shl %ip 8
+  %ip = BitOr $fn2_f6_sh2 %oct
+End
+
+# Parse port [colon+1 .. len)
+%port = 0
+%i = Add %colon 1
+Block
+  Loop
+    $fn2_f6_lt_3 = CmpLt %i %len
+    $fn2_f6_done_3 = MaskNot $fn2_f6_lt_3
+    BrIf $fn2_f6_done_3 1
+    $fn2_f6_b_3 = RegionLoad u8x1 0 %i
+    %ch = Cast $fn2_f6_b_3
+    $fn2_f6_lt0_2 = CmpLt %ch 48
+    $fn2_f6_gt9_2 = CmpGt %ch 57
+    $fn2_f6_ndig_2 = MaskOr $fn2_f6_lt0_2 $fn2_f6_gt9_2
+    If $fn2_f6_ndig_2
+      Return -1
+    End
+    $fn2_f6_m10_2 = Mul %port 10
+    $fn2_f6_d_2 = Sub %ch 48
+    %port = Add $fn2_f6_m10_2 $fn2_f6_d_2
+    $fn2_f6_povf = CmpGt %port 65535
+    If $fn2_f6_povf
+      Return -1
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$fn2_f6_p0 = CmpLt %port 1
+If $fn2_f6_p0
+  Return -1
+End
+
+$fn2_f6_ips = Shl %ip 16
+$fn2_f6_res = BitOr $fn2_f6_ips %port
+End $fn2_f6_res
+
+# Func 7: copy_cli_to_hit(len) -> len (copies srv.cli_arg[0..len] -> nep.hit_text[0..len])
+Func 7
+local %len = 0
+local %i = 1
+%i = 0
+Block
+  Loop
+    $fn3_f7_lt = CmpLt %i %len
+    $fn3_f7_done = MaskNot $fn3_f7_lt
+    BrIf $fn3_f7_done 1
+    $fn3_f7_b = RegionLoad u8x1 0 %i
+    RegionStore u8x1 10 %i $fn3_f7_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %len
+
+# Func 8: nep::main() -> exit code
+$fn_main = Func nep::main
+local %argc = 0
+local %alen = 1
+local %idx = 2
+local %db_len = 3
+local %ipv4 = 4
+local %port = 5
+local %packed = 6
+local %rc = 7
+local %i = 8
+
+RegionNew u8x1 0 CLI_ARG_CAP
+Call nep_repo::init()
+
+%argc = SysArgc
+$fn4_f8_noargs = CmpLt %argc 1
+If $fn4_f8_noargs
+  Call 4(1, TXT_USAGE.off, TXT_USAGE.len)
+  SysExit 0
+End
+
+%alen = SysArgv 0 0 0 4000
+$fn4_f8_abad = CmpLt %alen 1
+If $fn4_f8_abad
+  Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+  SysExit 2
+End
+
+# Check --help / -h
+$fn4_f8_h1 = Call 5(%alen, ARG_HELP.off, ARG_HELP.len)
+$fn4_f8_h2 = Call 5(%alen, ARG_H.off, ARG_H.len)
+$fn4_t_2 = CmpEq $fn4_f8_h1 1
+$fn4_t_3 = CmpEq $fn4_f8_h2 1
+$fn4_f8_ish = MaskOr $fn4_t_2 $fn4_t_3
+If $fn4_f8_ish
+  Call 4(1, TXT_USAGE.off, TXT_USAGE.len)
+  SysExit 0
+End
+
+# Check --version / -V
+$fn4_f8_v1 = Call 5(%alen, ARG_VERSION.off, ARG_VERSION.len)
+$fn4_f8_v2 = Call 5(%alen, ARG_V.off, ARG_V.len)
+$fn4_t_4 = CmpEq $fn4_f8_v1 1
+$fn4_t_5 = CmpEq $fn4_f8_v2 1
+$fn4_f8_isv = MaskOr $fn4_t_4 $fn4_t_5
+If $fn4_f8_isv
+  Call 4(1, TXT_VERSION.off, TXT_VERSION.len)
+  SysExit 0
+End
+
+# Must be `serve`
+$fn4_f8_is_srv = Call 5(%alen, ARG_SERVE.off, ARG_SERVE.len)
+$fn4_t_6 = CmpEq $fn4_f8_is_srv 1
+$fn4_f8_not_srv = MaskNot $fn4_t_6
+If $fn4_f8_not_srv
+  Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+  SysExit 2
+End
+
+# Defaults: --db ./nep.db --listen 127.0.0.1:8080
+%ipv4 = DEFAULT_IPV4
+%port = DEFAULT_PORT
+%db_len = DEFAULT_DB.len
+%i = 0
+Block
+  Loop
+    $fn4_f8_lt = CmpLt %i DEFAULT_DB.len
+    $fn4_f8_done = MaskNot $fn4_f8_lt
+    BrIf $fn4_f8_done 1
+    $fn4_f8_sp = Add DEFAULT_DB.off %i
+    $fn4_f8_b = ConstDataLoad u8x1 0 $fn4_f8_sp
+    RegionStore u8x1 10 %i $fn4_f8_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Parse flags
+%idx = 1
+Block
+  Loop
+    $fn4_f8_lt_2 = CmpLt %idx %argc
+    $fn4_f8_done_2 = MaskNot $fn4_f8_lt_2
+    BrIf $fn4_f8_done_2 1
+    %alen = SysArgv %idx 0 0 4000
+    $fn4_f8_lb = CmpLt %alen 1
+    If $fn4_f8_lb
+      Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+      SysExit 2
+    End
+
+    $fn4_f8_ih = Call 5(%alen, ARG_HELP.off, ARG_HELP.len)
+    $fn4_f8_ih2 = Call 5(%alen, ARG_H.off, ARG_H.len)
+    $fn4_t_7 = CmpEq $fn4_f8_ih 1
+    $fn4_t_8 = CmpEq $fn4_f8_ih2 1
+    $fn4_f8_want_h = MaskOr $fn4_t_7 $fn4_t_8
+    If $fn4_f8_want_h
+      Call 4(1, TXT_USAGE.off, TXT_USAGE.len)
+      SysExit 0
+    End
+
+    $fn4_f8_idb = Call 5(%alen, ARG_DB.off, ARG_DB.len)
+    $fn4_f8_eq_db = CmpEq $fn4_f8_idb 1
+    If $fn4_f8_eq_db
+      %idx = Add %idx 1
+      $fn4_t_9 = CmpLt %idx %argc
+      $fn4_f8_miss = MaskNot $fn4_t_9
+      If $fn4_f8_miss
+        Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+        SysExit 2
+      End
+      %alen = SysArgv %idx 0 0 4000
+      $fn4_f8_dbbad = CmpLt %alen 1
+      If $fn4_f8_dbbad
+        Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+        SysExit 2
+      End
+      %db_len = Call 7(%alen)
+      %idx = Add %idx 1
+    Else
+      $fn4_f8_ilis = Call 5(%alen, ARG_LISTEN.off, ARG_LISTEN.len)
+      $fn4_f8_eq_lis = CmpEq $fn4_f8_ilis 1
+      If $fn4_f8_eq_lis
+        %idx = Add %idx 1
+        $fn4_t_10 = CmpLt %idx %argc
+        $fn4_f8_miss2 = MaskNot $fn4_t_10
+        If $fn4_f8_miss2
+          Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+          SysExit 2
+        End
+        %alen = SysArgv %idx 0 0 4000
+        $fn4_f8_lbad = CmpLt %alen 1
+        If $fn4_f8_lbad
+          Call 4(2, ERR_LISTEN.off, ERR_LISTEN.len)
+          SysExit 2
+        End
+        %packed = Call 6(%alen)
+        $fn4_f8_pbad = CmpLt %packed 0
+        If $fn4_f8_pbad
+          Call 4(2, ERR_LISTEN.off, ERR_LISTEN.len)
+          SysExit 2
+        End
+        %port = BitAnd %packed 65535
+        %ipv4 = ShrU %packed 16
+        %idx = Add %idx 1
+      Else
+        Call 4(2, ERR_ARGS.off, ERR_ARGS.len)
+        SysExit 2
+      End
+    End
+    Br 0
+  End
+End
+
+# Open and initialize SQLite database
+%rc = Call nep_repo::open_db(%db_len)
+$fn4_f8_dbok = CmpEq %rc 0
+$fn4_f8_dbfail = MaskNot $fn4_f8_dbok
+If $fn4_f8_dbfail
+  Call 4(2, ERR_DB.off, ERR_DB.len)
+  SysExit 1
+End
+
+# Run epoll server loop
+%rc = Call nep_server::serve(%ipv4, %port)
+Call nep_repo::close_db()
+$fn4_f8_srvbad = CmpLt %rc 0
+If $fn4_f8_srvbad
+  Call 4(2, ERR_BIND.off, ERR_BIND.len)
+  SysExit 1
+End
+End 0
+output $fn_main

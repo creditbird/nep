@@ -1,0 +1,513 @@
+# NEP Core Module: Hybrid RRF (k=60) + Hebbian Boost + EMA Feedback + Tiered Decay Scorer (CAP_NONE)
+# Regions (3 exported):
+#   0: nep.rrf_ids    (i64:plain, 65536, stride 8 per candidate)
+#   1: nep.rrf_scores (f64:plain, 65536, stride 4 per candidate)
+#   2: nep.top_k      (i64:plain, 1024, winning candidate indices in deterministic rank order)
+cap NONE
+default fg=1 pol=simd
+
+export region nep.rrf_ids 0
+export region nep.rrf_scores 1
+export region nep.top_k 2
+
+export func nep_scorer::init 0
+export func nep_scorer::assign_vec_ranks 1
+export func nep_scorer::compute_and_rank 2
+
+const IDS_CAP = 65536
+const SCORES_CAP = 65536
+const TOPK_CAP = 1024
+const MAX_CANDS = 8192
+
+proof 1 rule=loop_bound target=0 lo=0 hi=8192 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=1024 witness=0
+proof 3 rule=region_decl target=0 lo=0 hi=65536 witness=i64:plain
+proof 4 rule=region_decl target=1 lo=0 hi=65536 witness=f64:plain
+proof 5 rule=region_decl target=2 lo=0 hi=1024 witness=i64:plain
+proof 6 rule=func_sig target=nep_scorer::init lo=0 hi=0 witness=i64
+proof 7 rule=func_sig target=nep_scorer::assign_vec_ranks lo=1 hi=i64 witness=i64
+proof 8 rule=func_sig target=nep_scorer::compute_and_rank lo=3 hi=i64,i64,i64 witness=i64
+
+func_region_effect func=nep_scorer::init slots=0,1,2 pre=owned post=owned
+func_region_effect func=nep_scorer::assign_vec_ranks slots=0,1 pre=owned post=owned
+func_region_effect func=nep_scorer::compute_and_rank slots=0,1,2 pre=owned post=owned
+
+# Func 0: nep_scorer::init() -> 0
+Func nep_scorer::init
+RegionNew i64x1 0 IDS_CAP
+RegionNew f64x1 1 SCORES_CAP
+RegionNew i64x1 2 TOPK_CAP
+Return 0
+End
+
+# Func 1: nep_scorer::assign_vec_ranks(num_cands: i64) -> ranked_count | -1
+# Assigns 1-based vec_rank ordered by (desc cosine_sim, asc memory_id) for all
+# candidates with cosine_sim > 0.0001 (max_cosine_distance = 0.9999); else 0.
+Func nep_scorer::assign_vec_ranks
+local %num_cands = 0
+local %ilen = 1
+local %slen = 2
+local %i = 3
+local %j = 4
+local %ranked = 5
+local %better = 6
+local %cos_i = 7
+local %id_i = 8
+
+$f1_z = CmpEq %num_cands 0
+If $f1_z
+  Return 0
+End
+
+%ilen = RegionLen 0
+%slen = RegionLen 1
+
+$f1_n0 = CmpLt %num_cands 0
+$f1_n1 = CmpGt %num_cands MAX_CANDS
+$f1_nb = MaskOr $f1_n0 $f1_n1
+If $f1_nb
+  Return -1
+End
+
+$f1_need_i = Mul %num_cands 8
+$f1_need_s = Mul %num_cands 4
+$f1_ov_i = CmpGt $f1_need_i %ilen
+$f1_ov_s = CmpGt $f1_need_s %slen
+$f1_ov = MaskOr $f1_ov_i $f1_ov_s
+If $f1_ov
+  Return -1
+End
+
+$f1_thr = ConstF64 const=0.0001
+%ranked = 0
+%i = 0
+
+Block
+  Loop proof=1
+    $f1_lti = CmpLt %i %num_cands
+    $f1_dni = MaskNot $f1_lti
+    BrIf $f1_dni 1
+
+    $f1_si = Mul %i 4
+    $f1_ci = RegionLoad f64x1 1 $f1_si
+    %cos_i = $f1_ci
+    $f1_ii = Mul %i 8
+    $f1_id = RegionLoad i64x1 0 $f1_ii
+    %id_i = $f1_id
+    $f1_vr_off = Add $f1_ii 5
+
+    # Cutoff: cosine_sim > 0.0001 (NaN fails CmpGt and gets vec_rank = 0)
+    $f1_pass = CmpGt %cos_i $f1_thr
+    If $f1_pass
+      %better = 0
+      %j = 0
+      Block
+        Loop proof=1
+          $f1_ltj = CmpLt %j %num_cands
+          $f1_dnj = MaskNot $f1_ltj
+          BrIf $f1_dnj 1
+
+          $f1_same = CmpEq %j %i
+          $f1_diff = MaskNot $f1_same
+          If $f1_diff
+            $f1_sj = Mul %j 4
+            $f1_cj = RegionLoad f64x1 1 $f1_sj
+            $f1_pj = CmpGt $f1_cj $f1_thr
+            If $f1_pj
+              $f1_gt = CmpGt $f1_cj %cos_i
+              If $f1_gt
+                %better = Add %better 1
+              Else
+                $f1_eq = CmpEq $f1_cj %cos_i
+                If $f1_eq
+                  $f1_ij = Mul %j 8
+                  $f1_idj = RegionLoad i64x1 0 $f1_ij
+                  $f1_id_lt = CmpLt $f1_idj %id_i
+                  $f1_id_eq = CmpEq $f1_idj %id_i
+                  $f1_j_lt = CmpLt %j %i
+                  $f1_tie2 = MaskAnd $f1_id_eq $f1_j_lt
+                  $f1_pre = MaskOr $f1_id_lt $f1_tie2
+                  If $f1_pre
+                    %better = Add %better 1
+                  End
+                End
+              End
+            End
+          End
+
+          %j = Add %j 1
+          Br 0
+        End
+      End
+      $f1_rank = Add %better 1
+      RegionStore i64x1 0 $f1_vr_off $f1_rank
+      %ranked = Add %ranked 1
+    Else
+      RegionStore i64x1 0 $f1_vr_off 0
+    End
+
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+Return %ranked
+End
+
+# Func 2: nep_scorer::compute_and_rank(num_cands, now_sec, top_k_limit) -> written_top_k | -1
+# Formula: RRF(k=60) * (1 + 0.15*ln(1+access_count)) * (0.5 + clamp(fb,0,1)) * exp(-lambda*delta_days)
+# Tier lambdas: 0(core)=0.0, 1(pref)=0.005, 2(ep)=0.02, 3(work)=0.15.
+# Excludes RRF == 0. Emits candidate indices to nep.top_k sorted by:
+#   (desc final_score, desc bm25_score, asc memory_id, asc cand_idx).
+$fn_car = Func nep_scorer::compute_and_rank
+local %num_cands = 0
+local %now_sec = 1
+local %top_k_limit = 2
+local %ilen = 3
+local %slen = 4
+local %klen = 5
+local %i = 6
+local %k = 7
+local %rrf = 8
+local %fb = 9
+local %lam = 10
+local %decay = 11
+local %has_prev = 12
+local %prev_f = 13
+local %prev_b = 14
+local %prev_id = 15
+local %prev_idx = 16
+local %has_best = 17
+local %best_f = 18
+local %best_b = 19
+local %best_id = 20
+local %best_idx = 21
+local %cur_b = 22
+local %is_elig = 23
+local %is_better = 24
+
+$f2_z = CmpEq %num_cands 0
+If $f2_z
+  Return 0
+End
+
+%ilen = RegionLen 0
+%slen = RegionLen 1
+%klen = RegionLen 2
+
+$f2_n0 = CmpLt %num_cands 0
+$f2_n1 = CmpGt %num_cands MAX_CANDS
+$f2_n2 = CmpLt %top_k_limit 0
+$f2_nb0 = MaskOr $f2_n0 $f2_n1
+$f2_nb = MaskOr $f2_nb0 $f2_n2
+If $f2_nb
+  Return -1
+End
+
+$f2_need_i = Mul %num_cands 8
+$f2_need_s = Mul %num_cands 4
+$f2_ov_i = CmpGt $f2_need_i %ilen
+$f2_ov_s = CmpGt $f2_need_s %slen
+$f2_ov = MaskOr $f2_ov_i $f2_ov_s
+If $f2_ov
+  Return -1
+End
+
+$f2_c0 = ConstF64 const=0.0
+$f2_c1 = ConstF64 const=1.0
+$f2_c05 = ConstF64 const=0.5
+$f2_c60 = ConstF64 const=60.0
+$f2_c015 = ConstF64 const=0.15
+$f2_c86400 = ConstF64 const=86400.0
+$f2_l1 = ConstF64 const=0.005
+$f2_l2 = ConstF64 const=0.02
+$f2_l3 = ConstF64 const=0.15
+
+# Phase 1: Compute final_score for all candidates
+%i = 0
+Block
+  Loop proof=1
+    $f2_lti = CmpLt %i %num_cands
+    $f2_dni = MaskNot $f2_lti
+    BrIf $f2_dni 1
+
+    $f2_ib = Mul %i 8
+    $f2_sb = Mul %i 4
+    $f2_o_tier = Add $f2_ib 1
+    $f2_o_ac = Add $f2_ib 2
+    $f2_o_la = Add $f2_ib 3
+    $f2_o_fr = Add $f2_ib 4
+    $f2_o_vr = Add $f2_ib 5
+    $f2_o_fb = Add $f2_sb 2
+    $f2_o_fin = Add $f2_sb 3
+
+    $f2_fr = RegionLoad i64x1 0 $f2_o_fr
+    $f2_vr = RegionLoad i64x1 0 $f2_o_vr
+
+    %rrf = $f2_c0
+    $f2_has_fr = CmpGt $f2_fr 0
+    If $f2_has_fr
+      $f2_fr_f = Cast f64x1 $f2_fr
+      $f2_d1 = Add f64x1 $f2_c60 $f2_fr_f
+      $f2_r1 = Div f64x1 $f2_c1 $f2_d1
+      $f2_rrf1 = Add f64x1 %rrf $f2_r1
+      %rrf = $f2_rrf1
+    End
+    $f2_has_vr = CmpGt $f2_vr 0
+    If $f2_has_vr
+      $f2_vr_f = Cast f64x1 $f2_vr
+      $f2_d2 = Add f64x1 $f2_c60 $f2_vr_f
+      $f2_r2 = Div f64x1 $f2_c1 $f2_d2
+      $f2_rrf2 = Add f64x1 %rrf $f2_r2
+      %rrf = $f2_rrf2
+    End
+
+    $f2_rrf_pos = CmpGt %rrf $f2_c0
+    If $f2_rrf_pos
+      # Hebbian boost: 1.0 + 0.15 * ln(1 + max(access_count, 0))
+      $f2_ac = RegionLoad i64x1 0 $f2_o_ac
+      $f2_ac_neg = CmpLt $f2_ac 0
+      If $f2_ac_neg
+        $f2_ac_p1 = ConstF64 const=1.0
+        $f2_ln_z = Ln f64x1 $f2_ac_p1
+        $f2_hb_z = Fma f64x1 $f2_c015 $f2_ln_z $f2_c1
+        %fb = $f2_hb_z
+      Else
+        $f2_ac1 = Add $f2_ac 1
+        $f2_ac1_f = Cast f64x1 $f2_ac1
+        $f2_ln = Ln f64x1 $f2_ac1_f
+        $f2_hb = Fma f64x1 $f2_c015 $f2_ln $f2_c1
+        %fb = $f2_hb
+      End
+
+      # EMA feedback multiplier: 0.5 + clamp(feedback_weight, 0.0, 1.0)
+      $f2_fb_raw = RegionLoad f64x1 1 $f2_o_fb
+      $f2_fb_ok = CmpEq $f2_fb_raw $f2_fb_raw
+      If $f2_fb_ok
+        $f2_fb_lo = Max f64x1 $f2_fb_raw $f2_c0
+        $f2_fb_cl = Min f64x1 $f2_fb_lo $f2_c1
+        $f2_fb_m = Add f64x1 $f2_c05 $f2_fb_cl
+        $f2_p1 = Mul f64x1 %rrf %fb
+        $f2_p2 = Mul f64x1 $f2_p1 $f2_fb_m
+        %rrf = $f2_p2
+      Else
+        $f2_p1b = Mul f64x1 %rrf %fb
+        $f2_p2b = Mul f64x1 $f2_p1b $f2_c1
+        %rrf = $f2_p2b
+      End
+
+      # Tiered exponential decay: exp(-lambda * max(now - last_accessed, 0) / 86400.0)
+      $f2_tier = RegionLoad i64x1 0 $f2_o_tier
+      $f2_t0 = CmpEq $f2_tier 0
+      If $f2_t0
+        %decay = $f2_c1
+      Else
+        %lam = $f2_l2
+        $f2_t1 = CmpEq $f2_tier 1
+        If $f2_t1
+          %lam = $f2_l1
+        Else
+          $f2_t3 = CmpEq $f2_tier 3
+          If $f2_t3
+            %lam = $f2_l3
+          End
+        End
+        $f2_la = RegionLoad i64x1 0 $f2_o_la
+        $f2_dt_s = Sub %now_sec $f2_la
+        $f2_dt_pos = CmpGt $f2_dt_s 0
+        If $f2_dt_pos
+          $f2_dt_f = Cast f64x1 $f2_dt_s
+          $f2_days = Div f64x1 $f2_dt_f $f2_c86400
+          $f2_arg_p = Mul f64x1 %lam $f2_days
+          $f2_arg = Sub f64x1 $f2_c0 $f2_arg_p
+          $f2_ex = Exp f64x1 $f2_arg
+          %decay = $f2_ex
+        Else
+          %decay = $f2_c1
+        End
+      End
+
+      $f2_fin_raw = Mul f64x1 %rrf %decay
+      $f2_fin = AssertContract f64x1 $f2_fin_raw
+      RegionStore f64x1 1 $f2_o_fin $f2_fin
+    Else
+      RegionStore f64x1 1 $f2_o_fin $f2_c0
+    End
+
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Clamp top_k_limit to RegionLen(top_k) and num_cands
+$f2_kl_gt = CmpGt %top_k_limit %klen
+If $f2_kl_gt
+  %top_k_limit = %klen
+End
+$f2_kl_gt2 = CmpGt %top_k_limit %num_cands
+If $f2_kl_gt2
+  %top_k_limit = %num_cands
+End
+$f2_kl_z = CmpEq %top_k_limit 0
+If $f2_kl_z
+  Return 0
+End
+
+# Phase 2: Deterministic Top-K selection by (desc final_score, desc bm25_score, asc memory_id, asc idx)
+%has_prev = 0
+%prev_f = $f2_c0
+%prev_b = $f2_c0
+%prev_id = 0
+%prev_idx = 0
+%k = 0
+
+Block
+  Loop proof=2
+    $f2_ltk = CmpLt %k %top_k_limit
+    $f2_dnk = MaskNot $f2_ltk
+    BrIf $f2_dnk 1
+
+    %has_best = 0
+    %best_f = $f2_c0
+    %best_b = $f2_c0
+    %best_id = 0
+    %best_idx = 0
+    %i = 0
+
+    Block
+      Loop proof=1
+        $f2_lt2 = CmpLt %i %num_cands
+        $f2_dn2 = MaskNot $f2_lt2
+        BrIf $f2_dn2 1
+
+        $f2_ib2 = Mul %i 8
+        $f2_sb2 = Mul %i 4
+        $f2_o_fr2 = Add $f2_ib2 4
+        $f2_o_vr2 = Add $f2_ib2 5
+        $f2_fr2 = RegionLoad i64x1 0 $f2_o_fr2
+        $f2_vr2 = RegionLoad i64x1 0 $f2_o_vr2
+        $f2_ok_fr = CmpGt $f2_fr2 0
+        $f2_ok_vr = CmpGt $f2_vr2 0
+        $f2_has_rrf = MaskOr $f2_ok_fr $f2_ok_vr
+
+        If $f2_has_rrf
+          $f2_o_cf = Add $f2_sb2 3
+          $f2_o_cb = Add $f2_sb2 1
+          $f2_cf = RegionLoad f64x1 1 $f2_o_cf
+          $f2_cb_raw = RegionLoad f64x1 1 $f2_o_cb
+          $f2_cb_ok = CmpEq $f2_cb_raw $f2_cb_raw
+          If $f2_cb_ok
+            %cur_b = $f2_cb_raw
+          Else
+            %cur_b = $f2_c0
+          End
+          $f2_cid = RegionLoad i64x1 0 $f2_ib2
+
+          # Check eligibility strictly after previous emitted tuple
+          %is_elig = 1
+          $f2_hp = CmpEq %has_prev 1
+          If $f2_hp
+            %is_elig = 0
+            $f2_fl = CmpLt $f2_cf %prev_f
+            If $f2_fl
+              %is_elig = 1
+            Else
+              $f2_fe = CmpEq $f2_cf %prev_f
+              If $f2_fe
+                $f2_bl = CmpLt %cur_b %prev_b
+                If $f2_bl
+                  %is_elig = 1
+                Else
+                  $f2_be = CmpEq %cur_b %prev_b
+                  If $f2_be
+                    $f2_ig = CmpGt $f2_cid %prev_id
+                    If $f2_ig
+                      %is_elig = 1
+                    Else
+                      $f2_ie = CmpEq $f2_cid %prev_id
+                      $f2_xg = CmpGt %i %prev_idx
+                      $f2_ix = MaskAnd $f2_ie $f2_xg
+                      If $f2_ix
+                        %is_elig = 1
+                      End
+                    End
+                  End
+                End
+              End
+            End
+          End
+
+          $f2_el = CmpEq %is_elig 1
+          If $f2_el
+            $f2_hbz = CmpEq %has_best 0
+            If $f2_hbz
+              %has_best = 1
+              %best_f = $f2_cf
+              %best_b = %cur_b
+              %best_id = $f2_cid
+              %best_idx = %i
+            Else
+              %is_better = 0
+              $f2_fg = CmpGt $f2_cf %best_f
+              If $f2_fg
+                %is_better = 1
+              Else
+                $f2_fe2 = CmpEq $f2_cf %best_f
+                If $f2_fe2
+                  $f2_bg = CmpGt %cur_b %best_b
+                  If $f2_bg
+                    %is_better = 1
+                  Else
+                    $f2_be2 = CmpEq %cur_b %best_b
+                    If $f2_be2
+                      $f2_il = CmpLt $f2_cid %best_id
+                      If $f2_il
+                        %is_better = 1
+                      Else
+                        $f2_ie2 = CmpEq $f2_cid %best_id
+                        $f2_xl = CmpLt %i %best_idx
+                        $f2_ix2 = MaskAnd $f2_ie2 $f2_xl
+                        If $f2_ix2
+                          %is_better = 1
+                        End
+                      End
+                    End
+                  End
+                End
+              End
+              $f2_bt = CmpEq %is_better 1
+              If $f2_bt
+                %best_f = $f2_cf
+                %best_b = %cur_b
+                %best_id = $f2_cid
+                %best_idx = %i
+              End
+            End
+          End
+        End
+
+        %i = Add %i 1
+        Br 0
+      End
+    End
+
+    $f2_nob = CmpEq %has_best 0
+    If $f2_nob
+      Br 2
+    End
+
+    RegionStore i64x1 2 %k %best_idx
+    %has_prev = 1
+    %prev_f = %best_f
+    %prev_b = %best_b
+    %prev_id = %best_id
+    %prev_idx = %best_idx
+    %k = Add %k 1
+    Br 0
+  End
+End
+
+Return %k
+End
+
+output $fn_car
