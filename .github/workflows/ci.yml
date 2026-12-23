@@ -137,3 +137,23 @@ jobs:
 
       - name: End-to-end integration tests
         run: ./scripts/build.sh e2e
+
+      - name: Cross-compile nepd (4 targets, format check)
+        run: ./scripts/build.sh cross
+
+      - name: Shared library (C-ABI) and harness
+        run: ./scripts/build.sh shared
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nep-release-artifacts
+          path: |
+            build/nepd-x86_64
+            build/nepd-aarch64
+            build/nepd-aarch64-macos
+            build/nepd-x86_64-windows.exe
+            build/libnep_core.so
+            build/nep_core.h
+          if-no-files-found: error
+          retention-days: 7

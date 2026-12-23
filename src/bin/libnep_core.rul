@@ -1,0 +1,421 @@
+# NEP C-ABI shared library entry module (CAP_NONE, RLFX v1 / Section 5d)
+#
+# Exposes the deterministic core algorithms as zero-copy C-ABI functions:
+#   libnep_core.so / .dylib / .dll + nep_core.h
+#
+# Link (core modules only; no server, SQLite, TLS or HTTP code):
+#   rul link --shared src/core/{vietnamese,router,guardrails,scorer,vector_simd}.rul \
+#       src/bin/libnep_core.rul -o build/libnep_core.rl
+#   rul build --shared --header build/nep_core.h -o build/libnep_core.so build/libnep_core.rl
+#
+# Calling convention (generated header):
+#   rul_abi_result_t fn(const rul_slice_t *ro, rul_slice_mut_t *mut, ..., int64_t scalar, ...)
+#   status  0      = OK, `bits` holds the i64 / IEEE-754 f64 return value
+#   status -1..-4  = fail-closed slice validation (NULL descriptor, NULL ptr with len > 0,
+#                    length above the region cap, overlapping buffers)
+#   status 70..76  = fail-closed Rul trap isolated at the export landing pad
+#                    (invalid UTF-8 input traps with status 70)
+#   Domain errors that are not traps are returned as negative `bits` (see below).
+#
+# Exported C symbols (all caller buffers are bound directly to the core regions, no copies):
+#   nep_normalize_vi(in: ro bytes, out: mut bytes)                        -> written_len | -2 (out too small)
+#   nep_route_query(raw: ro bytes, scratch: mut bytes)                    -> 0 hybrid | 1 exact | 2 temporal | -2
+#   nep_check_pii(text: ro bytes)                                         -> bitmask 1=API key 2=card 4=password/OTP
+#   nep_check_luhn(text: ro bytes)                                        -> 1 | 0 | -1
+#   nep_assign_vec_ranks(ids: mut i64[], scores: mut f64[], n)            -> ranked_count | -1
+#   nep_score_final(ids, scores, top_k: mut i64[], n, now_sec, k_limit)   -> written_top_k | -1
+#   nep_cosine_blob(blob: ro bytes, query: mut f64[], cand: mut f64[], dim) -> cosine (f64) | -2.0
+#   nep_ema_update(w_old: f64, r_norm: f64, is_explicit: i64)             -> f64 in [0,1]
+#   nep_check_valid_window(valid_from: i64, valid_until: i64)             -> 1 | 0
+#
+# Core functions are Owned-typestate; read-only caller buffers are leased by the ABI, so each
+# wrapper ends the lease around the call (reads only) and restores it before returning.
+cap NONE
+default fg=1 pol=simd
+
+import region nep.scratch_a 0
+import region nep.scratch_b 1
+import region nep.rrf_ids 2
+import region nep.rrf_scores 3
+import region nep.top_k 4
+import region nep.vec_query 5
+import region nep.vec_cand 6
+
+import func nep_vn::normalize 0
+import func nep_router::classify 1
+import func nep_guard::scan_pii 2
+import func nep_guard::check_luhn 3
+import func nep_scorer::assign_vec_ranks 4
+import func nep_scorer::compute_and_rank 5
+import func nep_scorer::ema_update 6
+import func nep_scorer::check_valid_window 7
+import func nep_vec::l2_normalize_query 8
+import func nep_vec::cosine_blob 9
+
+export func nep_core::utf8_valid 10
+export func nep_core::normalize_vi 11
+export func nep_core::route_query 12
+export func nep_core::check_pii 13
+export func nep_core::check_luhn 14
+export func nep_core::assign_vec_ranks 15
+export func nep_core::score_final 16
+export func nep_core::cosine_blob 17
+export func nep_core::ema_update 18
+export func nep_core::check_valid_window 19
+
+c_export 0 func=nep_core::normalize_vi sym="nep_normalize_vi" params=buf_ro(0),buf_mut(1) ret=i64
+c_export 1 func=nep_core::route_query sym="nep_route_query" params=buf_ro(0),buf_mut(1) ret=i64
+c_export 2 func=nep_core::check_pii sym="nep_check_pii" params=buf_ro(0) ret=i64
+c_export 3 func=nep_core::check_luhn sym="nep_check_luhn" params=buf_ro(0) ret=i64
+c_export 4 func=nep_core::assign_vec_ranks sym="nep_assign_vec_ranks" params=buf_mut(2),buf_mut(3),i64 ret=i64
+c_export 5 func=nep_core::score_final sym="nep_score_final" params=buf_mut(2),buf_mut(3),buf_mut(4),i64,i64,i64 ret=i64
+c_export 6 func=nep_core::cosine_blob sym="nep_cosine_blob" params=buf_ro(0),buf_mut(5),buf_mut(6),i64 ret=f64
+c_export 7 func=nep_core::ema_update sym="nep_ema_update" params=f64,f64,i64 ret=f64
+c_export 8 func=nep_core::check_valid_window sym="nep_check_valid_window" params=i64,i64 ret=i64
+
+# Strict UTF-8 scan bound: <= 1025 outer x 1024 inner iterations covers the 1 MiB region cap.
+proof 1 rule=loop_bound target=0 lo=0 hi=1025 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=1024 witness=0
+
+proof 3 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
+proof 4 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain
+proof 5 rule=region_decl target=2 lo=0 hi=65536 witness=i64:plain
+proof 6 rule=region_decl target=3 lo=0 hi=65536 witness=f64:plain
+proof 7 rule=region_decl target=4 lo=0 hi=1024 witness=i64:plain
+proof 8 rule=region_decl target=5 lo=0 hi=4096 witness=f64:plain
+proof 9 rule=region_decl target=6 lo=0 hi=262144 witness=f64:plain
+
+proof 10 rule=func_sig target=nep_vn::normalize lo=3 hi=i64,i64,i64 witness=i64
+proof 11 rule=func_sig target=nep_router::classify lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 12 rule=func_sig target=nep_guard::scan_pii lo=2 hi=i64,i64 witness=i64
+proof 13 rule=func_sig target=nep_guard::check_luhn lo=2 hi=i64,i64 witness=i64
+proof 14 rule=func_sig target=nep_scorer::assign_vec_ranks lo=1 hi=i64 witness=i64
+proof 15 rule=func_sig target=nep_scorer::compute_and_rank lo=3 hi=i64,i64,i64 witness=i64
+proof 16 rule=func_sig target=nep_scorer::ema_update lo=3 hi=f64,f64,i64 witness=f64
+proof 17 rule=func_sig target=nep_scorer::check_valid_window lo=2 hi=i64,i64 witness=i64
+proof 18 rule=func_sig target=nep_vec::l2_normalize_query lo=1 hi=i64 witness=i64
+proof 19 rule=func_sig target=nep_vec::cosine_blob lo=3 hi=i64,i64,i64 witness=f64
+
+proof 20 rule=func_sig target=nep_core::utf8_valid lo=0 hi=0 witness=i64
+proof 21 rule=func_sig target=nep_core::normalize_vi lo=0 hi=0 witness=i64
+proof 22 rule=func_sig target=nep_core::route_query lo=0 hi=0 witness=i64
+proof 23 rule=func_sig target=nep_core::check_pii lo=0 hi=0 witness=i64
+proof 24 rule=func_sig target=nep_core::check_luhn lo=0 hi=0 witness=i64
+proof 25 rule=func_sig target=nep_core::assign_vec_ranks lo=1 hi=i64 witness=i64
+proof 26 rule=func_sig target=nep_core::score_final lo=3 hi=i64,i64,i64 witness=i64
+proof 27 rule=func_sig target=nep_core::cosine_blob lo=1 hi=i64 witness=f64
+proof 28 rule=func_sig target=nep_core::ema_update lo=3 hi=f64,f64,i64 witness=f64
+proof 29 rule=func_sig target=nep_core::check_valid_window lo=2 hi=i64,i64 witness=i64
+
+func_region_effect func=nep_vn::normalize slots=0,1 pre=owned post=owned
+func_region_effect func=nep_router::classify slots=0,1 pre=owned post=owned
+func_region_effect func=nep_guard::scan_pii slots=0 pre=owned post=owned
+func_region_effect func=nep_guard::check_luhn slots=0 pre=owned post=owned
+func_region_effect func=nep_scorer::assign_vec_ranks slots=2,3 pre=owned post=owned
+func_region_effect func=nep_scorer::compute_and_rank slots=2,3,4 pre=owned post=owned
+func_region_effect func=nep_scorer::ema_update slot=none pre=owned post=owned
+func_region_effect func=nep_scorer::check_valid_window slot=none pre=owned post=owned
+func_region_effect func=nep_vec::l2_normalize_query slots=5 pre=owned post=owned
+func_region_effect func=nep_vec::cosine_blob slots=0,5,6 pre=owned post=owned
+
+func_region_effect func=nep_core::utf8_valid slot=0 pre=leased post=leased
+func_region_effect func=nep_core::normalize_vi slot=0 pre=leased post=leased
+func_region_effect func=nep_core::normalize_vi slot=1 pre=owned post=owned
+func_region_effect func=nep_core::route_query slot=0 pre=leased post=leased
+func_region_effect func=nep_core::route_query slot=1 pre=owned post=owned
+func_region_effect func=nep_core::check_pii slot=0 pre=leased post=leased
+func_region_effect func=nep_core::check_luhn slot=0 pre=leased post=leased
+func_region_effect func=nep_core::assign_vec_ranks slots=2,3 pre=owned post=owned
+func_region_effect func=nep_core::score_final slots=2,3,4 pre=owned post=owned
+func_region_effect func=nep_core::cosine_blob slot=0 pre=leased post=leased
+func_region_effect func=nep_core::cosine_blob slots=5,6 pre=owned post=owned
+func_region_effect func=nep_core::ema_update slot=none pre=owned post=owned
+func_region_effect func=nep_core::check_valid_window slot=none pre=owned post=owned
+
+# nep_core::utf8_valid() -> 1 if region 0 is strictly valid UTF-8 (RFC 3629: no overlongs,
+# no surrogates, <= U+10FFFF, no truncated tails), else 0.
+Func nep_core::utf8_valid
+local %len = 0
+local %pos = 1
+local %outer = 2
+local %inner = 3
+local %b0 = 4
+local %b1 = 5
+local %need = 6
+local %lo = 7
+local %hi = 8
+local %k = 9
+local %cb = 10
+
+%len = RegionLen 0
+%pos = 0
+%outer = 0
+
+Block
+  Loop proof=1
+    $u_more = CmpLt %pos %len
+    $u_done = MaskNot $u_more
+    BrIf $u_done 1
+    $u_olim = CmpLt %outer 1025
+    $u_onot = MaskNot $u_olim
+    BrIf $u_onot 1
+    %inner = 0
+
+    Block
+      Loop proof=2
+        $u_imore = CmpLt %pos %len
+        $u_idone = MaskNot $u_imore
+        BrIf $u_idone 1
+        $u_ilim = CmpLt %inner 1024
+        $u_inot = MaskNot $u_ilim
+        BrIf $u_inot 1
+
+        $u_b0u = RegionLoad u8x1 0 %pos
+        %b0 = Cast $u_b0u
+        $u_ascii = CmpLt %b0 128
+        If $u_ascii
+          %pos = Add %pos 1
+        Else
+          # Lead byte classification: need = continuation count, [lo,hi] = range of 2nd byte
+          %need = 0
+          %lo = 128
+          %hi = 191
+          $u_c2 = CmpLt %b0 194
+          $u_lt224 = CmpLt %b0 224
+          $u_lt240 = CmpLt %b0 240
+          $u_lt245 = CmpLt %b0 245
+          If $u_c2
+            Return 0
+          End
+          If $u_lt224
+            %need = 1
+          Else
+            If $u_lt240
+              %need = 2
+              $u_e0 = CmpEq %b0 224
+              If $u_e0
+                %lo = 160
+              End
+              $u_ed = CmpEq %b0 237
+              If $u_ed
+                %hi = 159
+              End
+            Else
+              If $u_lt245
+                %need = 3
+                $u_f0 = CmpEq %b0 240
+                If $u_f0
+                  %lo = 144
+                End
+                $u_f4 = CmpEq %b0 244
+                If $u_f4
+                  %hi = 143
+                End
+              Else
+                Return 0
+              End
+            End
+          End
+
+          # Truncated sequence: pos + need must be a valid index
+          $u_endp = Add %pos %need
+          $u_trunc = CmpLt $u_endp %len
+          $u_ntrunc = MaskNot $u_trunc
+          If $u_ntrunc
+            Return 0
+          End
+
+          # Second byte range
+          $u_p1 = Add %pos 1
+          $u_b1u = RegionLoad u8x1 0 $u_p1
+          %b1 = Cast $u_b1u
+          $u_lo_bad = CmpLt %b1 %lo
+          $u_hi_bad = CmpGt %b1 %hi
+          $u_b1_bad = MaskOr $u_lo_bad $u_hi_bad
+          If $u_b1_bad
+            Return 0
+          End
+
+          # Remaining continuation bytes 0x80..0xBF
+          %k = 2
+          Block
+            Loop proof=1
+              $u_kmore = CmpLt %k 4
+              $u_kdone = MaskNot $u_kmore
+              BrIf $u_kdone 1
+              $u_kneed = CmpGt %k %need
+              BrIf $u_kneed 1
+              $u_kp = Add %pos %k
+              $u_cbu = RegionLoad u8x1 0 $u_kp
+              %cb = Cast $u_cbu
+              $u_cb_lo = CmpLt %cb 128
+              $u_cb_hi = CmpGt %cb 191
+              $u_cb_bad = MaskOr $u_cb_lo $u_cb_hi
+              If $u_cb_bad
+                Return 0
+              End
+              %k = Add %k 1
+              Br 0
+            End
+          End
+
+          %pos = Add %pos %need
+          %pos = Add %pos 1
+        End
+
+        %inner = Add %inner 1
+        Br 0
+      End
+    End
+
+    %outer = Add %outer 1
+    Br 0
+  End
+End
+
+$u_all = CmpLt %pos %len
+If $u_all
+  Return 0
+End
+Return 1
+End
+
+# nep_normalize_vi(in: ro bytes @0, out: mut bytes @1) -> written_len | -2 ; invalid UTF-8 traps (70)
+Func nep_core::normalize_vi
+local %n = 0
+local %r = 1
+
+$n_ok = Call nep_core::utf8_valid()
+$n_zero = ConstF64 const=0.0
+$n_nan = Div f64x1 $n_zero $n_zero
+$n_bad = CmpEq $n_ok 0
+If $n_bad
+  $n_trap = AssertContract f64x1 $n_nan
+End
+
+%n = RegionLen 0
+RegionEndLease u8x1 0
+%r = Call nep_vn::normalize(0, %n, 0)
+RegionLease u8x1 0
+Return %r
+End
+
+# nep_route_query(raw: ro bytes @0, scratch: mut bytes @1) -> 0 | 1 | 2 | -2 ; invalid UTF-8 traps (70)
+# Normalizes raw into scratch (so the caller can reuse it) and classifies the pair.
+Func nep_core::route_query
+local %n = 0
+local %w = 1
+local %r = 2
+
+$q_ok = Call nep_core::utf8_valid()
+$q_zero = ConstF64 const=0.0
+$q_nan = Div f64x1 $q_zero $q_zero
+$q_bad = CmpEq $q_ok 0
+If $q_bad
+  $q_trap = AssertContract f64x1 $q_nan
+End
+
+%n = RegionLen 0
+RegionEndLease u8x1 0
+%w = Call nep_vn::normalize(0, %n, 0)
+%r = %w
+$q_good = CmpLt %w 0
+$q_run = MaskNot $q_good
+If $q_run
+  %r = Call nep_router::classify(0, %n, 0, %w)
+End
+RegionLease u8x1 0
+Return %r
+End
+
+# nep_check_pii(text: ro bytes @0) -> bitmask (1=API key, 2=Luhn card, 4=password/OTP) | -1
+Func nep_core::check_pii
+local %n = 0
+local %r = 1
+
+%n = RegionLen 0
+RegionEndLease u8x1 0
+%r = Call nep_guard::scan_pii(0, %n)
+RegionLease u8x1 0
+Return %r
+End
+
+# nep_check_luhn(text: ro bytes @0) -> 1 | 0 | -1
+Func nep_core::check_luhn
+local %n = 0
+local %r = 1
+
+%n = RegionLen 0
+RegionEndLease u8x1 0
+%r = Call nep_guard::check_luhn(0, %n)
+RegionLease u8x1 0
+Return %r
+End
+
+# nep_assign_vec_ranks(ids: mut i64[] @2, scores: mut f64[] @3, n) -> ranked_count | -1
+Func nep_core::assign_vec_ranks
+local %n = 0
+local %r = 1
+
+%r = Call nep_scorer::assign_vec_ranks(%n)
+Return %r
+End
+
+# nep_score_final(ids @2, scores @3, top_k @4, n, now_sec, k_limit) -> written_top_k | -1
+Func nep_core::score_final
+local %n = 0
+local %now = 1
+local %lim = 2
+local %r = 3
+
+%r = Call nep_scorer::compute_and_rank(%n, %now, %lim)
+Return %r
+End
+
+# nep_cosine_blob(blob: ro bytes @0, query: mut f64[] @5, cand: mut f64[] @6, dim) -> cosine | -2.0
+# L2-normalizes the query in place first (zero-norm query -> 0.0); the blob is decoded into
+# cand scratch. Blob tags: 0x00 zero-norm, 0x01 f32 LE, 0x02 Sq8, 0x03 f64 LE.
+Func f64x1 nep_core::cosine_blob
+local %dim = 0
+local %bl = 1
+local %nr = 2
+local %res = 3
+
+$c_err = ConstF64 const=-2.0
+%res = $c_err
+%bl = RegionLen 0
+RegionEndLease u8x1 0
+%nr = Call nep_vec::l2_normalize_query(%dim)
+$c_nr_ok = CmpGt %nr 0
+If $c_nr_ok
+  %res = Call f64x1 nep_vec::cosine_blob(0, %bl, %dim)
+End
+$c_nr_zero = CmpEq %nr 0
+If $c_nr_zero
+  $c_zero = ConstF64 const=0.0
+  %res = $c_zero
+End
+RegionLease u8x1 0
+Return f64x1 %res
+End
+
+# nep_ema_update(w_old: f64, r_norm: f64, is_explicit: i64) -> f64 in [0, 1]
+Func f64x1 nep_core::ema_update
+local %w = 0
+local %r = 1
+local %e = 2
+local %o = 3
+
+%o = Call f64x1 nep_scorer::ema_update(%w, %r, %e)
+Return f64x1 %o
+End
+
+# nep_check_valid_window(valid_from: i64, valid_until: i64) -> 1 | 0
+Func nep_core::check_valid_window
+local %a = 0
+local %b = 1
+local %r = 2
+
+%r = Call nep_scorer::check_valid_window(%a, %b)
+Return %r
+End
