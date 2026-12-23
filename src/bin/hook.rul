@@ -489,7 +489,7 @@ End 0
 
 # Func 23: norm_entity(len) -> entity length written to srv.rx[OFF_ENT..] (0 if nothing usable)
 # Input is json.out[0..len]. Only the last 128 bytes are used. Bytes outside [A-Za-z0-9.-] become one
-# separator "_"; leading and trailing separators are dropped (/home/me/proj -> home_me_proj).
+# separator "_"; leading and trailing separators are dropped (/srv/me/proj -> srv_me_proj).
 Func 23
 local %len = 0
 local %i = 1
