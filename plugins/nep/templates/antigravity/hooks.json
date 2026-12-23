@@ -1,0 +1,26 @@
+{
+  "nep-memory-lifecycle": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "nepd hook session-start",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "nepd hook pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "nepd hook on-stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

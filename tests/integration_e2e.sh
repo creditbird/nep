@@ -2094,7 +2094,16 @@ def tool_payload(resp):
     res = resp["result"]
     return res.get("isError", False), json.loads(res["content"][0]["text"])
 
-TOOLS = ["memory_get_context_bundle", "memory_recall", "memory_save", "memory_record_feedback", "memory_invalidate_fact"]
+TOOLS = [
+    "memory_get_context_bundle",
+    "memory_recall",
+    "memory_save",
+    "memory_record_feedback",
+    "memory_invalidate_fact",
+    "memory_list_entities",
+    "memory_sync_canonical",
+    "memory_flush",
+]
 
 def check_suite(send, label):
     """send(obj_or_raw) -> parsed JSON-RPC response dict (or None for notifications)."""
@@ -2141,11 +2150,28 @@ def check_suite(send, label):
     # JSON-RPC level errors
     r = send({"jsonrpc": "2.0", "id": 12, "method": "no/such"})
     assert r["error"]["code"] == -32601 and r["id"] == 12, r
+    # Optional entity_id defaults cleanly; missing required query still returns tool error (400)
     r = send(tool_call(13, "memory_get_context_bundle", {}))
-    assert r["error"]["code"] == -32602, r
-    r = send(tool_call(131, "memory_recall", {"query": "x"}))
+    err, pl = tool_payload(r)
+    assert not err and pl.get("entity_id"), r
+    r = send(tool_call(130, "memory_recall", {"query": "x"}))
+    err, pl = tool_payload(r)
+    assert not err and pl.get("entity_id"), r
+    r = send(tool_call(131, "memory_recall", {}))
     err, pl = tool_payload(r)
     assert err and pl.get("status") == 400, r  # REST validation surfaces as a tool error (isError)
+    # New Wave 5B tools: memory_list_entities & memory_flush & memory_sync_canonical (unconfigured -> isError)
+    r = send(tool_call(132, "memory_list_entities", {}))
+    err, pl = tool_payload(r)
+    assert not err and pl.get("count", 0) >= 1 and any(e["entity_id"] == ent for e in pl["entities"]), pl
+    ent_row = [e for e in pl["entities"] if e["entity_id"] == ent][0]
+    assert ent_row["active_count"] == 1 and ent_row["tiers"]["preference"] == 1 and ent_row["updated_at"] > 0, ent_row
+    r = send(tool_call(133, "memory_flush", {}))
+    err, pl = tool_payload(r)
+    assert not err and pl.get("status") == "ok" and "flushed_sessions" in pl, pl
+    r = send(tool_call(134, "memory_sync_canonical", {}))
+    err, pl = tool_payload(r)
+    assert err and pl.get("error") == "canonical_dir_not_configured", r
     r = send(tool_call(14, "no_such_tool", {}))
     assert r["error"]["code"] in (-32602, -32601), r
     r = send(tool_call(15, "memory_get_context_bundle", {"entity_id": "../x"}))
@@ -3127,7 +3153,7 @@ PYEOF
 # --- /WAVE4: HOOKS ---
 
 # --- WAVE5A: CLOSED-LOOP HOOKS, MULTI-AGENT FORMATS & SQ8 FAST-SCAN ---
-echo "==> [9/10] Wave 5A: closed-loop on-stop (--server + standalone), --format agy|claude|codex, & Sq8 fast-scan recall"
+echo "==> [9/11] Wave 5A: closed-loop on-stop (--server + standalone), --format agy|claude|codex, & Sq8 fast-scan recall"
 W5A_DIR="${TMP_DIR}/wave5a"
 mkdir -p "${W5A_DIR}"
 python3 - "${NEPD_BIN}" "${DB_PATH}" "${W5A_DIR}" "${SCHEMA_SQL}" <<'PYEOF'
@@ -3672,4 +3698,721 @@ print("    PASS: PR16 http://localhost forwards over IPv4; Sq8 fast-scan is opt-
 PYEOF
 # --- /WAVE5A ---
 
-echo "==> [10/10] All NEP Waves 1–5A E2E integration, concurrency stress, security, TLS, multi-tenant LRU, MCP server, circuit breaker, Qdrant adapter, lifecycle hooks, multi-agent formats, Sq8 fast-scan, and benchmark checks PASSED!"
+
+echo "==> [10/11] Wave 5B: CLI subcommands (init/connect/status/doctor/recall/save/export/import), MCP DX (8 tools + optional entity_id + canonical sync) & install.sh"
+W5_DIR="${TMP_DIR}/wave5b"
+mkdir -p "${W5_DIR}"
+python3 - "${NEPD_BIN}" "${REPO_ROOT}" "${W5_DIR}" <<'PYEOF'
+import hashlib, http.client, http.server, json, os, shutil, socket, sqlite3, subprocess, sys, threading, time
+
+nepd, repo_root, w5 = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def run_cli(*args, env=None, check=True):
+    e = dict(os.environ)
+    for k in ("NEP_DB", "NEP_DATA_DIR", "NEP_DEFAULT_ENTITY", "NEP_CANONICAL_DIR", "NEP_LLM_URL", "NEP_EMBED_URL"):
+        e.pop(k, None)
+    e.update(env or {})
+    r = subprocess.run([nepd, *args], capture_output=True, text=True, timeout=20, env=e)
+    if check and r.returncode != 0:
+        raise AssertionError(f"CLI failed ({r.returncode}): {args}\nstdout={r.stdout}\nstderr={r.stderr}")
+    return r
+
+# 1. nepd init --db <path>
+cli_db = os.path.join(w5, "nested", "dir", "cli.db")
+r = run_cli("init", "--db", cli_db)
+init_j = json.loads(r.stdout)
+assert init_j["status"] == "ok" and init_j["db"] == cli_db and os.path.isfile(cli_db), init_j
+assert "ollama_detected" in init_j["embedder"], init_j
+print("    PASS: nepd init creates parent dir, WAL SQLite DB, and probes Ollama")
+
+# 2. nepd save (clean + tiers + session + PII rejection)
+r = run_cli("save", "proj_alpha", "We deploy services to Singapore region", "--tier", "core", "--session", "s-init", "--db", cli_db)
+s1 = json.loads(r.stdout)
+assert s1["status"] == "ok" and s1["memory_id"] >= 1 and s1["tier"] == "core" and s1["session_id"] == "s-init", s1
+
+r = run_cli("save", "proj_alpha", "User prefers compact terminal output", "--tier", "preference", "--db", cli_db)
+s2 = json.loads(r.stdout)
+assert s2["status"] == "ok" and s2["tier"] == "preference", s2
+
+r = run_cli("save", "proj_beta", "Order #ORD9981 shipped via express courier", "--tier", "episodic", "--db", cli_db)
+assert json.loads(r.stdout)["status"] == "ok"
+
+# PII must be rejected (exit non-zero, never inserted)
+r_pii = run_cli("save", "proj_alpha", "My credit card is 4111 1111 1111 1111", "--db", cli_db, check=False)
+assert r_pii.returncode != 0 and "PII" in r_pii.stderr, (r_pii.returncode, r_pii.stderr)
+con = sqlite3.connect(cli_db)
+assert con.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 3
+con.close()
+print("    PASS: nepd save (core/preference/episodic + session + PII rejection)")
+
+# 3. nepd recall (human-readable + --json + --limit)
+r_hum = run_cli("recall", "proj_alpha", "Singapore region", "--limit", "5", "--db", cli_db)
+assert "Singapore region" in r_hum.stdout and "[core]" in r_hum.stdout, r_hum.stdout
+r_js = run_cli("recall", "proj_alpha", "compact terminal", "--limit", "3", "--json", "--db", cli_db)
+rec_j = json.loads(r_js.stdout)
+assert rec_j["entity_id"] == "proj_alpha" and any("compact terminal" in h["fact_text"] for h in rec_j["hits"]), rec_j
+print("    PASS: nepd recall (human-readable and --json modes)")
+
+# 4. nepd status & nepd doctor against a live nepd serve daemon
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+srv_port = sock.getsockname()[1]
+sock.close()
+canon_dir = os.path.join(w5, "canon_docs")
+os.makedirs(canon_dir)
+with open(os.path.join(canon_dir, "release.md"), "w", encoding="utf-8") as f:
+    f.write("# Release Checklist\nAlways run integration tests before tagging.\n")
+
+srv_log = os.path.join(w5, "w5_srv.log")
+srv_env = dict(os.environ)
+srv_env["NEP_DEFAULT_ENTITY"] = "w5_default_proj"
+srv_proc = subprocess.Popen(
+    [nepd, "serve", "--db", cli_db, "--listen", f"127.0.0.1:{srv_port}", "--canonical-dir", canon_dir],
+    stdout=open(srv_log, "wb"), stderr=subprocess.STDOUT, env=srv_env,
+)
+try:
+    for _ in range(60):
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=1)
+            c.request("GET", "/health")
+            if c.getresponse().status == 200:
+                c.close()
+                break
+        except Exception:
+            time.sleep(0.05)
+
+    # MCP DX: optional entity_id -> NEP_DEFAULT_ENTITY, memory_sync_canonical, memory_list_entities, memory_flush
+    def mcp_http(rid, name, args):
+        c = http.client.HTTPConnection("127.0.0.1", srv_port, timeout=5)
+        body = json.dumps({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}}).encode()
+        c.request("POST", "/mcp", body=body, headers={"Content-Type": "application/json", "Accept": "application/json"})
+        resp = c.getresponse()
+        raw = resp.read()
+        c.close()
+        assert resp.status == 200, (resp.status, raw)
+        res = json.loads(raw)["result"]
+        return res.get("isError", False), json.loads(res["content"][0]["text"])
+
+    err, pl = mcp_http(1, "memory_save", {"facts": [{"action": "ADD", "tier": "core", "fact_text": "Default entity fact via MCP"}]})
+    assert not err and pl["entity_id"] == "w5_default_proj", pl
+    err, pl = mcp_http(2, "memory_get_context_bundle", {})
+    assert not err and pl["entity_id"] == "w5_default_proj" and "Default entity fact via MCP" in json.dumps(pl), pl
+    err, pl = mcp_http(3, "memory_recall", {"query": "Default entity fact"})
+    assert not err and pl["entity_id"] == "w5_default_proj" and len(pl["hits"]) >= 1, pl
+    err, pl = mcp_http(4, "memory_sync_canonical", {})
+    assert not err and pl["status"] == "ok" and pl["scanned"] == 1 and pl["inserted"] == 1, pl
+    err, pl = mcp_http(5, "memory_list_entities", {})
+    assert not err and pl["count"] >= 3, pl
+    by_ent = {e["entity_id"]: e for e in pl["entities"]}
+    assert by_ent["proj_alpha"]["active_count"] == 2 and by_ent["proj_alpha"]["tiers"]["core"] == 1 and by_ent["proj_alpha"]["tiers"]["preference"] == 1, by_ent
+    assert "w5_default_proj" in by_ent, by_ent
+    err, pl = mcp_http(6, "memory_flush", {})
+    assert not err and pl["status"] == "ok", pl
+    print("    PASS: MCP DX (optional entity_id=NEP_DEFAULT_ENTITY, memory_list_entities, memory_sync_canonical, memory_flush)")
+
+    # nepd status
+    r_st = run_cli("status", "--db", cli_db, "--server", f"http://127.0.0.1:{srv_port}")
+    st_j = json.loads(r_st.stdout)
+    assert st_j["db_exists"] is True and st_j["db_size_bytes"] > 0, st_j
+    assert st_j["entities"] == 3 and st_j["memories"]["active"] == 4, st_j
+    assert st_j["memories"]["core"] == 2 and st_j["memories"]["preference"] == 1 and st_j["memories"]["episodic"] == 1, st_j
+    assert st_j["canonical_docs"] == 1 and st_j["daemon"] == "ok", st_j
+    print("    PASS: nepd status (DB size, entities, tier breakdown, canonical_docs, live daemon health)")
+
+    # nepd doctor
+    r_doc = run_cli("doctor", "--db", cli_db, "--server", f"http://127.0.0.1:{srv_port}")
+    doc_j = json.loads(r_doc.stdout)
+    assert doc_j["status"] == "ok" and doc_j["checks"]["sqlite_wal"] == "ok" and doc_j["checks"]["integrity"] == "ok", doc_j
+    assert doc_j["checks"]["permissions"] == "ok" and doc_j["checks"]["libsqlite3"] == "ok" and doc_j["checks"]["daemon"] == "ok", doc_j
+    print("    PASS: nepd doctor (WAL, quick_check, permissions, libsqlite3, libssl, PATH, daemon)")
+finally:
+    srv_proc.terminate()
+    try:
+        srv_proc.wait(timeout=3)
+    except Exception:
+        srv_proc.kill()
+
+# 5. nepd connect (--dry-run + temp-HOME real write preserving unrelated JSON/TOML keys + --all)
+fake_home = os.path.join(w5, "fake_home")
+os.makedirs(os.path.join(fake_home, ".claude"), exist_ok=True)
+os.makedirs(os.path.join(fake_home, ".cursor"), exist_ok=True)
+os.makedirs(os.path.join(fake_home, ".codex"), exist_ok=True)
+os.makedirs(os.path.join(fake_home, ".gemini", "antigravity"), exist_ok=True)
+os.makedirs(os.path.join(fake_home, ".openmausbot"), exist_ok=True)
+
+claude_json = os.path.join(fake_home, ".claude.json")
+with open(claude_json, "w", encoding="utf-8") as f:
+    json.dump({"theme": "dark", "numStartups": 7, "mcpServers": {"existing_tool": {"command": "echo", "args": ["ok"]}}}, f)
+claude_settings = os.path.join(fake_home, ".claude", "settings.json")
+with open(claude_settings, "w", encoding="utf-8") as f:
+    json.dump({"model": "sonnet", "hooks": {"Notification": [{"command": "notify"}]}}, f)
+cursor_mcp = os.path.join(fake_home, ".cursor", "mcp.json")
+with open(cursor_mcp, "w", encoding="utf-8") as f:
+    json.dump({"customFlag": True, "mcpServers": {"keep_me": {"command": "foo"}}}, f)
+codex_toml = os.path.join(fake_home, ".codex", "config.toml")
+with open(codex_toml, "w", encoding="utf-8") as f:
+    f.write('model = "o4-mini"\n\n[mcp_servers.other]\ncommand = "other-mcp"\n')
+
+before_claude = open(claude_json, "r", encoding="utf-8").read()
+before_cursor = open(cursor_mcp, "r", encoding="utf-8").read()
+before_codex = open(codex_toml, "r", encoding="utf-8").read()
+
+# Dry-run MUST NOT modify any files or create skills
+r_dry = run_cli("connect", "--all", "--dry-run", "--db", cli_db, env={"HOME": fake_home})
+dry_j = json.loads(r_dry.stdout)
+assert dry_j["dry_run"] is True and len(dry_j["targets"]) == 5, dry_j
+assert open(claude_json, "r", encoding="utf-8").read() == before_claude
+assert open(cursor_mcp, "r", encoding="utf-8").read() == before_cursor
+assert open(codex_toml, "r", encoding="utf-8").read() == before_codex
+assert not os.path.exists(os.path.join(fake_home, ".claude", "skills", "nep-memory", "SKILL.md"))
+
+# Real write via --all
+r_wr = run_cli("connect", "--all", "--db", cli_db, env={"HOME": fake_home})
+wr_j = json.loads(r_wr.stdout)
+assert wr_j["dry_run"] is False and len(wr_j["targets"]) == 5, wr_j
+
+cj = json.loads(open(claude_json, "r", encoding="utf-8").read())
+assert cj["theme"] == "dark" and cj["numStartups"] == 7, cj
+assert cj["mcpServers"]["existing_tool"]["command"] == "echo", cj
+assert cj["mcpServers"]["nep"]["command"] == "nepd" and cli_db in cj["mcpServers"]["nep"]["args"], cj
+
+cs = json.loads(open(claude_settings, "r", encoding="utf-8").read())
+assert cs["model"] == "sonnet" and "Notification" in cs["hooks"], cs
+assert "SessionStart" in cs["hooks"] and "UserPromptSubmit" in cs["hooks"] and "Stop" in cs["hooks"], cs
+
+curj = json.loads(open(cursor_mcp, "r", encoding="utf-8").read())
+assert curj["customFlag"] is True and curj["mcpServers"]["keep_me"]["command"] == "foo", curj
+assert curj["mcpServers"]["nep"]["command"] == "nepd", curj
+
+ctoml = open(codex_toml, "r", encoding="utf-8").read()
+assert 'model = "o4-mini"' in ctoml and "[mcp_servers.other]" in ctoml and "[mcp_servers.nep]" in ctoml, ctoml
+
+agy_mcp = json.loads(open(os.path.join(fake_home, ".gemini", "antigravity", "mcp_config.json"), "r", encoding="utf-8").read())
+agy_hk = json.loads(open(os.path.join(fake_home, ".gemini", "antigravity", "hooks.json"), "r", encoding="utf-8").read())
+assert "nep" in agy_mcp["mcpServers"] and "nep-memory-lifecycle" in agy_hk
+omb_mcp = json.loads(open(os.path.join(fake_home, ".openmausbot", "mcp_config.json"), "r", encoding="utf-8").read())
+omb_hk = json.loads(open(os.path.join(fake_home, ".openmausbot", "hooks.json"), "r", encoding="utf-8").read())
+assert "nep" in omb_mcp["mcpServers"] and "nep-memory-lifecycle" in omb_hk
+
+for sk in (
+    ".claude/skills/nep-memory/SKILL.md",
+    ".codex/skills/nep-memory/SKILL.md",
+    ".cursor/skills/nep-memory/SKILL.md",
+    ".gemini/antigravity/skills/nep-memory/SKILL.md",
+    ".openmausbot/skills/nep-memory/SKILL.md",
+):
+    assert os.path.isfile(os.path.join(fake_home, sk)), sk
+
+# Re-run idempotency with --server override
+r_wr2 = run_cli("connect", "cursor", "codex", "--server", "http://127.0.0.1:9090/mcp", env={"HOME": fake_home})
+curj2 = json.loads(open(cursor_mcp, "r", encoding="utf-8").read())
+assert curj2["customFlag"] is True and curj2["mcpServers"]["keep_me"]["command"] == "foo", curj2
+assert curj2["mcpServers"]["nep"]["serverUrl"] == "http://127.0.0.1:9090/mcp", curj2
+ctoml2 = open(codex_toml, "r", encoding="utf-8").read()
+assert ctoml2.count("[mcp_servers.nep]") == 1 and "http://127.0.0.1:9090/mcp" in ctoml2, ctoml2
+
+# Malformed JSON must fail-closed without overwriting
+bad_home = os.path.join(w5, "bad_home")
+os.makedirs(os.path.join(bad_home, ".cursor"), exist_ok=True)
+bad_cfg = os.path.join(bad_home, ".cursor", "mcp.json")
+with open(bad_cfg, "w", encoding="utf-8") as f:
+    f.write("{broken json")
+r_bad = run_cli("connect", "cursor", env={"HOME": bad_home}, check=False)
+assert r_bad.returncode != 0 and open(bad_cfg).read() == "{broken json"
+print("    PASS: nepd connect (--dry-run, non-destructive merge across all 5 agents, idempotent re-run, fail-closed on corrupt JSON)")
+
+# 6. nepd export + nepd import (NEP format + synthetic agentmemory format + --dry-run)
+exp_file = os.path.join(w5, "backup.json")
+r_exp = run_cli("export", "--db", cli_db, "--out", exp_file)
+exp_meta = json.loads(r_exp.stdout)
+assert exp_meta["status"] == "ok" and exp_meta["memories"] == 4, exp_meta
+exp_data = json.loads(open(exp_file, "r", encoding="utf-8").read())
+assert exp_data["format"] == "nep" and len(exp_data["memories"]) == 4, exp_data
+
+# Also test stdout export
+r_exp_stdout = run_cli("export", "--db", cli_db)
+assert len(json.loads(r_exp_stdout.stdout)["memories"]) == 4
+
+# Import NEP format: --dry-run must NOT create DB
+imp_db = os.path.join(w5, "imported_nep.db")
+r_idry = run_cli("import", exp_file, "--db", imp_db, "--format", "nep", "--dry-run")
+idry = json.loads(r_idry.stdout)
+assert idry["dry_run"] is True and idry["memories_imported"] == 4 and not os.path.exists(imp_db), idry
+
+r_imp = run_cli("import", exp_file, "--db", imp_db, "--format", "nep")
+imp = json.loads(r_imp.stdout)
+assert imp["dry_run"] is False and imp["memories_imported"] == 4 and os.path.isfile(imp_db), imp
+
+# Re-import is deduplicated (0 new, 4 skipped)
+r_imp2 = run_cli("import", exp_file, "--db", imp_db, "--format", "nep")
+imp2 = json.loads(r_imp2.stdout)
+assert imp2["memories_imported"] == 0 and imp2["skipped"] == 4, imp2
+
+# Synthetic agentmemory JSON fixture (NEVER touches any real host agentmemory DB)
+am_fixture = os.path.join(w5, "synthetic_agentmemory.json")
+with open(am_fixture, "w", encoding="utf-8") as f:
+    json.dump({
+        "version": 1,
+        "memories": [
+            {"id": "m1", "content": "ACME: always verify shipping cutoff before dispatch", "concepts": ["acme_ops", "dispatch"], "project": "acme_ops", "type": "decision", "created_at": "2026-12-01T10:00:00Z"},
+            {"id": "m2", "content": "Prefer bun over npm for frontend checks", "concepts": ["frontend"], "type": "preference", "created_at": "2026-12-02T10:00:00Z"},
+            {"id": "m3", "content": "Leaked card 4111 1111 1111 1111 must be blocked", "concepts": ["sec"], "project": "acme_ops"},
+        ],
+        "sessions": [
+            {"id": "sess-am-1", "project": "acme_ops", "summary": "Reviewed dispatch workflow and cutoff validation"},
+        ],
+    }, f)
+
+am_db = os.path.join(w5, "imported_am.db")
+r_amdry = run_cli("import", am_fixture, "--db", am_db, "--format", "agentmemory", "--dry-run")
+amdry = json.loads(r_amdry.stdout)
+assert amdry["format"] == "agentmemory" and amdry["dry_run"] is True and amdry["memories_imported"] == 2 and amdry["sessions_imported"] == 1 and amdry["pii_blocked"] == 1 and not os.path.exists(am_db), amdry
+
+r_am = run_cli("import", am_fixture, "--db", am_db, "--format", "agentmemory")
+am = json.loads(r_am.stdout)
+assert am["format"] == "agentmemory" and am["dry_run"] is False and am["memories_imported"] == 2 and am["sessions_imported"] == 1 and am["pii_blocked"] == 1, am
+
+r_am_rec = run_cli("recall", "acme_ops", "shipping cutoff dispatch", "--json", "--db", am_db)
+am_rec = json.loads(r_am_rec.stdout)
+assert any("shipping cutoff" in h["fact_text"] for h in am_rec["hits"]), am_rec
+print("    PASS: nepd export & nepd import (NEP + synthetic agentmemory, --dry-run, dedup, PII filtering)")
+
+# 7. scripts/install.sh local verification against built binary + SHA256SUMS + tamper rejection
+inst_script = os.path.join(repo_root, "scripts", "install.sh")
+assert os.path.isfile(inst_script)
+if shutil.which("shellcheck"):
+    sc = subprocess.run(["shellcheck", inst_script], capture_output=True, text=True)
+    assert sc.returncode == 0, sc.stdout + sc.stderr
+    print("    PASS: shellcheck scripts/install.sh clean")
+
+arch = os.uname().machine
+asset_name = "nepd-aarch64" if arch in ("aarch64", "arm64") else "nepd-x86_64"
+dist_dir = os.path.join(w5, "mock_release")
+os.makedirs(dist_dir)
+shutil.copy2(nepd, os.path.join(dist_dir, asset_name))
+digest = hashlib.sha256(open(os.path.join(dist_dir, asset_name), "rb").read()).hexdigest()
+with open(os.path.join(dist_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
+    f.write(f"{digest}  {asset_name}\n")
+
+inst_target = os.path.join(w5, "installed_bin")
+env_inst = dict(os.environ)
+env_inst["NEP_BASE_URL"] = f"file://{dist_dir}"
+env_inst["NEP_INSTALL_DIR"] = inst_target
+ri = subprocess.run(["bash", inst_script], capture_output=True, text=True, env=env_inst)
+assert ri.returncode == 0, ri.stdout + ri.stderr
+assert os.access(os.path.join(inst_target, "nepd"), os.X_OK)
+assert os.path.islink(os.path.join(inst_target, "nep"))
+rv = subprocess.run([os.path.join(inst_target, "nep"), "--version"], capture_output=True, text=True)
+assert rv.returncode == 0 and "nepd 0.1.0" in rv.stdout, (rv.returncode, rv.stdout)
+
+# Tampered SHA256SUMS must fail-closed and not overwrite
+with open(os.path.join(dist_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
+    f.write("0" * 64 + f"  {asset_name}\n")
+inst_bad = os.path.join(w5, "installed_bad")
+env_inst["NEP_INSTALL_DIR"] = inst_bad
+ri_bad = subprocess.run(["bash", inst_script], capture_output=True, text=True, env=env_inst)
+assert ri_bad.returncode != 0 and not os.path.exists(os.path.join(inst_bad, "nepd"))
+print("    PASS: scripts/install.sh (SHA256SUMS verified install, nep -> nepd symlink, checksum-mismatch reject)")
+
+# ============================================================================
+# 8. Wave 5B QA R1 Blocker Regression Suite (B1-B5 + N2 + N3)
+# ============================================================================
+reg_dir = os.path.join(w5, "qa_r1_reg")
+os.makedirs(reg_dir, exist_ok=True)
+
+# --- B1: Symlink overwrite defense (.nep.tmp & .nepd.new) ---
+canary_file = os.path.join(reg_dir, "canary.txt")
+with open(canary_file, "w", encoding="utf-8") as f:
+    f.write("CANARY_INTACT")
+
+# B1a: pre-placed .nep.tmp symlink for nepd connect & nepd export --out
+b1_home = os.path.join(reg_dir, "b1_home")
+os.makedirs(os.path.join(b1_home, ".cursor"), exist_ok=True)
+os.symlink(canary_file, os.path.join(b1_home, ".cursor", "mcp.json.nep.tmp"))
+run_cli("connect", "cursor", "--db", cli_db, env={"HOME": b1_home})
+assert open(canary_file, "r", encoding="utf-8").read() == "CANARY_INTACT", "B1: connect clobbered .nep.tmp symlink target"
+assert os.path.isfile(os.path.join(b1_home, ".cursor", "mcp.json"))
+
+b1_exp = os.path.join(reg_dir, "b1_export.json")
+os.symlink(canary_file, b1_exp + ".nep.tmp")
+run_cli("export", "--db", cli_db, "--out", b1_exp)
+assert open(canary_file, "r", encoding="utf-8").read() == "CANARY_INTACT", "B1: export clobbered .nep.tmp symlink target"
+assert len(json.loads(open(b1_exp, "r", encoding="utf-8").read())["memories"]) == 4
+# Ensure no unique .nep.tmp.<hex> temp files leaked
+leaked_tmps = [x for x in os.listdir(reg_dir) if x.startswith("b1_export.json.nep.tmp.")]
+assert leaked_tmps == [], leaked_tmps
+
+# B1b: pre-placed .nepd.new symlink for scripts/install.sh
+with open(os.path.join(dist_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
+    f.write(f"{digest}  {asset_name}\n")
+b1_inst = os.path.join(reg_dir, "b1_inst")
+os.makedirs(b1_inst, exist_ok=True)
+os.symlink(canary_file, os.path.join(b1_inst, ".nepd.new"))
+env_b1 = dict(os.environ)
+env_b1["NEP_BASE_URL"] = f"file://{dist_dir}"
+env_b1["NEP_INSTALL_DIR"] = b1_inst
+ri_b1 = subprocess.run(["bash", inst_script], capture_output=True, text=True, env=env_b1)
+assert ri_b1.returncode == 0, ri_b1.stdout + ri_b1.stderr
+assert open(canary_file, "r", encoding="utf-8").read() == "CANARY_INTACT", "B1: install.sh clobbered .nepd.new symlink target"
+assert os.access(os.path.join(b1_inst, "nepd"), os.X_OK)
+assert [x for x in os.listdir(b1_inst) if x.startswith(".nepd.new.")] == []
+print("    PASS: B1 regression (symlink .nep.tmp & .nepd.new cannot overwrite target; zero leaked tmp files)")
+
+# --- B2 + N2: PII scan in edges + valid_until preservation + 2nd-import dedup ---
+b2_fixture = os.path.join(reg_dir, "b2_edges.json")
+with open(b2_fixture, "w", encoding="utf-8") as f:
+    json.dump({
+        "format": "nep",
+        "version": 1,
+        "memories": [
+            {"entity_id": "ent_b2", "fact_text": "Clean active fact for graph edges", "tier": "core", "valid_from": "2026-10-01", "valid_until": None},
+            {"entity_id": "ent_b2", "fact_text": "Old superseded fact for dedup check", "tier": "core", "valid_from": "2026-01-01", "valid_until": "2026-10-25"},
+        ],
+        "sessions": [
+            {"id": "sess-dedup-1", "entity_id": "ent_b2", "summary": "Session summary for dedup check"},
+        ],
+        "edges": [
+            {"entity_id": "ent_b2", "subject": "Card 4111 1111 1111 1111", "predicate": "OWNS", "object": "Wallet"},
+            {"entity_id": "ent_b2", "subject": "App", "predicate": "uses sk-proj12345678901234567890", "object": "API"},
+            {"entity_id": "ent_b2", "subject": "User", "predicate": "HAS_CRED", "object": "password=supersecret"},
+            {"entity_id": "ent_b2", "subject": "Lan", "predicate": "LIVES_IN", "object": "District 7", "valid_until": None},
+            {"entity_id": "ent_b2", "subject": "Lan", "predicate": "LIVES_IN", "object": "District 1", "valid_until": "2026-10-25"},
+        ],
+    }, f)
+b2_db = os.path.join(reg_dir, "b2.db")
+r_b2_dry = run_cli("import", b2_fixture, "--db", b2_db, "--format", "nep", "--dry-run")
+b2_dj = json.loads(r_b2_dry.stdout)
+assert b2_dj["pii_blocked"] == 3 and b2_dj["edges_imported"] == 2 and not os.path.exists(b2_db), b2_dj
+
+r_b2_real = run_cli("import", b2_fixture, "--db", b2_db, "--format", "nep")
+b2_rj = json.loads(r_b2_real.stdout)
+assert b2_rj["pii_blocked"] == 3 and b2_rj["edges_imported"] == 2 and b2_rj["memories_imported"] == 2 and b2_rj["sessions_imported"] == 1, b2_rj
+con = sqlite3.connect(b2_db)
+edge_rows = con.execute("SELECT subject_name, predicate, object_name, valid_until FROM memory_edges ORDER BY object_name").fetchall()
+con.close()
+assert edge_rows == [
+    ("Lan", "LIVES_IN", "District 1", "2026-10-25"),
+    ("Lan", "LIVES_IN", "District 7", None),
+], edge_rows
+
+# Re-import 2nd time: superseded memories, sessions, and edges MUST be deduplicated (0 new rows)
+r_b2_2nd = run_cli("import", b2_fixture, "--db", b2_db, "--format", "nep")
+b2_2j = json.loads(r_b2_2nd.stdout)
+assert b2_2j["memories_imported"] == 0 and b2_2j["sessions_imported"] == 0 and b2_2j["edges_imported"] == 0 and b2_2j["pii_blocked"] == 3, b2_2j
+print("    PASS: B2 + N2 regression (edges PII blocked in dry-run & real import, valid_until preserved, 2nd-import dedup for superseded memories/sessions/edges)")
+
+# --- B3a + N3: connect claude-code preserves existing hooks, idempotent, --db propagated, fail-closed on non-array ---
+b3_home = os.path.join(reg_dir, "b3_home")
+os.makedirs(os.path.join(b3_home, ".claude"), exist_ok=True)
+b3_set = os.path.join(b3_home, ".claude", "settings.json")
+with open(b3_set, "w", encoding="utf-8") as f:
+    json.dump({
+        "model": "opus",
+        "hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": "echo existing-start"}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo existing-prompt"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "echo existing-stop"}]}],
+        },
+    }, f)
+custom_db = os.path.join(reg_dir, "custom_shared.db")
+run_cli("connect", "claude-code", "agy", "--db", custom_db, env={"HOME": b3_home})
+cs3 = json.loads(open(b3_set, "r", encoding="utf-8").read())
+assert cs3["model"] == "opus", cs3
+for ev, existing_cmd, nep_cmd in (
+    ("SessionStart", "echo existing-start", "nepd hook session-start"),
+    ("UserPromptSubmit", "echo existing-prompt", "nepd hook pre-invocation"),
+    ("Stop", "echo existing-stop", "nepd hook on-stop"),
+):
+    arr = cs3["hooks"][ev]
+    assert len(arr) == 2, (ev, arr)
+    assert arr[0]["hooks"][0]["command"] == existing_cmd, (ev, arr)
+    assert nep_cmd in arr[1]["hooks"][0]["command"] and custom_db in arr[1]["hooks"][0]["command"], (ev, arr)
+
+# Re-run MUST be idempotent (no duplicate NEP hooks appended)
+run_cli("connect", "claude-code", "--db", custom_db, env={"HOME": b3_home})
+cs3_2 = json.loads(open(b3_set, "r", encoding="utf-8").read())
+for ev in ("SessionStart", "UserPromptSubmit", "Stop"):
+    assert len(cs3_2["hooks"][ev]) == 2, (ev, cs3_2["hooks"][ev])
+
+# Verify agy hooks.json also received --db <custom_db> (N3)
+agy_hk3 = json.loads(open(os.path.join(b3_home, ".gemini", "antigravity", "hooks.json"), "r", encoding="utf-8").read())
+assert custom_db in agy_hk3["nep-memory-lifecycle"]["SessionStart"][0]["command"], agy_hk3
+
+# Non-array hooks.SessionStart MUST fail-closed without modifying settings.json
+b3_bad_home = os.path.join(reg_dir, "b3_bad_home")
+os.makedirs(os.path.join(b3_bad_home, ".claude"), exist_ok=True)
+b3_bad_set = os.path.join(b3_bad_home, ".claude", "settings.json")
+bad_set_txt = '{"hooks":{"SessionStart":"not-an-array"}}'
+with open(b3_bad_set, "w", encoding="utf-8") as f:
+    f.write(bad_set_txt)
+r_b3_na = run_cli("connect", "claude-code", env={"HOME": b3_bad_home}, check=False)
+assert r_b3_na.returncode != 0 and open(b3_bad_set, "r", encoding="utf-8").read() == bad_set_txt
+
+# --- B3b: chmod 000 config file MUST fail-closed (never treated as missing / overwritten) ---
+b3b_home = os.path.join(reg_dir, "b3b_home")
+os.makedirs(os.path.join(b3b_home, ".cursor"), exist_ok=True)
+os.makedirs(os.path.join(b3b_home, ".codex"), exist_ok=True)
+unreadable_json = os.path.join(b3b_home, ".cursor", "mcp.json")
+unreadable_toml = os.path.join(b3b_home, ".codex", "config.toml")
+with open(unreadable_json, "w", encoding="utf-8") as f:
+    f.write('{"keep":"secret_json"}')
+with open(unreadable_toml, "w", encoding="utf-8") as f:
+    f.write('keep = "secret_toml"\n')
+os.chmod(unreadable_json, 0o000)
+os.chmod(unreadable_toml, 0o000)
+try:
+    r_u1 = run_cli("connect", "cursor", env={"HOME": b3b_home}, check=False)
+    r_u2 = run_cli("connect", "codex", env={"HOME": b3b_home}, check=False)
+    assert r_u1.returncode != 0, "B3b: chmod 000 JSON must fail-closed"
+    assert r_u2.returncode != 0, "B3b: chmod 000 TOML must fail-closed"
+finally:
+    os.chmod(unreadable_json, 0o644)
+    os.chmod(unreadable_toml, 0o644)
+assert open(unreadable_json, "r", encoding="utf-8").read() == '{"keep":"secret_json"}'
+assert open(unreadable_toml, "r", encoding="utf-8").read() == 'keep = "secret_toml"\n'
+print("    PASS: B3a + B3b + N3 regression (Claude hooks preserved & idempotent, --db propagated, non-array & chmod 000 fail-closed)")
+
+# --- B4: literal ~/ expansion in nepd mcp & CLI + nepd mcp default DB + clean templates ---
+def mcp_stdio_call(args_list, reqs, env_extra):
+    e = dict(os.environ)
+    for k in ("NEP_DB", "NEP_DATA_DIR", "NEP_DEFAULT_ENTITY", "NEP_CANONICAL_DIR"):
+        e.pop(k, None)
+    e.update(env_extra)
+    stdin_data = "".join(json.dumps(x) + "\n" for x in reqs)
+    r = subprocess.run([nepd, *args_list], input=stdin_data, capture_output=True, text=True, timeout=20, env=e)
+    assert r.returncode == 0, (args_list, r.returncode, r.stdout, r.stderr)
+    return [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+
+b4_home1 = os.path.join(reg_dir, "b4_home_tilde")
+os.makedirs(b4_home1, exist_ok=True)
+res_b4_t = mcp_stdio_call(
+    ["mcp", "--db", "~/.local/share/nep/memory.db"],
+    [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    ],
+    {"HOME": b4_home1},
+)
+assert len(res_b4_t) == 2 and len(res_b4_t[1]["result"]["tools"]) == 8, res_b4_t
+assert os.path.isfile(os.path.join(b4_home1, ".local", "share", "nep", "memory.db"))
+
+# nepd mcp without --db defaults to $HOME/.local/share/nep/memory.db
+b4_home2 = os.path.join(reg_dir, "b4_home_def")
+os.makedirs(b4_home2, exist_ok=True)
+res_b4_d = mcp_stdio_call(
+    ["mcp"],
+    [{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}],
+    {"HOME": b4_home2},
+)
+assert len(res_b4_d[0]["result"]["tools"]) == 8
+assert os.path.isfile(os.path.join(b4_home2, ".local", "share", "nep", "memory.db"))
+
+# Verify CLI subcommands also expand literal ~/
+run_cli("save", "tilde_ent", "Tilde expansion works in CLI", "--db", "~/.local/share/nep/memory.db", env={"HOME": b4_home1})
+r_tst = run_cli("status", "--db", "~/.local/share/nep/memory.db", env={"HOME": b4_home1})
+assert json.loads(r_tst.stdout)["memories"]["active"] == 1
+
+# Verify 5 plugins/nep templates no longer hardcode literal ~/.local/share/nep/memory.db
+for tpl in (
+    "plugins/nep/mcp_config.json",
+    "plugins/nep/templates/antigravity/mcp_config.json",
+    "plugins/nep/templates/claude-code/mcp.json",
+    "plugins/nep/templates/codex/config.toml",
+    "plugins/nep/templates/cursor/mcp.json",
+):
+    txt = open(os.path.join(repo_root, tpl), "r", encoding="utf-8").read()
+    assert "~/.local/share/nep/memory.db" not in txt, (tpl, txt)
+print("    PASS: B4 regression (nepd mcp --db '~/...' & default DB work via direct execve; 5 templates clean)")
+
+# --- B5a: entity_id traversal bypass (NEP_DEFAULT_ENTITY="..", "../evil" in all 4 import sections) ---
+b5_db = os.path.join(reg_dir, "b5_ent.db")
+for bad_env_ent in ("..", ".", "../evil"):
+    res_b5 = mcp_stdio_call(
+        ["mcp", "--db", b5_db],
+        [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "memory_save",
+            "arguments": {"facts": [{"action": "ADD", "tier": "core", "fact_text": f"Safe fallback test for {bad_env_ent}"}]}
+        }}],
+        {"NEP_DEFAULT_ENTITY": bad_env_ent},
+    )
+    pl5 = json.loads(res_b5[0]["result"]["content"][0]["text"])
+    assert pl5["entity_id"] == "default", (bad_env_ent, pl5)
+
+b5_imp_json = os.path.join(reg_dir, "b5_evil_import.json")
+with open(b5_imp_json, "w", encoding="utf-8") as f:
+    json.dump({
+        "format": "nep",
+        "version": 1,
+        "summaries": [
+            {"entity_id": "../evil", "summary_text": "bad summary 1"},
+            {"entity_id": "..", "summary_text": "bad summary 2"},
+            {"entity_id": "good_ent", "summary_text": "clean summary"},
+        ],
+        "memories": [
+            {"entity_id": "../evil", "fact_text": "bad mem traversal"},
+            {"entity_id": "..", "fact_text": "bad mem dotdot"},
+            {"entity_id": ".", "fact_text": "bad mem dot"},
+            {"entity_id": "good_ent", "fact_text": "clean mem"},
+        ],
+        "sessions": [
+            {"id": "s1", "entity_id": "../evil", "summary": "bad session"},
+            {"id": "s2", "entity_id": "good_ent", "summary": "clean session"},
+        ],
+        "edges": [
+            {"entity_id": "../evil", "subject": "A", "predicate": "P", "object": "B"},
+            {"entity_id": "good_ent", "subject": "A", "predicate": "P", "object": "B"},
+        ],
+    }, f)
+b5_imp_db = os.path.join(reg_dir, "b5_imp.db")
+r_b5i = run_cli("import", b5_imp_json, "--db", b5_imp_db, "--format", "nep")
+b5ij = json.loads(r_b5i.stdout)
+assert b5ij["summaries_imported"] == 1 and b5ij["memories_imported"] == 1 and b5ij["sessions_imported"] == 1 and b5ij["edges_imported"] == 1, b5ij
+assert b5ij["skipped"] == 7, b5ij
+con = sqlite3.connect(b5_imp_db)
+for tbl in ("entity_summaries", "memories", "episodes", "memory_edges"):
+    ents = [r[0] for r in con.execute(f"SELECT DISTINCT entity_id FROM {tbl}").fetchall()]
+    assert ents == ["good_ent"], (tbl, ents)
+con.close()
+print("    PASS: B5a regression (NEP_DEFAULT_ENTITY traversal falls back to 'default'; invalid entity_id skipped in all 4 import sections)")
+
+# --- B5b: indented [mcp_servers.nep] TOML & chmod 555 skills dir fail-closed ---
+b5b_home = os.path.join(reg_dir, "b5b_home")
+os.makedirs(os.path.join(b5b_home, ".codex"), exist_ok=True)
+b5b_toml = os.path.join(b5b_home, ".codex", "config.toml")
+with open(b5b_toml, "w", encoding="utf-8") as f:
+    f.write('model = "o4-mini"\n  [mcp_servers.nep]\n  command = "old-nepd"\n[mcp_servers.keep]\ncommand = "keep-me"\n')
+run_cli("connect", "codex", "--db", cli_db, env={"HOME": b5b_home})
+toml_out = open(b5b_toml, "r", encoding="utf-8").read()
+assert toml_out.count("[mcp_servers.nep]") == 1, toml_out
+assert "old-nepd" not in toml_out and "[mcp_servers.keep]" in toml_out and 'command = "keep-me"' in toml_out, toml_out
+
+# Read-only skills dir (chmod 555) MUST fail-closed (no swallowed SKILL.md write error)
+b5b_ro_home = os.path.join(reg_dir, "b5b_ro_home")
+ro_skill_dir = os.path.join(b5b_ro_home, ".cursor", "skills", "nep-memory")
+os.makedirs(ro_skill_dir, exist_ok=True)
+os.chmod(ro_skill_dir, 0o555)
+try:
+    r_ro = run_cli("connect", "cursor", "--db", cli_db, env={"HOME": b5b_ro_home}, check=False)
+    assert r_ro.returncode != 0, "B5b: unwritable skills dir must fail-closed"
+finally:
+    os.chmod(ro_skill_dir, 0o755)
+print("    PASS: B5b regression (indented TOML deduped cleanly; chmod 555 skills dir fail-closed)")
+# --- #15 R2-1: connect preserves the mode of existing configs; new files are 0600 ---
+import shlex, stat, tomllib
+r2_cfgs = (".claude.json", ".claude/settings.json", ".cursor/mcp.json", ".codex/config.toml")
+def mode_of(p):
+    return stat.S_IMODE(os.stat(p).st_mode)
+old_umask = os.umask(0o022)
+try:
+    for keep_mode in (0o600, 0o640, 0o664):
+        home = os.path.join(reg_dir, "r2_mode_%o" % keep_mode)
+        for rel in r2_cfgs:
+            p = os.path.join(home, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write('k = "v"\n' if rel.endswith(".toml") else '{"keep":1}')
+            os.chmod(p, keep_mode)
+        run_cli("connect", "claude-code", "cursor", "codex", "--db", cli_db, env={"HOME": home})
+        for rel in r2_cfgs:
+            assert mode_of(os.path.join(home, rel)) == keep_mode, (rel, oct(keep_mode), oct(mode_of(os.path.join(home, rel))))
+    home = os.path.join(reg_dir, "r2_mode_new")
+    os.makedirs(home)
+    run_cli("connect", "claude-code", "cursor", "codex", "--db", cli_db, env={"HOME": home})
+    for rel in r2_cfgs + (".cursor/skills/nep-memory/SKILL.md",):
+        assert mode_of(os.path.join(home, rel)) == 0o600, (rel, oct(mode_of(os.path.join(home, rel))))
+finally:
+    os.umask(old_umask)
+print("    PASS: #15 config modes preserved (0600/0640/0664); new files 0600")
+
+# --- #15 R2-2: hook --db is shell-safe and a rerun updates the managed hooks ---
+q_home = os.path.join(reg_dir, "r2_quote_home")
+q_work = os.path.join(reg_dir, "r2_quote_work")
+os.makedirs(os.path.join(q_home, ".claude"))
+os.makedirs(q_work)
+q_set = os.path.join(q_home, ".claude", "settings.json")
+q_user_cmd = "echo mine && nepd hook on-stop"
+with open(q_set, "w", encoding="utf-8") as f:
+    json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": q_user_cmd}]}]},
+               "after": {"x": "y\"z"}}, f)
+q_events = (("SessionStart", "session-start"), ("UserPromptSubmit", "pre-invocation"), ("Stop", "on-stop"))
+q_dbs = [os.path.join(q_work, n) for n in
+         ("with space.db", "semi;touch INJ1;.db", "sub$(touch INJ2).db", "o'brien`touch INJ3`\"q\\.db")]
+q_path = os.path.dirname(os.path.abspath(nepd)) + os.pathsep + os.environ.get("PATH", "")
+for q_db in q_dbs + [None, q_dbs[0]]:
+    extra = ["--db", q_db] if q_db else []
+    run_cli("connect", "claude-code", "agy", *extra, env={"HOME": q_home})
+    cfg = json.load(open(q_set, encoding="utf-8"))
+    assert cfg["after"] == {"x": "y\"z"}, cfg
+    agy = json.load(open(os.path.join(q_home, ".gemini", "antigravity", "hooks.json"), encoding="utf-8"))
+    for ev, mode in q_events:
+        cmds = [h["command"] for g in cfg["hooks"][ev] for h in g["hooks"]]
+        want = ["nepd", "hook", mode] + extra
+        if ev == "Stop":
+            # a user command that merely mentions the hook is left untouched and not duplicated
+            assert cmds == [q_user_cmd], cmds
+            continue
+        assert len(cmds) == 1 and shlex.split(cmds[0]) == want, (ev, q_db, cmds)
+    agy_cmd = agy["nep-memory-lifecycle"]["SessionStart"][0]["command"]
+    assert shlex.split(agy_cmd) == ["nepd", "hook", "session-start"] + extra, agy_cmd
+    if q_db:
+        cmd = cfg["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        hr = subprocess.run(["sh", "-c", cmd], input="{}", capture_output=True, text=True, timeout=20,
+                            cwd=q_work, env=dict(os.environ, HOME=q_home, PATH=q_path))
+        assert hr.returncode == 0, (cmd, hr.returncode, hr.stderr)
+        assert not [n for n in os.listdir(q_work) if n.startswith("INJ")], os.listdir(q_work)
+print("    PASS: #15 hook --db shell-quoted (space ; $() ' ` \") and updated on rerun; user hook kept")
+
+# --- #15 agy SKILL.md write failure must fail-closed ---
+agy_ro_home = os.path.join(reg_dir, "r2_agy_ro")
+agy_ro_dir = os.path.join(agy_ro_home, ".gemini", "antigravity", "skills", "nep-memory")
+os.makedirs(agy_ro_dir)
+os.chmod(agy_ro_dir, 0o555)
+try:
+    r_agy = run_cli("connect", "agy", "--db", cli_db, env={"HOME": agy_ro_home}, check=False)
+    assert r_agy.returncode != 0, "unwritable agy skills dir must fail-closed"
+finally:
+    os.chmod(agy_ro_dir, 0o755)
+print("    PASS: #15 agy SKILL.md write error fail-closed")
+
+# --- #15 TOML spellings of mcp_servers.nep: valid output, or non-zero and file untouched ---
+def toml_case(idx, text, expect_ok):
+    home = os.path.join(reg_dir, "r2_toml_%d" % idx)
+    os.makedirs(os.path.join(home, ".codex"))
+    p = os.path.join(home, ".codex", "config.toml")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(text)
+    r = run_cli("connect", "codex", "--db", cli_db, env={"HOME": home}, check=False)
+    out = open(p, encoding="utf-8").read()
+    if expect_ok:
+        assert r.returncode == 0, (text, r.stderr)
+        srv = tomllib.loads(out)["mcp_servers"]
+        assert srv["nep"].get("command") != "z" and cli_db in srv["nep"]["args"], (text, out)
+        for name in ("keep", "nep2", "a.nep"):
+            if name in tomllib.loads(text).get("mcp_servers", {}):
+                assert srv[name] == tomllib.loads(text)["mcp_servers"][name], (text, out)
+    else:
+        assert r.returncode != 0 and out == text and "config.toml" in r.stderr, (text, r.returncode, out, r.stderr)
+toml_ok = (
+    '[ mcp_servers.nep ]\ncommand = "z"\n[mcp_servers.keep]\ncommand = "k"\n',
+    '[mcp_servers."nep"]\ncommand = "z"\n',
+    "[ 'mcp_servers' . 'nep' ] # old\ncommand = \"z\"\n",
+    '[mcp_servers."a.nep"]\ncommand = "k"\n[mcp_servers.nep2]\ncommand = "k"\n',
+    '[mcp_servers]\nkeep.command = "k"\n',
+)
+toml_refuse = (
+    'mcp_servers.nep.command = "z"\n',
+    'mcp_servers."nep".command = "z"\n',
+    'mcp_servers.nep = { command = "z" }\n',
+    'mcp_servers = { nep = { command = "z" } }\n',
+    '[mcp_servers]\nnep = { command = "z" }\n',
+    '[mcp_servers]\n"nep".command = "z"\n',
+    '[[mcp_servers.nep]]\ncommand = "z"\n',
+)
+for i, t in enumerate(toml_ok):
+    toml_case(i, t, True)
+for i, t in enumerate(toml_refuse):
+    toml_case(100 + i, t, False)
+print("    PASS: #15 TOML spellings deduped or refused without writing")
+PYEOF
+
+echo "==> [11/11] All NEP Waves 1–5B E2E integration, concurrency stress, security, TLS, multi-tenant LRU, MCP server (8 tools), CLI (8 subcommands), install.sh, and benchmark checks PASSED!"

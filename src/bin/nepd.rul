@@ -11,6 +11,7 @@ cap NET|CLOCK|STDIO|FS_READ|FS_WRITE|TASK|FFI|DIVERGE
 default fg=1 pol=simd
 
 const CLI_ARG_CAP = 4096
+const CLI_TMP_OFF = 1024
 const CLI_DIR_OFF = 2048
 const CLI_ENV_NAME_OFF = 3072
 const CLI_MAX_ARG = 1000
@@ -45,6 +46,9 @@ const CFG_QD_TO = 104
 const CFG_QD_URL = 7472
 const CFG_QD_COL = 7728
 const CFG_QD_KEY = 7792
+# --- WAVE5B: default entity + canonical dir (main-thread ext.buf tail) ---
+const CFG_DEF_ENT = 256000
+const CFG_CANON_DIR = 256512
 # --- END WAVE4 config ---
 
 const TP_DIR_OFF = 0
@@ -135,20 +139,34 @@ import func nep_server::serve_stdio 35
 import func hook::run 36
 # --- /WAVE4: HOOKS ---
 import func nep_repo::set_sq8_threshold 37
+# --- WAVE5B: CLI subcommands (0 new regions) ---
+import func cli_ops::run 38
+import func cli_io::run 39
 
 # Exported entrypoint (last local function)
-export func nep::main 34
+export func nep::main 42
 
-# libc FFI for environment variable reads (worker_safe=true)
+# libc FFI for environment variable reads & getcwd (worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getenv" params=ptr_nul ret=i64 worker_safe=true
 ffi 1 lib="libc.so.6" sym="strlen" params=i64 ret=i64 worker_safe=true
 ffi 2 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
+ffi 3 lib="libc.so.6" sym="getcwd" params=ptr_mut,i64 ret=i64 worker_safe=true
+ffi 4 lib="libc.so.6" sym="mkdir" params=ptr_nul,i64 ret=i64 worker_safe=true
 
 data seg 0 {
   ARG_SERVE = "serve"
   ARG_MCP = "mcp"
   ARG_SYNC = "sync-canonical"
   ARG_HOOK = "hook"
+  ARG_INIT = "init"
+  ARG_CONNECT = "connect"
+  ARG_STATUS = "status"
+  ARG_DOCTOR = "doctor"
+  ARG_RECALL = "recall"
+  ARG_SAVE = "save"
+  ARG_EXPORT = "export"
+  ARG_IMPORT = "import"
+  ARG_CANON_DIR = "--canonical-dir"
   ARG_DB = "--db"
   ARG_DATA_DIR = "--data-dir"
   ARG_POOL_SZ = "--tenant-pool-size"
@@ -177,6 +195,9 @@ data seg 0 {
   ARG_VERSION = "--version"
   ARG_V = "-V"
 
+  ENV_DB = "NEP_DB"
+  ENV_HOME = "HOME"
+  SEG_HOMEDB = "/.local/share/nep/memory.db"
   ENV_DATA_DIR = "NEP_DATA_DIR"
   ENV_POOL_SZ = "NEP_TENANT_POOL_SIZE"
   ENV_DEB_MS = "NEP_DEBOUNCE_MS"
@@ -196,6 +217,9 @@ data seg 0 {
   ENV_QD_KEY = "NEP_QDRANT_API_KEY"
   ENV_QD_URL = "NEP_QDRANT_URL"
   ENV_QD_COL = "NEP_QDRANT_COLLECTION"
+  ENV_CANON_DIR = "NEP_CANONICAL_DIR"
+  ENV_DEF_ENT = "NEP_DEFAULT_ENTITY"
+  DEF_ENT_FALLBACK = "default"
   ERR_CRLF = "nepd: invalid API key: environment variable contains CR or LF: "
   TXT_NL = "\n"
 
@@ -215,7 +239,7 @@ data seg 0 {
   DEFAULT_DB = "./nep.db"
   LOCALHOST = "localhost"
   TXT_VERSION = "nepd 0.1.0\n"
-  TXT_USAGE = "Usage:\n  nepd serve [options]\n  nepd mcp [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd hook <session-start|pre-invocation|pre-compact|on-stop> [--db <path>] [--data-dir <dir>] [--entity <id>] [--server <url>] [--format <agy|claude|codex>]\n  nepd --help\n  nepd --version\n\nMCP: `nepd mcp` accepts the serve options below (--listen is ignored) and speaks line-delimited\nJSON-RPC 2.0 on stdin/stdout (diagnostics on stderr); the same tools are served over HTTP at POST /mcp.\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --sq8-fast-scan-threshold <n>  Sq8 fast-scan batch threshold, opt-in; 0 forces scalar (default: 0, env: NEP_SQ8_FAST_SCAN_THRESHOLD)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n  --recall-embed-deadline-ms <ms>  Per-request recall query-embedding deadline; slower recalls fall back to FTS5 (default: 800)\n  --breaker-cooldown-ms <ms>  Embedder circuit-breaker open time before a half-open retry (default: 30000)\n  --qdrant-url <url>          Optional Qdrant REST base URL (env: NEP_QDRANT_URL, key: NEP_QDRANT_API_KEY)\n  --qdrant-collection <name>  Qdrant collection name (env: NEP_QDRANT_COLLECTION)\n  --qdrant-timeout-ms <ms>    Qdrant request timeout (default: 2000)\n"
+  TXT_USAGE = "Usage:\n  nepd init [--db <path>]\n  nepd connect <claude-code|codex|cursor|agy|openmausbot|--all> [--dry-run] [--db <path>] [--server <url>]\n  nepd status [--db <path>] [--server <url>]\n  nepd doctor [--db <path>] [--server <url>]\n  nepd recall <entity_id> <query> [--limit N] [--db <path>] [--json]\n  nepd save <entity_id> <text> [--tier core|preference|episodic|working] [--session <id>] [--db <path>]\n  nepd export [--db <path>] [--out <file>]\n  nepd import <file> [--db <path>] [--format nep|agentmemory] [--dry-run]\n  nepd serve [options]\n  nepd mcp [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd hook <session-start|pre-invocation|pre-compact|on-stop> [--db <path>] [--data-dir <dir>] [--entity <id>] [--server <url>] [--format <agy|claude|codex>]\n  nepd --help\n  nepd --version\n\nMCP: `nepd mcp` accepts the serve options below (--listen is ignored) and speaks line-delimited\nJSON-RPC 2.0 on stdin/stdout (diagnostics on stderr); the same tools are served over HTTP at POST /mcp.\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db for serve; $NEP_DB or ~/.local/share/nep/memory.db for mcp)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --canonical-dir <dir>       Canonical Markdown directory for MCP memory_sync_canonical (env: NEP_CANONICAL_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --sq8-fast-scan-threshold <n>  Sq8 fast-scan batch threshold, opt-in; 0 forces scalar (default: 0, env: NEP_SQ8_FAST_SCAN_THRESHOLD)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n  --recall-embed-deadline-ms <ms>  Per-request recall query-embedding deadline; slower recalls fall back to FTS5 (default: 800)\n  --breaker-cooldown-ms <ms>  Embedder circuit-breaker open time before a half-open retry (default: 30000)\n  --qdrant-url <url>          Optional Qdrant REST base URL (env: NEP_QDRANT_URL, key: NEP_QDRANT_API_KEY)\n  --qdrant-collection <name>  Qdrant collection name (env: NEP_QDRANT_COLLECTION)\n  --qdrant-timeout-ms <ms>    Qdrant request timeout (default: 2000)\n"
   ERR_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
   ERR_LISTEN = "nepd: invalid --listen address (expected <ipv4|localhost>:<port>)\n"
   ERR_URL = "nepd: invalid or SSRF-blocked upstream URL\n"
@@ -328,17 +352,22 @@ proof auto rule=func_sig target=30 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=32 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=33 lo=0 hi=0 witness=i64
-proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=34 lo=2 hi=i64,i64 witness=i64
 # --- WAVE4: HOOKS ---
 proof auto rule=func_sig target=36 lo=1 hi=i64 witness=i64
 # --- /WAVE4: HOOKS ---
 proof auto rule=func_sig target=37 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=38 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=39 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=40 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=41 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=12..=25 pre=owned post=owned
 func_region_effect func=1 slots=12..=16 pre=owned post=owned
 func_region_effect func=2 slot=13 pre=owned post=owned
-func_region_effect func=3 slots=1..=27,34..=47 pre=owned post=owned
+func_region_effect func=3 slots=1..=47 pre=owned post=owned
 func_region_effect func=4 slots=26,27 pre=owned post=owned
 func_region_effect func=5 slots=26,27 pre=owned post=owned
 func_region_effect func=6 slot=none pre=owned post=owned
@@ -354,11 +383,13 @@ func_region_effect func=15 slots=35,13 pre=owned post=owned
 func_region_effect func=16 slots=37,38 pre=owned post=owned
 func_region_effect func=17 slots=34,37,38 pre=owned post=owned
 func_region_effect func=18 slot=none pre=owned post=owned
-func_region_effect func=35 slots=1..=27,34..=47 pre=owned post=owned
+func_region_effect func=35 slots=1..=47 pre=owned post=owned
 # --- WAVE4: HOOKS ---
 func_region_effect func=36 slots=5..=25,34,39..=51 pre=owned post=owned
 # --- /WAVE4: HOOKS ---
 func_region_effect func=37 slot=12 pre=owned post=owned
+func_region_effect func=38 slots=5..=25,49..=51 pre=owned post=owned
+func_region_effect func=39 slots=5..=18,49..=51 pre=owned post=owned
 
 # Local function region effects
 func_region_effect func=19 slot=0 pre=owned post=owned
@@ -376,6 +407,9 @@ func_region_effect func=30 slots=0,12..=18,28..=33 pre=owned post=owned
 func_region_effect func=31 slots=17,18,34 pre=owned post=owned
 func_region_effect func=32 slot=0 pre=owned post=owned
 func_region_effect func=33 slot=34 pre=owned post=owned
+func_region_effect func=34 slot=0 pre=owned post=owned
+func_region_effect func=40 slots=0,34 pre=owned post=owned
+func_region_effect func=41 slot=0 pre=owned post=owned
 func_region_effect func=nep::main slots=0..=51 pre=owned post=owned
 
 # Func 19: write_seg(fd, seg_off, seg_len) -> 0
@@ -938,6 +972,7 @@ Block
         Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
         Return 2
       End
+      %alen = Call 34(%alen, CLI_MAX_ARG)
       %i = 0
       Block
         Loop
@@ -970,6 +1005,7 @@ Block
           Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
           Return 2
         End
+        %alen = Call 34(%alen, CLI_MAX_ARG)
         %i = 0
         Block
           Loop
@@ -1199,7 +1235,246 @@ End
 End 1
 # --- END WAVE4: QDRANT COLLECTION NAME CHECK ---
 
-# Func 34: nep::main() -> exit code
+# Func 34: expand_tilde_cli(alen, max_out) -> new_len in srv.cli_arg[0..)
+# Expands leading "~" or "~/..." using $HOME.
+Func 34
+local %alen = 0
+local %mout = 1
+local %tlen = 2
+local %hlen = 3
+local %i = 4
+$f39_l0 = CmpLt %alen 1
+If $f39_l0
+  Return %alen
+End
+$f39_b0 = RegionLoad u8x1 0 0
+$f39_c0 = Cast $f39_b0
+$f39_is_t = CmpEq $f39_c0 126
+$f39_nt = MaskNot $f39_is_t
+If $f39_nt
+  Return %alen
+End
+$f39_g1 = CmpGt %alen 1
+If $f39_g1
+  $f39_b1 = RegionLoad u8x1 0 1
+  $f39_c1 = Cast $f39_b1
+  $f39_is_s = CmpEq $f39_c1 47
+  $f39_ns = MaskNot $f39_is_s
+  If $f39_ns
+    Return %alen
+  End
+End
+%tlen = Sub %alen 1
+%i = 0
+Block
+  Loop
+    $f39_lt1 = CmpLt %i %tlen
+    $f39_dn1 = MaskNot $f39_lt1
+    BrIf $f39_dn1 1
+    $f39_s1 = Add 1 %i
+    $f39_bx = RegionLoad u8x1 0 $f39_s1
+    $f39_d1 = Add CLI_TMP_OFF %i
+    RegionStore u8x1 0 $f39_d1 $f39_bx
+    %i = Add %i 1
+    Br 0
+  End
+End
+%hlen = Call 29(ENV_HOME.off, ENV_HOME.len, 880)
+$f39_tot = Add %hlen %tlen
+$f39_hb = CmpLt %hlen 1
+$f39_ov = CmpGt $f39_tot %mout
+$f39_bad = MaskOr $f39_hb $f39_ov
+If $f39_bad
+  $f39_tb = Cast u8x1 126
+  RegionStore u8x1 0 0 $f39_tb
+  %i = 0
+  Block
+    Loop
+      $f39_lt2 = CmpLt %i %tlen
+      $f39_dn2 = MaskNot $f39_lt2
+      BrIf $f39_dn2 1
+      $f39_s2 = Add CLI_TMP_OFF %i
+      $f39_by = RegionLoad u8x1 0 $f39_s2
+      $f39_d2 = Add 1 %i
+      RegionStore u8x1 0 $f39_d2 $f39_by
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return %alen
+End
+%i = 0
+Block
+  Loop
+    $f39_lt3 = CmpLt %i %tlen
+    $f39_dn3 = MaskNot $f39_lt3
+    BrIf $f39_dn3 1
+    $f39_s3 = Add CLI_TMP_OFF %i
+    $f39_bz = RegionLoad u8x1 0 $f39_s3
+    $f39_d3 = Add %hlen %i
+    RegionStore u8x1 0 $f39_d3 $f39_bz
+    %i = Add %i 1
+    Br 0
+  End
+End
+End $f39_tot
+
+# Func 39: mkdir_parent_cfg_db(path_len) -> 0 (creates parent dirs of ext.buf[3202..+path_len))
+Func 40
+local %plen = 0
+local %last_sl = 1
+local %i = 2
+local %ch = 3
+%last_sl = -1
+%i = 0
+Block
+  Loop
+    $f40_lt = CmpLt %i %plen
+    $f40_dn = MaskNot $f40_lt
+    BrIf $f40_dn 1
+    $f40_sp = Add 3202 %i
+    $f40_b = RegionLoad u8x1 34 $f40_sp
+    %ch = Cast $f40_b
+    $f40_is = CmpEq %ch 47
+    If $f40_is
+      %last_sl = %i
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f40_ns = CmpLt %last_sl 1
+If $f40_ns
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $f40_lt2 = CmpLt %i %last_sl
+    $f40_dn2 = MaskNot $f40_lt2
+    BrIf $f40_dn2 1
+    $f40_sp2 = Add 3202 %i
+    $f40_b2 = RegionLoad u8x1 34 $f40_sp2
+    RegionStore u8x1 0 %i $f40_b2
+    %ch = Cast $f40_b2
+    $f40_sl = CmpEq %ch 47
+    $f40_gt0 = CmpGt %i 0
+    $f40_mk = MaskAnd $f40_sl $f40_gt0
+    If $f40_mk
+      $f40_z = Cast u8x1 0
+      RegionStore u8x1 0 %i $f40_z
+      $f40_c0 = ConstI64 0
+      $f40_tl = Add %i 1
+      $f40_md = ConstI64 493
+      RegionLease u8x1 a=0 b=0
+      $f40_pb = FfiBuf i64x1 a=0 b=ptr_nul c=$f40_c0 d=$f40_tl
+      _ = FfiCall i64x1 a=4 b=$f40_pb c=$f40_md d=none
+      RegionEndLease u8x1 a=0 b=0
+      $f40_sb = Cast u8x1 47
+      RegionStore u8x1 0 %i $f40_sb
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f40_z2 = Cast u8x1 0
+RegionStore u8x1 0 %last_sl $f40_z2
+$f40_c0b = ConstI64 0
+$f40_tl2 = Add %last_sl 1
+$f40_md2 = ConstI64 448
+RegionLease u8x1 a=0 b=0
+$f40_pb2 = FfiBuf i64x1 a=0 b=ptr_nul c=$f40_c0b d=$f40_tl2
+_ = FfiCall i64x1 a=4 b=$f40_pb2 c=$f40_md2 d=none
+RegionEndLease u8x1 a=0 b=0
+End 0
+
+# Func 40: validate_and_sanitize_entity_cli(alen) -> valid_len (0 if ".", "..", traversal, or invalid)
+Func 41
+local %alen = 0
+local %i = 1
+local %ch = 2
+local %prev = 3
+$f41_b0 = CmpLt %alen 1
+$f41_b1 = CmpGt %alen 256
+$f41_bad = MaskOr $f41_b0 $f41_b1
+If $f41_bad
+  Return 0
+End
+$f41_c0b = RegionLoad u8x1 0 0
+$f41_c0 = Cast $f41_c0b
+$f41_d0 = CmpEq $f41_c0 46
+$f41_l1 = CmpEq %alen 1
+$f41_is1 = MaskAnd $f41_d0 $f41_l1
+If $f41_is1
+  Return 0
+End
+$f41_l2 = CmpEq %alen 2
+$f41_ck2 = MaskAnd $f41_d0 $f41_l2
+If $f41_ck2
+  $f41_c1b = RegionLoad u8x1 0 1
+  $f41_c1 = Cast $f41_c1b
+  $f41_d1 = CmpEq $f41_c1 46
+  If $f41_d1
+    Return 0
+  End
+End
+%prev = 0
+%i = 0
+Block
+  Loop
+    $f41_lt = CmpLt %i %alen
+    $f41_dn = MaskNot $f41_lt
+    BrIf $f41_dn 1
+    $f41_b = RegionLoad u8x1 0 %i
+    %ch = Cast $f41_b
+    # Reject control chars, '/', '\', and consecutive '..'
+    $f41_r0 = CmpLt %ch 32
+    $f41_r1 = CmpEq %ch 127
+    $f41_r2 = CmpEq %ch 47
+    $f41_r3 = CmpEq %ch 92
+    $f41_dp0 = CmpEq %ch 46
+    $f41_dp1 = CmpEq %prev 46
+    $f41_dd = MaskAnd $f41_dp0 $f41_dp1
+    $f41_ra = MaskOr $f41_r0 $f41_r1
+    $f41_rb = MaskOr $f41_r2 $f41_r3
+    $f41_rc = MaskOr $f41_ra $f41_rb
+    $f41_rej = MaskOr $f41_rc $f41_dd
+    If $f41_rej
+      Return 0
+    End
+    # Sanitize non-[A-Za-z0-9._-] to '_'
+    $f41_0a = CmpLt %ch 48
+    $f41_0b = CmpGt %ch 57
+    $f41_0n = MaskOr $f41_0a $f41_0b
+    $f41_isd = MaskNot $f41_0n
+    $f41_ua = CmpLt %ch 65
+    $f41_ub = CmpGt %ch 90
+    $f41_un = MaskOr $f41_ua $f41_ub
+    $f41_isu = MaskNot $f41_un
+    $f41_la = CmpLt %ch 97
+    $f41_lb = CmpGt %ch 122
+    $f41_ln = MaskOr $f41_la $f41_lb
+    $f41_isl = MaskNot $f41_ln
+    $f41_dsh = CmpEq %ch 45
+    $f41_und = CmpEq %ch 95
+    $f41_m1 = MaskOr $f41_isd $f41_isu
+    $f41_m2 = MaskOr $f41_isl $f41_dp0
+    $f41_m3 = MaskOr $f41_dsh $f41_und
+    $f41_m4 = MaskOr $f41_m1 $f41_m2
+    $f41_ok = MaskOr $f41_m4 $f41_m3
+    $f41_nok = MaskNot $f41_ok
+    If $f41_nok
+      $f41_us = Cast u8x1 95
+      RegionStore u8x1 0 %i $f41_us
+    End
+    %prev = %ch
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %alen
+
+# Func 41: nep::main() -> exit code
 Func nep::main
 local %argc = 0
 local %alen = 1
@@ -1291,6 +1566,57 @@ If $f32_eq_hook
 End
 # --- /WAVE4: HOOKS ---
 
+# --- WAVE5B: 8 CLI subcommands ---
+$w5_c1 = Call 20(%alen, ARG_INIT.off, ARG_INIT.len)
+$w5_e1 = CmpEq $w5_c1 1
+If $w5_e1
+  %rc = Call cli_ops::run(1, %argc)
+  SysExit %rc
+End
+$w5_c2 = Call 20(%alen, ARG_CONNECT.off, ARG_CONNECT.len)
+$w5_e2 = CmpEq $w5_c2 1
+If $w5_e2
+  %rc = Call cli_io::run(2, %argc)
+  SysExit %rc
+End
+$w5_c3 = Call 20(%alen, ARG_STATUS.off, ARG_STATUS.len)
+$w5_e3 = CmpEq $w5_c3 1
+If $w5_e3
+  %rc = Call cli_ops::run(3, %argc)
+  SysExit %rc
+End
+$w5_c4 = Call 20(%alen, ARG_DOCTOR.off, ARG_DOCTOR.len)
+$w5_e4 = CmpEq $w5_c4 1
+If $w5_e4
+  %rc = Call cli_ops::run(4, %argc)
+  SysExit %rc
+End
+$w5_c5 = Call 20(%alen, ARG_RECALL.off, ARG_RECALL.len)
+$w5_e5 = CmpEq $w5_c5 1
+If $w5_e5
+  %rc = Call cli_ops::run(5, %argc)
+  SysExit %rc
+End
+$w5_c6 = Call 20(%alen, ARG_SAVE.off, ARG_SAVE.len)
+$w5_e6 = CmpEq $w5_c6 1
+If $w5_e6
+  %rc = Call cli_ops::run(6, %argc)
+  SysExit %rc
+End
+$w5_c7 = Call 20(%alen, ARG_EXPORT.off, ARG_EXPORT.len)
+$w5_e7 = CmpEq $w5_c7 1
+If $w5_e7
+  %rc = Call cli_io::run(7, %argc)
+  SysExit %rc
+End
+$w5_c8 = Call 20(%alen, ARG_IMPORT.off, ARG_IMPORT.len)
+$w5_e8 = CmpEq $w5_c8 1
+If $w5_e8
+  %rc = Call cli_io::run(8, %argc)
+  SysExit %rc
+End
+# --- /WAVE5B ---
+
 $f32_is_srv = Call 20(%alen, ARG_SERVE.off, ARG_SERVE.len)
 $f32_tsrv = CmpEq $f32_is_srv 1
 # --- WAVE4: MCP --- `nepd mcp` shares the serve options and runs the Stdio transport
@@ -1335,10 +1661,31 @@ Call nep_ext::init()
 %path_len = DEFAULT_DB.len
 Call 28(CFG_DB_DIR, DEFAULT_DB.off, DEFAULT_DB.len)
 
+# For `nepd mcp`, default DB matches CLI/hooks: $NEP_DB -> $HOME/.local/share/nep/memory.db -> ./nep.db
+$w5_mcp_def = CmpEq %is_mcp 1
+If $w5_mcp_def
+  %alen = Call 29(ENV_DB.off, ENV_DB.len, 880)
+  $w5_hdb = CmpGt %alen 0
+  If $w5_hdb
+    %alen = Call 34(%alen, 880)
+    Call 27(CFG_DB_DIR, 880, %alen)
+    %path_len = %alen
+  Else
+    %alen = Call 29(ENV_HOME.off, ENV_HOME.len, 800)
+    $w5_hhm = CmpGt %alen 0
+    If $w5_hhm
+      %alen = Call 24(SEG_HOMEDB.off, SEG_HOMEDB.len, %alen)
+      Call 27(CFG_DB_DIR, 880, %alen)
+      %path_len = %alen
+    End
+  End
+End
+
 # Read optional environment variables (CLI flags override these below)
 %alen = Call 29(ENV_DATA_DIR.off, ENV_DATA_DIR.len, 880)
 $f32_ed = CmpGt %alen 0
 If $f32_ed
+  %alen = Call 34(%alen, 880)
   Call 27(CFG_DB_DIR, 880, %alen)
   %path_len = %alen
   %tmode = 1
@@ -1540,6 +1887,7 @@ End
 %alen = Call 29(ENV_CA_FILE.off, ENV_CA_FILE.len, 500)
 $f32_eca = CmpGt %alen 0
 If $f32_eca
+  %alen = Call 34(%alen, 500)
   Call 27(CFG_CA_FILE, 500, %alen)
 End
 
@@ -1564,6 +1912,100 @@ If $f32_eqk
   %qd_key_set = 1
 End
 # --- END WAVE4: Qdrant env ---
+
+# --- WAVE5B: canonical-dir & default entity env ---
+%alen = Call 29(ENV_CANON_DIR.off, ENV_CANON_DIR.len, 1000)
+$w5_ecd = CmpGt %alen 0
+If $w5_ecd
+  %alen = Call 34(%alen, 1000)
+  Call 27(CFG_CANON_DIR, 1000, %alen)
+End
+
+# Resolve default entity into ext.buf[CFG_DEF_ENT..]:
+# 1. NEP_DEFAULT_ENTITY (validated & sanitized; ".", "..", traversal -> fallback "default")
+# 2. CWD basename (validated & sanitized) -> 3. "default"
+Call 28(CFG_DEF_ENT, DEF_ENT_FALLBACK.off, DEF_ENT_FALLBACK.len)
+%alen = Call 29(ENV_DEF_ENT.off, ENV_DEF_ENT.len, 256)
+$w5_ede = CmpGt %alen 0
+If $w5_ede
+  %v = Call 41(%alen)
+  $w5_vg0 = CmpGt %v 0
+  If $w5_vg0
+    Call 27(CFG_DEF_ENT, 256, %v)
+  End
+Else
+  # Try getcwd(srv.cli_arg[0..1024), 1024) -> basename
+  $w5_c0 = ConstI64 0
+  $w5_c1k = ConstI64 1024
+  $w5_cwdb = FfiBuf i64x1 a=0 b=ptr_mut c=$w5_c0 d=$w5_c1k
+  $w5_cwdp = FfiCall i64x1 a=3 b=$w5_cwdb c=$w5_c1k d=none
+  $w5_cwok = CmpEq $w5_cwdp 0
+  $w5_ncwok = MaskNot $w5_cwok
+  If $w5_ncwok
+    $w5_cwlen = FfiCall i64x1 a=1 b=$w5_cwdp c=none d=none
+    $w5_cwg0 = CmpGt $w5_cwlen 0
+    $w5_cwl1 = CmpLt $w5_cwlen 1024
+    $w5_cwv = MaskAnd $w5_cwg0 $w5_cwl1
+    If $w5_cwv
+      # Trim trailing '/' and find last '/'
+      %v = $w5_cwlen
+      Block
+        Loop
+          $w5_tg1 = CmpGt %v 1
+          $w5_tdn = MaskNot $w5_tg1
+          BrIf $w5_tdn 1
+          $w5_tm1 = Sub %v 1
+          $w5_tb = RegionLoad u8x1 0 $w5_tm1
+          $w5_tc = Cast $w5_tb
+          $w5_tsl = CmpEq $w5_tc 47
+          $w5_ntsl = MaskNot $w5_tsl
+          BrIf $w5_ntsl 1
+          %v = Sub %v 1
+          Br 0
+        End
+      End
+      %i = Sub %v 1
+      Block
+        Loop
+          $w5_bg0 = CmpLt %i 0
+          BrIf $w5_bg0 1
+          $w5_bb = RegionLoad u8x1 0 %i
+          $w5_bc = Cast $w5_bb
+          $w5_bsl = CmpEq $w5_bc 47
+          BrIf $w5_bsl 1
+          %i = Sub %i 1
+          Br 0
+        End
+      End
+      %i = Add %i 1
+      $w5_blen = Sub %v %i
+      $w5_bg = CmpGt $w5_blen 0
+      $w5_bl = CmpLt $w5_blen 256
+      $w5_bok = MaskAnd $w5_bg $w5_bl
+      If $w5_bok
+        %rc = 0
+        Block
+          Loop
+            $w5_lt2 = CmpLt %rc $w5_blen
+            $w5_dn2 = MaskNot $w5_lt2
+            BrIf $w5_dn2 1
+            $w5_sp2 = Add %i %rc
+            $w5_b2 = RegionLoad u8x1 0 $w5_sp2
+            RegionStore u8x1 0 %rc $w5_b2
+            %rc = Add %rc 1
+            Br 0
+          End
+        End
+        %v = Call 41($w5_blen)
+        $w5_cv0 = CmpGt %v 0
+        If $w5_cv0
+          Call 27(CFG_DEF_ENT, 256, %v)
+        End
+      End
+    End
+  End
+End
+# --- /WAVE5B env ---
 
 # Parse serve CLI flags (overrides env vars)
 %saw_db = 0
@@ -1610,6 +2052,7 @@ Block
         Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
         SysExit 2
       End
+      %alen = Call 34(%alen, 880)
       Call 27(CFG_DB_DIR, 880, %alen)
       %path_len = %alen
       %tmode = 0
@@ -1637,6 +2080,7 @@ Block
           Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
           SysExit 2
         End
+        %alen = Call 34(%alen, 880)
         Call 27(CFG_DB_DIR, 880, %alen)
         %path_len = %alen
         %tmode = 1
@@ -2059,6 +2503,7 @@ Block
           Call 19(2, ERR_OPT.off, ERR_OPT.len)
           SysExit 2
         End
+        %alen = Call 34(%alen, 500)
         Call 27(CFG_CA_FILE, 500, %alen)
         %idx = Add %idx 1
         %matched = 1
@@ -2235,6 +2680,33 @@ Block
       End
     End
 
+    # --- WAVE5B: --canonical-dir ---
+    $w5_um46 = CmpEq %matched 0
+    If $w5_um46
+      $w5_f46 = Call 20(%alen, ARG_CANON_DIR.off, ARG_CANON_DIR.len)
+      $w5_m46 = CmpEq $w5_f46 1
+      If $w5_m46
+        %idx = Add %idx 1
+        $w5_nx46 = CmpLt %idx %argc
+        $w5_ms46 = MaskNot $w5_nx46
+        If $w5_ms46
+          Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
+          SysExit 2
+        End
+        %alen = SysArgv %idx 0 0 1000
+        $w5_b46 = CmpLt %alen 1
+        If $w5_b46
+          Call 19(2, ERR_OPT.off, ERR_OPT.len)
+          SysExit 2
+        End
+        %alen = Call 34(%alen, 1000)
+        Call 27(CFG_CANON_DIR, 1000, %alen)
+        %idx = Add %idx 1
+        %matched = 1
+      End
+    End
+    # --- /WAVE5B flags ---
+
     $f32_unk = CmpEq %matched 0
     If $f32_unk
       Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
@@ -2383,6 +2855,10 @@ If $f32_is_dir
   End
   %rc = Call tenant_pool::configure_dir(%path_len)
 Else
+  $w5_mcp_mk = CmpEq %is_mcp 1
+  If $w5_mcp_mk
+    Call 40(%path_len)
+  End
   %i = 0
   Block
     Loop

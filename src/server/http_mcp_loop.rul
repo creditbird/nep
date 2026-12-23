@@ -1,5 +1,5 @@
 # NEP Wave 3: Non-Blocking Epoll HTTP/1.1 Event Loop, Multi-Tenant & Debounce/Extractor Dispatcher
-# Capability: cap NET|CLOCK|STDIO|TASK|FFI|DIVERGE (4 owned regions, 0 new regions)
+# Capability: cap NET|CLOCK|STDIO|FS_READ|TASK|FFI|DIVERGE (4 owned regions, 0 new regions)
 #
 # Endpoints served:
 #   - GET  /health
@@ -20,7 +20,7 @@
 #       [0]=fd, [1]=state (0=FREE, 1=READING, 2=WAIT_WRITER, 3=WAIT_DEB_INGEST, 4=WAIT_DEB_FLUSH),
 #       [2]=rx_len, [3]=ka, [4]=req_id, [5]=last_ns, [6]=op, [7]=req_start_ns (READING) / ent_len (WAIT_*)
 
-cap NET|CLOCK|STDIO|TASK|FFI|DIVERGE
+cap NET|CLOCK|STDIO|FS_READ|TASK|FFI|DIVERGE
 default fg=1 pol=simd
 
 const EPOLL_EV_CAP = 512
@@ -44,6 +44,10 @@ const TAIL_MCP_IDLEN = 520
 const TAIL_MCP_KA = 528
 const TAIL_MCP_ID = 536
 const MCP_ID_OFF = 788480
+const DEF_ENT_OFF = 788608
+const META_DEF_ENT_LEN = 22
+const CFG_DEF_ENT = 256000
+const CFG_CANON_DIR = 256512
 const MCP_LINE_BUF = 524288
 const MCP_LINE_CAP = 500000
 const MCP_PUMP_MAX = 1200
@@ -136,6 +140,8 @@ const ROUTE_INGEST = 4
 const ROUTE_FEEDBACK = 5
 const ROUTE_INVALIDATE = 6
 const ROUTE_FLUSH = 7
+const ROUTE_LIST_ENTITIES = 9
+const ROUTE_SYNC_CANONICAL = 10
 
 const OP_INGEST = 2
 const OP_FEEDBACK = 3
@@ -199,6 +205,13 @@ import region tls.slots 37
 import region tls.cipher 38
 import region tls.plain 39
 import region tls.str 40
+# --- WAVE5B: canonical sync & list_entities (existing regions, +0 new) ---
+import region canon.buf 41
+import region canon.stat 42
+import region sha256.msg 43
+import region sha256.key 44
+import region sha256.out 45
+import region sha256.state 46
 
 # Imported functions (0..32)
 import func http_wire::init 0
@@ -240,6 +253,9 @@ import func mcp_proto::rewrite_path 74
 import func mcp_proto::prepare 75
 import func mcp_proto::wrap_result 76
 import func mcp_proto::deframe_stdio 77
+import func nep_repo::list_entities 81
+import func nep_canon::init 82
+import func nep_canon::sync_dir 83
 
 # Exported server entrypoint
 export func nep_server::serve 73
@@ -339,6 +355,12 @@ data seg 0 {
   J_ING_EMPTY = "\",\"episode_id\":0,\"added_count\":0,\"superseded_count\":0,\"memory_ids\":[]}"
   J_COMMA = ","
   J_RBRACE = "}"
+  J_CANON_NC = "{\"error\":\"canonical_dir_not_configured\",\"status\":400}"
+  J_SYNC_0 = "{\"status\":\"ok\",\"scanned\":"
+  J_SYNC_1 = ",\"inserted\":"
+  J_SYNC_2 = ",\"updated\":"
+  J_SYNC_3 = ",\"unchanged\":"
+  J_SYNC_4 = ",\"pruned\":"
 }
 
 # Region declarations (local 0..3 + imported 4..40)
@@ -383,6 +405,12 @@ proof auto rule=region_decl target=37 lo=0 hi=256 witness=i64:plain
 proof auto rule=region_decl target=38 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=39 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=40 lo=0 hi=8192 witness=u8:plain
+proof auto rule=region_decl target=41 lo=0 hi=2097152 witness=u8:plain
+proof auto rule=region_decl target=42 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=43 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=44 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=45 lo=0 hi=4096 witness=u8:plain
+proof auto rule=region_decl target=46 lo=0 hi=256 witness=i64:plain
 
 # Imported function signatures (0..32)
 proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -469,6 +497,12 @@ proof auto rule=func_sig target=77 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=78 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=79 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_server::serve_stdio lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=81 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=82 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=83 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=84 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=85 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=86 lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match)
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -508,6 +542,9 @@ func_region_effect func=74 slot=4 pre=owned post=owned
 func_region_effect func=75 slots=4..=10 pre=owned post=owned
 func_region_effect func=76 slots=4,5,6 pre=owned post=owned
 func_region_effect func=77 slots=5,6 pre=owned post=owned
+func_region_effect func=81 slots=5,11,12,14 pre=owned post=owned
+func_region_effect func=82 slots=41..=46 pre=owned post=owned
+func_region_effect func=83 slots=12..=17,41..=46 pre=owned post=owned
 
 # Local function region effects
 func_region_effect func=33 slot=10 pre=owned post=owned
@@ -534,8 +571,8 @@ func_region_effect func=53 slots=2..=25,27..=30 pre=owned post=owned
 func_region_effect func=54 slots=2..=10,16,19,25,27,29,30 pre=owned post=owned
 func_region_effect func=55 slots=2..=10,16,25,27,29 pre=owned post=owned
 func_region_effect func=56 slots=2..=10,16,25,27,29,30 pre=owned post=owned
-func_region_effect func=57 slots=0..=40 pre=owned post=owned
-func_region_effect func=58 slots=0,2..=40 pre=owned post=owned
+func_region_effect func=57 slots=0..=46 pre=owned post=owned
+func_region_effect func=58 slots=0,2..=46 pre=owned post=owned
 func_region_effect func=59 slot=27 pre=owned post=owned
 func_region_effect func=60 slot=30 pre=owned post=owned
 func_region_effect func=61 slot=30 pre=owned post=owned
@@ -547,13 +584,16 @@ func_region_effect func=66 slots=4..=10,16,27,29 pre=owned post=owned
 func_region_effect func=67 slots=25,29 pre=owned post=owned
 func_region_effect func=68 slots=2..=10,16,27,29,30 pre=owned post=owned
 func_region_effect func=69 slots=2,3,7..=10,26,30 pre=owned post=owned
-func_region_effect func=70 slots=0,2..=30,32..=40 pre=owned post=owned
+func_region_effect func=70 slots=0,2..=30,32..=46 pre=owned post=owned
 func_region_effect func=71 slots=2,3 pre=owned post=owned
-func_region_effect func=72 slots=0..=40 pre=owned post=owned
-func_region_effect func=nep_server::serve slots=0..=40 pre=owned post=owned
+func_region_effect func=72 slots=0..=46 pre=owned post=owned
+func_region_effect func=nep_server::serve slots=0..=46 pre=owned post=owned
 func_region_effect func=78 slots=2..=6 pre=owned post=owned
-func_region_effect func=79 slots=0..=40 pre=owned post=owned
-func_region_effect func=nep_server::serve_stdio slots=0..=40 pre=owned post=owned
+func_region_effect func=79 slots=0..=46 pre=owned post=owned
+func_region_effect func=nep_server::serve_stdio slots=0..=46 pre=owned post=owned
+func_region_effect func=84 slots=4,6,27,41..=46 pre=owned post=owned
+func_region_effect func=85 slots=4..=17,27..=29 pre=owned post=owned
+func_region_effect func=86 slots=4..=17,27..=29,41..=46 pre=owned post=owned
 
 # Func 33: put_json_key(seg_off, seg_len) -> seg_len (copies key into json.out[0..seg_len])
 Func 33
@@ -4886,7 +4926,8 @@ Block
     %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
     %tot_req = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
     %queued = 0
-    $w4_isr = CmpLt %route 8
+    $w4_eq8 = CmpEq %route 8
+    $w4_isr = MaskNot $w4_eq8
     $w4_mc = MaskAnd $w4_hasd $w4_isr
     If $w4_mc
       Call 64(%slot, TAIL_MCP_FLAG, 1)
@@ -4994,7 +5035,17 @@ Block
                     %next_req_id = Add %next_req_id 1
                     %queued = Call 68(%slot, %next_req_id)
                   Else
-                    Call http_wire::write_error(404, 0)
+                    $f70_r9 = CmpEq %route ROUTE_LIST_ENTITIES
+                    If $f70_r9
+                      Call 85(%ka)
+                    Else
+                      $f70_r10 = CmpEq %route ROUTE_SYNC_CANONICAL
+                      If $f70_r10
+                        Call 86(%ka)
+                      Else
+                        Call http_wire::write_error(404, 0)
+                      End
+                    End
                   End
                 End
               End
@@ -5592,6 +5643,7 @@ RegionNew u8x1 2 CONN_RX_CAP
 RegionNew i64x1 3 CONN_META_CAP
 Call http_wire::init()
 Call json::init()
+Call 84()
 
 # Create non-blocking IPv4 TCP socket
 %lfd = SysSocket AF_INET SOCK_STREAM SOCK_NONBLOCK
@@ -6250,6 +6302,7 @@ RegionNew u8x1 2 CONN_RX_CAP
 RegionNew i64x1 3 CONN_META_CAP
 Call http_wire::init()
 Call json::init()
+Call 84()
 %epfd = SysEpollCreate 0
 $f80_t1 = CmpLt %epfd 0
 If $f80_t1
@@ -6438,4 +6491,200 @@ Block
 End
 SysClose %io_ep
 SysClose %epfd
+End 0
+
+# Func 84: init_wave5_mcp() -> 0 (loads default entity from ext.buf[CFG_DEF_ENT] into srv.rx & inits canon)
+Func 84
+local %lo = 0
+local %hi = 1
+local %dlen = 2
+local %i = 3
+$f84_b0 = RegionLoad u8x1 27 CFG_DEF_ENT
+$f84_p1 = Add CFG_DEF_ENT 1
+$f84_b1 = RegionLoad u8x1 27 $f84_p1
+%lo = Cast $f84_b0
+%hi = Cast $f84_b1
+$f84_hs = Shl %hi 8
+%dlen = BitOr %lo $f84_hs
+$f84_g0 = CmpGt %dlen 0
+$f84_l256 = CmpGt %dlen 256
+$f84_le256 = MaskNot $f84_l256
+$f84_ok = MaskAnd $f84_g0 $f84_le256
+If $f84_ok
+  %i = 0
+  Block
+    Loop
+      $f84_lt = CmpLt %i %dlen
+      $f84_dn = MaskNot $f84_lt
+      BrIf $f84_dn 1
+      $f84_s0 = Add CFG_DEF_ENT 2
+      $f84_sp = Add $f84_s0 %i
+      $f84_b = RegionLoad u8x1 27 $f84_sp
+      $f84_dp = Add DEF_ENT_OFF %i
+      RegionStore u8x1 4 $f84_dp $f84_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  RegionStore i64x1 6 META_DEF_ENT_LEN %dlen
+Else
+  RegionStore i64x1 6 META_DEF_ENT_LEN 0
+End
+Call nep_canon::init()
+End 0
+
+# Func 85: handle_list_entities(ka) -> 0
+Func 85
+local %ka = 0
+local %blen = 1
+local %has_j = 2
+local %tid_len = 3
+local %sr_rc = 4
+local %rlen = 5
+%blen = RegionLoad i64x1 6 META_BODY_LEN
+%has_j = 0
+$f85_hb = CmpGt %blen 0
+If $f85_hb
+  $f85_pok = Call 52()
+  $f85_pbad = CmpLt $f85_pok 0
+  If $f85_pbad
+    Return 0
+  End
+  %has_j = 1
+End
+%tid_len = Call 66(%has_j)
+$f85_tb = CmpLt %tid_len 0
+If $f85_tb
+  Return 0
+End
+%sr_rc = Call tenant_pool::select_reader(%tid_len)
+$f85_ok = CmpEq %sr_rc 0
+If $f85_ok
+  %rlen = Call nep_repo::list_entities()
+  $f85_err = CmpLt %rlen 0
+  If $f85_err
+    Call http_wire::write_error(500, 5)
+  Else
+    $f85_fin = Call http_wire::finalize_json_ok(%rlen, %ka)
+    $f85_fbad = CmpLt $f85_fin 0
+    If $f85_fbad
+      Call http_wire::write_error(500, 6)
+    End
+  End
+Else
+  $f85_400 = CmpEq %sr_rc -400
+  If $f85_400
+    Call http_wire::write_error(400, 17)
+  Else
+    $f85_403 = CmpEq %sr_rc -403
+    If $f85_403
+      Call http_wire::write_error(403, 17)
+    Else
+      Call http_wire::write_error(500, 5)
+    End
+  End
+End
+End 0
+
+# Func 86: handle_sync_canonical(ka) -> 0
+Func 86
+local %ka = 0
+local %blen = 1
+local %has_j = 2
+local %tid_len = 3
+local %sr_rc = 4
+local %dlen = 5
+local %i = 6
+local %rc = 7
+local %pos = 8
+%blen = RegionLoad i64x1 6 META_BODY_LEN
+%has_j = 0
+$f86_hb = CmpGt %blen 0
+If $f86_hb
+  $f86_pok = Call 52()
+  $f86_pbad = CmpLt $f86_pok 0
+  If $f86_pbad
+    Return 0
+  End
+  %has_j = 1
+End
+%tid_len = Call 66(%has_j)
+$f86_tb = CmpLt %tid_len 0
+If $f86_tb
+  Return 0
+End
+%sr_rc = Call tenant_pool::select_reader(%tid_len)
+$f86_ok = CmpEq %sr_rc 0
+$f86_nok = MaskNot $f86_ok
+If $f86_nok
+  $f86_400 = CmpEq %sr_rc -400
+  If $f86_400
+    Call http_wire::write_error(400, 17)
+  Else
+    $f86_403 = CmpEq %sr_rc -403
+    If $f86_403
+      Call http_wire::write_error(403, 17)
+    Else
+      Call http_wire::write_error(500, 5)
+    End
+  End
+  Return 0
+End
+$f86_b0 = RegionLoad u8x1 27 CFG_CANON_DIR
+$f86_p1 = Add CFG_CANON_DIR 1
+$f86_b1 = RegionLoad u8x1 27 $f86_p1
+$f86_lo = Cast $f86_b0
+$f86_hi = Cast $f86_b1
+$f86_hs = Shl $f86_hi 8
+%dlen = BitOr $f86_lo $f86_hs
+$f86_d0 = CmpLt %dlen 1
+$f86_d1 = CmpGt %dlen 1000
+$f86_dbad = MaskOr $f86_d0 $f86_d1
+If $f86_dbad
+  Call http_wire::write_error(400, 21)
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $f86_lt = CmpLt %i %dlen
+    $f86_dn = MaskNot $f86_lt
+    BrIf $f86_dn 1
+    $f86_s0 = Add CFG_CANON_DIR 2
+    $f86_sp = Add $f86_s0 %i
+    $f86_cb = RegionLoad u8x1 27 $f86_sp
+    RegionStore u8x1 41 %i $f86_cb
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call nep_canon::sync_dir(%dlen)
+$f86_sok = CmpEq %rc 0
+$f86_sbad = MaskNot $f86_sok
+If $f86_sbad
+  Call http_wire::write_error(500, 5)
+  Return 0
+End
+$f86_sc = RegionLoad i64x1 42 16
+$f86_in = RegionLoad i64x1 42 17
+$f86_up = RegionLoad i64x1 42 18
+$f86_uc = RegionLoad i64x1 42 19
+$f86_pr = RegionLoad i64x1 42 20
+%pos = Call 46(J_SYNC_0.off, J_SYNC_0.len, TX_BODY_OFF)
+%pos = Call http_wire::tx_append_i64($f86_sc, %pos)
+%pos = Call 46(J_SYNC_1.off, J_SYNC_1.len, %pos)
+%pos = Call http_wire::tx_append_i64($f86_in, %pos)
+%pos = Call 46(J_SYNC_2.off, J_SYNC_2.len, %pos)
+%pos = Call http_wire::tx_append_i64($f86_up, %pos)
+%pos = Call 46(J_SYNC_3.off, J_SYNC_3.len, %pos)
+%pos = Call http_wire::tx_append_i64($f86_uc, %pos)
+%pos = Call 46(J_SYNC_4.off, J_SYNC_4.len, %pos)
+%pos = Call http_wire::tx_append_i64($f86_pr, %pos)
+%pos = Call 46(J_RBRACE.off, J_RBRACE.len, %pos)
+$f86_rl = Sub %pos TX_BODY_OFF
+$f86_fin = Call http_wire::finalize_json_ok($f86_rl, %ka)
+$f86_fbad = CmpLt $f86_fin 0
+If $f86_fbad
+  Call http_wire::write_error(500, 6)
+End
 End 0

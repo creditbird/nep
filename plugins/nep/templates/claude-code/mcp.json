@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "nep": {
+      "command": "nepd",
+      "args": ["mcp"],
+      "transport": "stdio"
+    }
+  }
+}

@@ -2,7 +2,7 @@
   "mcpServers": {
     "nep": {
       "command": "nepd",
-      "args": ["mcp", "--db", "~/.local/share/nep/memory.db"],
+      "args": ["mcp"],
       "transport": "stdio"
     }
   },

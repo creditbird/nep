@@ -1,0 +1,10 @@
+# Codex CLI (~/.codex/config.toml) template for NEP MCP server
+# Or run: nepd connect codex
+
+[mcp_servers.nep]
+command = "nepd"
+args = ["mcp"]
+
+# Alternative: connect to a running `nepd serve` daemon over Streamable HTTP
+# [mcp_servers.nep]
+# url = "http://127.0.0.1:8080/mcp"

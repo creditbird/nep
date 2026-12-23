@@ -103,6 +103,7 @@ const OFF_NON_SQ8 = 983040
 const SQ8_MAX_BATCH = 512
 const SQ8_RERANK_K = 60
 const SQ8_BATCH_IDS_OFF = 512
+const STMT_LIST_ENTITIES = 15
 
 # 1 new region owned by this module
 export region nep.hit_text 0
@@ -165,6 +166,7 @@ export func nep_repo::close_db 53
 export func nep_repo::get_context_bundle 54
 export func nep_repo::recall 55
 export func nep_repo::set_sq8_threshold 58
+export func nep_repo::list_entities 62
 
 # libc FFI for NEP_SQ8_FAST_SCAN_THRESHOLD env read (worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getenv" params=ptr_nul ret=i64 worker_safe=true
@@ -192,6 +194,7 @@ data seg 0 {
   Q_VEC_SCAN_ALL = "SELECT id, embedding FROM memories WHERE entity_id = ?1 AND embedding IS NOT NULL ORDER BY id ASC"
   Q_MEM_BY_ID = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until FROM memories WHERE id = ?1 AND entity_id = ?2"
   ENV_SQ8_THR = "NEP_SQ8_FAST_SCAN_THRESHOLD"
+  Q_LIST_ENTITIES = "SELECT e.entity_id, COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.id IS NOT NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='core' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='preference' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='episodic' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='working' THEN 1 ELSE 0 END), 0), MAX(COALESCE(MAX(s.updated_at), 0), COALESCE(MAX(m.last_accessed_at), 0), COALESCE(MAX(m.created_at), 0)) AS upd FROM (SELECT entity_id FROM memories UNION SELECT entity_id FROM entity_summaries) e LEFT JOIN memories m ON m.entity_id = e.entity_id LEFT JOIN entity_summaries s ON s.entity_id = e.entity_id GROUP BY e.entity_id ORDER BY upd DESC, e.entity_id ASC LIMIT 256"
   T_CORE = "core"
   T_PREF = "preference"
   T_EPIS = "episodic"
@@ -250,6 +253,15 @@ data seg 0 {
   J_VU_NULL_E = ",\"valid_until\":null}"
   J_RBRACK_BRACE = "]}"
   S_OR = " OR "
+  J_LE_HEAD = "{\"entities\":["
+  J_LE_ENT = "{\"entity_id\":\""
+  J_LE_ACT = "\",\"active_count\":"
+  J_LE_T0 = ",\"tiers\":{\"core\":"
+  J_LE_T1 = ",\"preference\":"
+  J_LE_T2 = ",\"episodic\":"
+  J_LE_T3 = ",\"working\":"
+  J_LE_UPD = "},\"updated_at\":"
+  J_LE_CNT = "],\"count\":"
 }
 
 # Region declarations (local 0 + imported 1..14)
@@ -334,6 +346,7 @@ proof auto rule=func_sig target=nep_repo::set_sq8_threshold lo=1 hi=i64 witness=
 proof auto rule=func_sig target=59 lo=4 hi=i64,i64,i64,f64 witness=i64
 proof auto rule=func_sig target=60 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=61 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_repo::list_entities lo=0 hi=0 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=4 pre=owned post=owned
@@ -400,6 +413,7 @@ func_region_effect func=nep_repo::set_sq8_threshold slot=0 pre=owned post=owned
 func_region_effect func=59 slots=10,11 pre=owned post=owned
 func_region_effect func=60 slots=5,7,8,9,10,11 pre=owned post=owned
 func_region_effect func=61 slots=0,1,3,5,7,8,9,10,11 pre=owned post=owned
+func_region_effect func=nep_repo::list_entities slots=0,1,3,14 pre=owned post=owned
 
 # Func 31: store_u16_hit(off, val) -> 0
 Func 32
@@ -1645,6 +1659,7 @@ If $fn15_t_61h
   Return %rc
 End
 %rc = Call 35(Q_MEM_BY_ID.off, Q_MEM_BY_ID.len, STMT_MEM_BY_ID)
+%rc = Call 35(Q_LIST_ENTITIES.off, Q_LIST_ENTITIES.len, STMT_LIST_ENTITIES)
 End %rc
 
 # Func 47: nep_repo::close_db() -> rc
@@ -3339,3 +3354,104 @@ Block
   End
 End
 End %n_total
+# Func 56: nep_repo::list_entities() -> JSON body_len at srv.tx[256..] or -1
+Func nep_repo::list_entities
+local %pos = 0
+local %cnt = 1
+local %rc = 2
+local %elen = 3
+local %i = 4
+local %act = 5
+local %cc = 6
+local %cp = 7
+local %ce = 8
+local %cw = 9
+local %upd = 10
+
+%pos = Call 36(J_LE_HEAD.off, J_LE_HEAD.len, TX_BODY_OFF)
+$f56_p0 = CmpLt %pos 0
+If $f56_p0
+  Return -1
+End
+
+Call sqlitx::reset(STMT_LIST_ENTITIES)
+%cnt = 0
+Block
+  Loop
+    %rc = Call sqlitx::step(STMT_LIST_ENTITIES)
+    $f56_row = CmpEq %rc SQLITE_ROW
+    $f56_done = MaskNot $f56_row
+    BrIf $f56_done 1
+
+    $f56_gt0 = CmpGt %cnt 0
+    If $f56_gt0
+      %pos = Call 36(J_COMMA.off, J_COMMA.len, %pos)
+    End
+
+    %elen = Call sqlitx::column_text(STMT_LIST_ENTITIES, 0)
+    $f56_eneg = CmpLt %elen 0
+    If $f56_eneg
+      %elen = 0
+    End
+    $f56_ebig = CmpGt %elen 256
+    If $f56_ebig
+      %elen = 256
+    End
+    %i = 0
+    Block
+      Loop
+        $f56_lt = CmpLt %i %elen
+        $f56_dn = MaskNot $f56_lt
+        BrIf $f56_dn 1
+        $f56_b = RegionLoad u8x1 3 %i
+        $f56_dp = Add OFF_ENT %i
+        RegionStore u8x1 0 $f56_dp $f56_b
+        %i = Add %i 1
+        Br 0
+      End
+    End
+
+    %act = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 1)
+    %cc = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 2)
+    %cp = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 3)
+    %ce = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 4)
+    %cw = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 5)
+    %upd = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 6)
+
+    %pos = Call 36(J_LE_ENT.off, J_LE_ENT.len, %pos)
+    %pos = Call 37(OFF_ENT, %elen, %pos)
+    %pos = Call 36(J_LE_ACT.off, J_LE_ACT.len, %pos)
+    %pos = Call http_wire::tx_append_i64(%act, %pos)
+    %pos = Call 36(J_LE_T0.off, J_LE_T0.len, %pos)
+    %pos = Call http_wire::tx_append_i64(%cc, %pos)
+    %pos = Call 36(J_LE_T1.off, J_LE_T1.len, %pos)
+    %pos = Call http_wire::tx_append_i64(%cp, %pos)
+    %pos = Call 36(J_LE_T2.off, J_LE_T2.len, %pos)
+    %pos = Call http_wire::tx_append_i64(%ce, %pos)
+    %pos = Call 36(J_LE_T3.off, J_LE_T3.len, %pos)
+    %pos = Call http_wire::tx_append_i64(%cw, %pos)
+    %pos = Call 36(J_LE_UPD.off, J_LE_UPD.len, %pos)
+    %pos = Call http_wire::tx_append_i64(%upd, %pos)
+    %pos = Call 36(J_RBRACE.off, J_RBRACE.len, %pos)
+
+    $f56_ovf = CmpLt %pos 0
+    If $f56_ovf
+      Call sqlitx::reset(STMT_LIST_ENTITIES)
+      Return -1
+    End
+
+    %cnt = Add %cnt 1
+    Br 0
+  End
+End
+Call sqlitx::reset(STMT_LIST_ENTITIES)
+
+%pos = Call 36(J_LE_CNT.off, J_LE_CNT.len, %pos)
+%pos = Call http_wire::tx_append_i64(%cnt, %pos)
+%pos = Call 36(J_RBRACE.off, J_RBRACE.len, %pos)
+$f56_bad = CmpLt %pos TX_BODY_OFF
+If $f56_bad
+  Return -1
+End
+$f56_blen = Sub %pos TX_BODY_OFF
+End $f56_blen

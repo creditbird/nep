@@ -472,6 +472,9 @@ data seg 0 {
   MT_E5_2 = "{\"name\":\"memory_save\""
   MT_E5_3 = "{\"name\":\"memory_record_feedback\""
   MT_E5_4 = "{\"name\":\"memory_invalidate_fact\""
+  MT_E5_4B = "{\"name\":\"memory_list_entities\""
+  MT_E5_4C = "{\"name\":\"memory_sync_canonical\""
+  MT_E5_4D = "{\"name\":\"memory_flush\""
   MT_E5_5 = "\"inputSchema\":{\"type\":\"object\""
   MT_E5_6 = "\"additionalProperties\":false}}]}}"
   MT_B6 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":"
@@ -521,7 +524,8 @@ data seg 0 {
   MT_B26 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_invalidate_fact\",\"arguments\":{\"entity_id\":\"e1\",\"memory_id\":3}}}"
   MT_X26_0 = "\"memory_id\":3}"
   MT_B27 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\"}}"
-  MT_X27_0 = "{}"
+  MT_X27_0 = "{\"entity_id\":\"default\"}"
+  MT_DEF_ENT = "default"
   MT_B28 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_get_context_bundle\",\"arguments\":{\"entity_id\":\"e-1\",\"tenant_id\":\"acme\"}}}"
   MT_ENT1 = "e-1"
   MT_TEN1 = "acme"
@@ -3353,7 +3357,7 @@ Call 56(MT_H_OK.off, MT_H_OK.len, MT_B27.off, MT_B27.len)
 $f62_t211 = Call mcp_proto::prepare()
 $f62_t212 = CmpEq $f62_t211 4
 $f62_t213 = RegionLoad i64x1 22 6
-$f62_t214 = CmpEq $f62_t213 2
+$f62_t214 = CmpEq $f62_t213 23
 $f62_t215 = RegionLoad i64x1 22 6
 $f62_t216 = Call 58(MT_X27_0.off, MT_X27_0.len, $f62_t215)
 $f62_t217 = CmpEq $f62_t216 1
@@ -3413,10 +3417,13 @@ End
 %pass_ = Add %pass_ 1
 Call 56(MT_H_OK.off, MT_H_OK.len, MT_B31.off, MT_B31.len)
 $f62_t251 = Call mcp_proto::prepare()
-$f62_t252 = CmpEq $f62_t251 8
-$f62_t253 = Call 57(MT_E31_0.off, MT_E31_0.len)
-$f62_t254 = CmpEq $f62_t253 1
-$f62_t255 = MaskAnd $f62_t252 $f62_t254
+$f62_t252 = CmpEq $f62_t251 2
+$f62_t253 = RegionLoad i64x1 22 8
+$f62_t253b = CmpEq $f62_t253 7
+$f62_t254 = Call 59(786432, MT_DEF_ENT.off, MT_DEF_ENT.len)
+$f62_t254b = CmpEq $f62_t254 1
+$f62_t255a = MaskAnd $f62_t252 $f62_t253b
+$f62_t255 = MaskAnd $f62_t255a $f62_t254b
 $f62_t256 = MaskNot $f62_t255
 If $f62_t256
   Return -131

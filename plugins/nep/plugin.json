@@ -1,13 +1,30 @@
 {
   "name": "nep",
   "version": "0.1.0",
-  "description": "NEP memory plugin: injects entity memory at session start, recalls relevant memories before each model call, and records finished turns.",
+  "description": "NEP memory plugin: universal MCP server (8 tools), lifecycle hooks, rules, skills, and multi-agent configuration templates for Claude Code, Codex CLI, Cursor, Antigravity CLI, and OpenMausBot.",
   "license": "Apache-2.0 OR MIT",
   "components": {
     "mcpServers": "mcp_config.json",
     "hooks": "hooks.json",
     "rules": "rules/AGENTS.md",
-    "skills": ["skills/memory-usage"]
+    "skills": ["skills/memory-usage"],
+    "templates": {
+      "claude-code": [
+        "templates/claude-code/mcp.json",
+        "templates/claude-code/settings.json"
+      ],
+      "codex": [
+        "templates/codex/config.toml"
+      ],
+      "cursor": [
+        "templates/cursor/mcp.json",
+        "templates/cursor/nep-memory.mdc"
+      ],
+      "antigravity": [
+        "templates/antigravity/mcp_config.json",
+        "templates/antigravity/hooks.json"
+      ]
+    }
   },
   "requires": {
     "binaries": ["nepd"]
