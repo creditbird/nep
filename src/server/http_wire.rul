@@ -1,0 +1,1645 @@
+# NEP Wave 1: Minimal HTTP/1.1 Wire Parser & JSON/Response Formatter
+# Capability: cap 0x0 (pure compute, LoopBound-verified, exactly 3 regions)
+#
+# Regions (3 total):
+#   - srv.rx       (slot 0, u8:plain,  0..1048576): raw HTTP request [0..524288)
+#                                                   + URL-decoded entity_id [786432..787456)
+#   - srv.tx       (slot 1, u8:plain,  0..4194304): HTTP response buffer (JSON body at [256..))
+#   - srv.req_meta (slot 2, i64:plain, 0..64):      parsed request & tx metadata:
+#       [0]  status_code     (200=ok, -1=incomplete, 400/404/405/413/500)
+#       [1]  method_code     (1=GET, 2=POST, 9=other)
+#       [2]  route_code      (1=/health, 2=/v1/context/{entity_id}, 3=/v1/recall)
+#       [3]  hdr_end_off     (offset right after \r\n\r\n)
+#       [4]  content_length  (parsed Content-Length, 0 if absent)
+#       [5]  body_off        (= hdr_end_off)
+#       [6]  body_len        (= content_length)
+#       [7]  entity_id_off   (786432 when route_code == 2)
+#       [8]  entity_id_len   (URL-decoded byte length)
+#       [9]  tx_len          (total bytes to send from srv.tx[tx_start..tx_start+tx_len])
+#       [10] keep_alive      (1=keep-alive, 0=close)
+#       [11] tx_start        (starting byte offset in srv.tx)
+#       [12] f64_status      (0=ok, -1=invalid number in parse_f64_span)
+
+cap 0x0
+default fg=1 pol=simd
+
+const RX_CAP = 1048576
+const TX_CAP = 4194304
+const META_CAP = 64
+const MAX_REQ_BYTES = 524288
+const MAX_HDR_BYTES = 16384
+const MAX_BODY_BYTES = 507904
+const ENTITY_DST_OFF = 786432
+const MAX_ENTITY_LEN = 256
+const TX_BODY_HEADROOM = 256
+
+const META_STATUS = 0
+const META_METHOD = 1
+const META_ROUTE = 2
+const META_HDR_END = 3
+const META_CONTENT_LEN = 4
+const META_BODY_OFF = 5
+const META_BODY_LEN = 6
+const META_ENTITY_OFF = 7
+const META_ENTITY_LEN = 8
+const META_TX_LEN = 9
+const META_KEEP_ALIVE = 10
+const META_TX_START = 11
+const META_F64_STATUS = 12
+
+const METHOD_GET = 1
+const METHOD_POST = 2
+const METHOD_OTHER = 9
+
+const ROUTE_NONE = 0
+const ROUTE_HEALTH = 1
+const ROUTE_CONTEXT = 2
+const ROUTE_RECALL = 3
+
+export region srv.rx 0
+export region srv.tx 1
+export region srv.req_meta 2
+
+export func http_wire::init 5
+export func http_wire::tx_append_i64 6
+export func http_wire::tx_append_f64 7
+export func http_wire::tx_append_json_str_from_rx 8
+export func http_wire::parse_f64_span 9
+export func http_wire::parse_request 10
+export func http_wire::write_error 11
+export func http_wire::write_health 12
+export func http_wire::finalize_json_ok 13
+
+# Node-referenced loop_bound proofs precede data seg
+proof 1 rule=loop_bound target=0 lo=0 hi=524288 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=16384 witness=0
+proof 3 rule=loop_bound target=0 lo=0 hi=512 witness=0
+
+data seg 0 {
+  S_GET = "GET"
+  S_POST = "POST"
+  S_HTTP11 = "HTTP/1.1"
+  S_HTTP10 = "HTTP/1.0"
+  S_CL = "content-length"
+  S_TE = "transfer-encoding"
+  S_CONN = "connection"
+  S_CLOSE = "close"
+  S_HEALTH_PATH = "/health"
+  S_CTX_PREFIX = "/v1/context/"
+  S_RECALL_PATH = "/v1/recall"
+  S_HDR_200 = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+  S_HDR_400 = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+  S_HDR_404 = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+  S_HDR_405 = "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+  S_HDR_413 = "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+  S_HDR_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+  S_CONN_KA = "\r\nConnection: keep-alive\r\n\r\n"
+  S_CONN_CL = "\r\nConnection: close\r\n\r\n"
+  S_CRLF2 = "\r\n\r\n"
+  S_HEALTH_BODY = "{\"status\":\"ok\",\"engine\":\"nep\",\"version\":\"0.1.0\"}"
+  S_ERR_PRE = "{\"error\":\""
+  S_ERR_MID = "\",\"status\":"
+  S_ERR_END = "}"
+  S_MSG_400 = "bad_request"
+  S_MSG_404 = "not_found"
+  S_MSG_405 = "method_not_allowed"
+  S_MSG_413 = "payload_too_large"
+  S_MSG_500 = "internal_server_error"
+  S_MSG_JSON = "invalid_json"
+  S_MSG_ENT = "invalid_entity_id"
+  S_MSG_QRY = "invalid_query"
+  S_MSG_EMB = "invalid_query_embedding"
+  S_MSG_DB = "database_error"
+  S_MSG_OVF = "response_too_large"
+  S_HEX = "0123456789abcdef"
+  S_ESC_U00 = "\\u00"
+  S_ZERO_F = "0.0"
+}
+
+proof auto rule=region_decl target=0 lo=0 hi=RX_CAP witness=u8:plain
+proof auto rule=region_decl target=1 lo=0 hi=TX_CAP witness=u8:plain
+proof auto rule=region_decl target=2 lo=0 hi=META_CAP witness=i64:plain
+
+proof auto rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=1 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=2 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=3 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=4 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=http_wire::init lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=http_wire::tx_append_i64 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=http_wire::tx_append_f64 lo=2 hi=f64,i64 witness=i64
+proof auto rule=func_sig target=http_wire::tx_append_json_str_from_rx lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=http_wire::parse_f64_span lo=2 hi=i64,i64 witness=f64
+proof auto rule=func_sig target=http_wire::parse_request lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=http_wire::write_error lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=http_wire::write_health lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=http_wire::finalize_json_ok lo=2 hi=i64,i64 witness=i64
+
+func_region_effect func=0 slot=none pre=owned post=owned
+func_region_effect func=1 slot=0 pre=owned post=owned
+func_region_effect func=2 slot=0 pre=owned post=owned
+func_region_effect func=3 slot=1 pre=owned post=owned
+func_region_effect func=4 slot=0 pre=owned post=owned
+func_region_effect func=http_wire::init slots=0..=2 pre=owned post=owned
+func_region_effect func=http_wire::tx_append_i64 slot=1 pre=owned post=owned
+func_region_effect func=http_wire::tx_append_f64 slot=1 pre=owned post=owned
+func_region_effect func=http_wire::tx_append_json_str_from_rx slots=0,1 pre=owned post=owned
+func_region_effect func=http_wire::parse_f64_span slots=0,2 pre=owned post=owned
+func_region_effect func=http_wire::parse_request slots=0,2 pre=owned post=owned
+func_region_effect func=http_wire::write_error slots=1,2 pre=owned post=owned
+func_region_effect func=http_wire::write_health slots=1,2 pre=owned post=owned
+func_region_effect func=http_wire::finalize_json_ok slots=1,2 pre=owned post=owned
+
+# Func 0: hex_val(byte_i64) -> 0..15 or -1
+Func 0
+local %b = 0
+$f3_lt0 = CmpLt %b 48
+$f3_ge0 = MaskNot $f3_lt0
+$f3_gt9 = CmpGt %b 57
+$f3_le9 = MaskNot $f3_gt9
+$f3_m0 = MaskAnd $f3_ge0 $f3_le9
+If $f3_m0
+  $f3_v0 = Sub %b 48
+  Return $f3_v0
+End
+$f3_lta = CmpLt %b 97
+$f3_gea = MaskNot $f3_lta
+$f3_gtf = CmpGt %b 102
+$f3_lef = MaskNot $f3_gtf
+$f3_m1 = MaskAnd $f3_gea $f3_lef
+If $f3_m1
+  $f3_t1 = Sub %b 97
+  $f3_v1 = Add $f3_t1 10
+  Return $f3_v1
+End
+$f3_ltA = CmpLt %b 65
+$f3_geA = MaskNot $f3_ltA
+$f3_gtF = CmpGt %b 70
+$f3_leF = MaskNot $f3_gtF
+$f3_m2 = MaskAnd $f3_geA $f3_leF
+If $f3_m2
+  $f3_t2 = Sub %b 65
+  $f3_v2 = Add $f3_t2 10
+  Return $f3_v2
+End
+End -1
+
+# Func 1: rx_eq_seg(rx_off, rx_len, seg_off, seg_len) -> 1 if exact match else 0
+Func 1
+local %roff = 0
+local %rlen = 1
+local %soff = 2
+local %slen = 3
+local %i = 4
+$f0_eq_len = CmpEq %rlen %slen
+$f0_neq_len = MaskNot $f0_eq_len
+If $f0_neq_len
+  Return 0
+End
+%i = 0
+Block
+  Loop proof=3
+    $f0_lt = CmpLt %i %rlen
+    $f0_done = MaskNot $f0_lt
+    BrIf $f0_done 1
+    $f0_rp = Add %roff %i
+    $f0_sp = Add %soff %i
+    $f0_rb = RegionLoad u8x1 0 $f0_rp
+    $f0_sb = ConstDataLoad u8x1 0 $f0_sp
+    $f0_ri = Cast $f0_rb
+    $f0_si = Cast $f0_sb
+    $f0_eqb = CmpEq $f0_ri $f0_si
+    $f0_diff = MaskNot $f0_eqb
+    If $f0_diff
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 2: rx_eq_seg_ci(rx_off, rx_len, seg_off, seg_len) -> 1 if ASCII case-insensitive match
+Func 2
+local %roff = 0
+local %rlen = 1
+local %soff = 2
+local %slen = 3
+local %i = 4
+local %c = 5
+$f1_eq_len = CmpEq %rlen %slen
+$f1_neq_len = MaskNot $f1_eq_len
+If $f1_neq_len
+  Return 0
+End
+%i = 0
+Block
+  Loop proof=3
+    $f1_lt = CmpLt %i %rlen
+    $f1_done = MaskNot $f1_lt
+    BrIf $f1_done 1
+    $f1_rp = Add %roff %i
+    $f1_sp = Add %soff %i
+    $f1_rb = RegionLoad u8x1 0 $f1_rp
+    $f1_sb = ConstDataLoad u8x1 0 $f1_sp
+    %c = Cast $f1_rb
+    $f1_ltA = CmpLt %c 65
+    $f1_geA = MaskNot $f1_ltA
+    $f1_gtZ = CmpGt %c 90
+    $f1_leZ = MaskNot $f1_gtZ
+    $f1_isUp = MaskAnd $f1_geA $f1_leZ
+    If $f1_isUp
+      %c = Add %c 32
+    End
+    $f1_si = Cast $f1_sb
+    $f1_eqb = CmpEq %c $f1_si
+    $f1_diff = MaskNot $f1_eqb
+    If $f1_diff
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 3: tx_append_seg(seg_off, seg_len, tx_pos) -> new tx_pos or -1
+Func 3
+local %soff = 0
+local %slen = 1
+local %pos = 2
+local %i = 3
+$f2_bad0 = CmpLt %pos 0
+$f2_endp = Add %pos %slen
+$f2_bad1 = CmpGt $f2_endp TX_CAP
+$f2_bad = MaskOr $f2_bad0 $f2_bad1
+If $f2_bad
+  Return -1
+End
+%i = 0
+Block
+  Loop proof=3
+    $f2_lt = CmpLt %i %slen
+    $f2_done = MaskNot $f2_lt
+    BrIf $f2_done 1
+    $f2_sp = Add %soff %i
+    $f2_dp = Add %pos %i
+    $f2_b = ConstDataLoad u8x1 0 $f2_sp
+    RegionStore u8x1 1 $f2_dp $f2_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f2_res = Add %pos %slen
+End $f2_res
+
+# Func 4: url_decode_entity(src_off, src_len) -> decoded len >= 1 or -1
+Func 4
+local %soff = 0
+local %slen = 1
+local %i = 2
+local %out = 3
+local %ch = 4
+$f4_gt0 = CmpGt %slen 0
+$f4_empty = MaskNot $f4_gt0
+$f4_too_long = CmpGt %slen 768
+$f4_bad_in = MaskOr $f4_empty $f4_too_long
+If $f4_bad_in
+  Return -1
+End
+%i = 0
+%out = 0
+Block
+  Loop proof=3
+    $f4_lt = CmpLt %i %slen
+    $f4_done = MaskNot $f4_lt
+    BrIf $f4_done 1
+    $f4_p0 = Add %soff %i
+    $f4_b = RegionLoad u8x1 0 $f4_p0
+    %ch = Cast $f4_b
+    $f4_is_pct = CmpEq %ch 37
+    If $f4_is_pct
+      $f4_rem = Sub %slen %i
+      $f4_short = CmpLt $f4_rem 3
+      If $f4_short
+        Return -1
+      End
+      $f4_p1 = Add $f4_p0 1
+      $f4_p2 = Add $f4_p0 2
+      $f4_h1b = RegionLoad u8x1 0 $f4_p1
+      $f4_h2b = RegionLoad u8x1 0 $f4_p2
+      $f4_h1i = Cast $f4_h1b
+      $f4_h2i = Cast $f4_h2b
+      $f4_h1 = Call 0($f4_h1i)
+      $f4_h2 = Call 0($f4_h2i)
+      $f4_b1 = CmpLt $f4_h1 0
+      $f4_b2 = CmpLt $f4_h2 0
+      $f4_bh = MaskOr $f4_b1 $f4_b2
+      If $f4_bh
+        Return -1
+      End
+      $f4_hi = Shl $f4_h1 4
+      %ch = BitOr $f4_hi $f4_h2
+      %i = Add %i 3
+    Else
+      %i = Add %i 1
+    End
+    $f4_bad_ctrl = CmpLt %ch 32
+    $f4_bad_del = CmpEq %ch 127
+    $f4_bad_slash = CmpEq %ch 47
+    $f4_bad_ds = MaskOr $f4_bad_del $f4_bad_slash
+    $f4_bad_c = MaskOr $f4_bad_ctrl $f4_bad_ds
+    If $f4_bad_c
+      Return -1
+    End
+    $f4_ok_cap = CmpLt %out MAX_ENTITY_LEN
+    $f4_ovf = MaskNot $f4_ok_cap
+    If $f4_ovf
+      Return -1
+    End
+    $f4_out_b = Cast u8x1 %ch
+    $f4_dst_p = Add ENTITY_DST_OFF %out
+    RegionStore u8x1 0 $f4_dst_p $f4_out_b
+    %out = Add %out 1
+    Br 0
+  End
+End
+$f4_ok_out = CmpGt %out 0
+$f4_no_out = MaskNot $f4_ok_out
+If $f4_no_out
+  Return -1
+End
+$f4_is_len1 = CmpEq %out 1
+If $f4_is_len1
+  $f4_d0b = RegionLoad u8x1 0 ENTITY_DST_OFF
+  $f4_d0 = Cast $f4_d0b
+  $f4_is_dot = CmpEq $f4_d0 46
+  If $f4_is_dot
+    Return -1
+  End
+End
+$f4_is_len2 = CmpEq %out 2
+If $f4_is_len2
+  $f4_d0b_2 = RegionLoad u8x1 0 ENTITY_DST_OFF
+  $f4_p1_2 = Add ENTITY_DST_OFF 1
+  $f4_d1b = RegionLoad u8x1 0 $f4_p1_2
+  $f4_d0_2 = Cast $f4_d0b_2
+  $f4_d1 = Cast $f4_d1b
+  $f4_e0 = CmpEq $f4_d0_2 46
+  $f4_e1 = CmpEq $f4_d1 46
+  $f4_is_dd = MaskAnd $f4_e0 $f4_e1
+  If $f4_is_dd
+    Return -1
+  End
+End
+End %out
+
+# Func http_wire::init: http_wire::init() -> 0
+Func http_wire::init
+RegionNew u8x1 0 RX_CAP
+RegionNew u8x1 1 TX_CAP
+RegionNew i64x1 2 META_CAP
+End 0
+
+# Func http_wire::tx_append_i64: http_wire::tx_append_i64(val, pos) -> new pos or -1
+Func http_wire::tx_append_i64
+local %val = 0
+local %pos = 1
+local %start = 2
+local %i = 3
+local %j = 4
+local %rem = 5
+
+$f10_neg_p = CmpLt %pos 0
+$f10_end_p = Add %pos 24
+$f10_ovf_p = CmpGt $f10_end_p TX_CAP
+$f10_bad_p = MaskOr $f10_neg_p $f10_ovf_p
+If $f10_bad_p
+  Return -1
+End
+$f10_is_z = CmpEq %val 0
+If $f10_is_z
+  $f10_zch = Cast u8x1 48
+  RegionStore u8x1 1 %pos $f10_zch
+  $f10_r0 = Add %pos 1
+  Return $f10_r0
+End
+$f10_is_neg = CmpLt %val 0
+If $f10_is_neg
+  $f10_mch = Cast u8x1 45
+  RegionStore u8x1 1 %pos $f10_mch
+  %pos = Add %pos 1
+End
+%start = %pos
+Block
+  Loop proof=3
+    $f10_done = CmpEq %val 0
+    BrIf $f10_done 1
+    %rem = Rem %val 10
+    $f10_rneg = CmpLt %rem 0
+    If $f10_rneg
+      %rem = Sub 0 %rem
+    End
+    $f10_dc = Add 48 %rem
+    $f10_dch = Cast u8x1 $f10_dc
+    RegionStore u8x1 1 %pos $f10_dch
+    %pos = Add %pos 1
+    %val = Div %val 10
+    Br 0
+  End
+End
+%i = %start
+%j = Sub %pos 1
+Block
+  Loop proof=3
+    $f10_lt = CmpLt %i %j
+    $f10_done_2 = MaskNot $f10_lt
+    BrIf $f10_done_2 1
+    $f10_bi = RegionLoad u8x1 1 %i
+    $f10_bj = RegionLoad u8x1 1 %j
+    RegionStore u8x1 1 %i $f10_bj
+    RegionStore u8x1 1 %j $f10_bi
+    %i = Add %i 1
+    %j = Sub %j 1
+    Br 0
+  End
+End
+End %pos
+
+# Func http_wire::tx_append_f64: http_wire::tx_append_f64(val: f64, pos: i64) -> new pos or -1
+Func http_wire::tx_append_f64
+local %pos = 1
+local %scaled = 2
+local %int_part = 3
+local %frac_part = 4
+local %div = 5
+local %dig = 6
+local %cnt = 7
+local %last_nz = 8
+
+$f11_neg_p = CmpLt %pos 0
+$f11_end_p = Add %pos 40
+$f11_ovf_p = CmpGt $f11_end_p TX_CAP
+$f11_bad_p = MaskOr $f11_neg_p $f11_ovf_p
+If $f11_bad_p
+  Return -1
+End
+$f11_v0 = LocalGet f64x1 0
+$f11_eq_self = CmpEq maskx1 $f11_v0 $f11_v0
+$f11_c_hi = ConstF64 f64x1 const=1000000000000.0
+$f11_c_lo = ConstF64 f64x1 const=-1000000000000.0
+$f11_gt_hi = CmpGt maskx1 $f11_v0 $f11_c_hi
+$f11_in_hi = MaskNot $f11_gt_hi
+$f11_lt_lo = CmpLt maskx1 $f11_v0 $f11_c_lo
+$f11_in_lo = MaskNot $f11_lt_lo
+$f11_in_rng = MaskAnd $f11_in_hi $f11_in_lo
+$f11_ok_f = MaskAnd $f11_eq_self $f11_in_rng
+$f11_bad_f = MaskNot $f11_ok_f
+If $f11_bad_f
+  $f11_r_z = Call 3(S_ZERO_F.off, S_ZERO_F.len, %pos)
+  Return $f11_r_z
+End
+
+$f11_c_zero = ConstF64 f64x1 const=0.0
+$f11_c_scale = ConstF64 f64x1 const=1000000.0
+$f11_c_half = ConstF64 f64x1 const=0.5
+$f11_is_neg = CmpLt maskx1 $f11_v0 $f11_c_zero
+LocalSet f64x1 9 $f11_v0
+If $f11_is_neg
+  $f11_mch = Cast u8x1 45
+  RegionStore u8x1 1 %pos $f11_mch
+  %pos = Add %pos 1
+  $f11_v_abs = Sub f64x1 $f11_c_zero $f11_v0
+  LocalSet f64x1 9 $f11_v_abs
+End
+$f11_v_pos = LocalGet f64x1 9
+$f11_v_mul = Mul f64x1 $f11_v_pos $f11_c_scale
+$f11_v_sc = Add f64x1 $f11_v_mul $f11_c_half
+%scaled = Cast i64x1 $f11_v_sc
+%int_part = Div %scaled 1000000
+%frac_part = Rem %scaled 1000000
+%pos = Call http_wire::tx_append_i64(%int_part, %pos)
+$f11_bad_i = CmpLt %pos 0
+If $f11_bad_i
+  Return -1
+End
+$f11_dot = Cast u8x1 46
+RegionStore u8x1 1 %pos $f11_dot
+%pos = Add %pos 1
+
+%div = 100000
+%cnt = 0
+%last_nz = Add %pos 1
+Block
+  Loop proof=3
+    $f11_lt = CmpLt %cnt 6
+    $f11_done = MaskNot $f11_lt
+    BrIf $f11_done 1
+    %dig = Div %frac_part %div
+    %frac_part = Rem %frac_part %div
+    $f11_dc = Add 48 %dig
+    $f11_dch = Cast u8x1 $f11_dc
+    RegionStore u8x1 1 %pos $f11_dch
+    %pos = Add %pos 1
+    $f11_nz = CmpGt %dig 0
+    If $f11_nz
+      %last_nz = %pos
+    End
+    $f11_gt1 = CmpGt %div 1
+    If $f11_gt1
+      %div = Div %div 10
+    End
+    %cnt = Add %cnt 1
+    Br 0
+  End
+End
+End %last_nz
+
+# Func http_wire::tx_append_json_str_from_rx: http_wire::tx_append_json_str_from_rx(rx_off, rx_len, tx_pos) -> new tx_pos or -1
+Func http_wire::tx_append_json_str_from_rx
+local %roff = 0
+local %rlen = 1
+local %pos = 2
+local %i = 3
+local %ch = 4
+
+$f12_b0 = CmpLt %roff 0
+$f12_b1 = CmpLt %rlen 0
+$f12_rend = Add %roff %rlen
+$f12_b2 = CmpGt $f12_rend RX_CAP
+$f12_b12 = MaskOr $f12_b1 $f12_b2
+$f12_bad = MaskOr $f12_b0 $f12_b12
+If $f12_bad
+  Return -1
+End
+$f12_neg_p = CmpLt %pos 0
+If $f12_neg_p
+  Return -1
+End
+%i = 0
+Block
+  Loop proof=1
+    $f12_lt = CmpLt %i %rlen
+    $f12_done = MaskNot $f12_lt
+    BrIf $f12_done 1
+    $f12_p6 = Add %pos 6
+    $f12_ovf = CmpGt $f12_p6 TX_CAP
+    If $f12_ovf
+      Return -1
+    End
+    $f12_rp = Add %roff %i
+    $f12_b = RegionLoad u8x1 0 $f12_rp
+    %ch = Cast $f12_b
+    $f12_bs = Cast u8x1 92
+    $f12_p1 = Add %pos 1
+    $f12_is_q = CmpEq %ch 34
+    If $f12_is_q
+      RegionStore u8x1 1 %pos $f12_bs
+      RegionStore u8x1 1 $f12_p1 $f12_b
+      %pos = Add %pos 2
+    Else
+      $f12_is_bs = CmpEq %ch 92
+      If $f12_is_bs
+        RegionStore u8x1 1 %pos $f12_bs
+        RegionStore u8x1 1 $f12_p1 $f12_bs
+        %pos = Add %pos 2
+      Else
+        $f12_is_nl = CmpEq %ch 10
+        If $f12_is_nl
+          $f12_cn = Cast u8x1 110
+          RegionStore u8x1 1 %pos $f12_bs
+          RegionStore u8x1 1 $f12_p1 $f12_cn
+          %pos = Add %pos 2
+        Else
+          $f12_is_cr = CmpEq %ch 13
+          If $f12_is_cr
+            $f12_cr = Cast u8x1 114
+            RegionStore u8x1 1 %pos $f12_bs
+            RegionStore u8x1 1 $f12_p1 $f12_cr
+            %pos = Add %pos 2
+          Else
+            $f12_is_tb = CmpEq %ch 9
+            If $f12_is_tb
+              $f12_ct = Cast u8x1 116
+              RegionStore u8x1 1 %pos $f12_bs
+              RegionStore u8x1 1 $f12_p1 $f12_ct
+              %pos = Add %pos 2
+            Else
+              $f12_is_bk = CmpEq %ch 8
+              If $f12_is_bk
+                $f12_cb = Cast u8x1 98
+                RegionStore u8x1 1 %pos $f12_bs
+                RegionStore u8x1 1 $f12_p1 $f12_cb
+                %pos = Add %pos 2
+              Else
+                $f12_is_ff = CmpEq %ch 12
+                If $f12_is_ff
+                  $f12_cf = Cast u8x1 102
+                  RegionStore u8x1 1 %pos $f12_bs
+                  RegionStore u8x1 1 $f12_p1 $f12_cf
+                  %pos = Add %pos 2
+                Else
+                  $f12_is_ctl = CmpLt %ch 32
+                  If $f12_is_ctl
+                    %pos = Call 3(S_ESC_U00.off, S_ESC_U00.len, %pos)
+                    $f12_sh = ShrU %ch 4
+                    $f12_hi = BitAnd $f12_sh 15
+                    $f12_lo = BitAnd %ch 15
+                    $f12_hp = Add S_HEX.off $f12_hi
+                    $f12_lp = Add S_HEX.off $f12_lo
+                    $f12_hc = ConstDataLoad u8x1 0 $f12_hp
+                    $f12_lc = ConstDataLoad u8x1 0 $f12_lp
+                    $f12_pp1 = Add %pos 1
+                    RegionStore u8x1 1 %pos $f12_hc
+                    RegionStore u8x1 1 $f12_pp1 $f12_lc
+                    %pos = Add %pos 2
+                  Else
+                    RegionStore u8x1 1 %pos $f12_b
+                    %pos = Add %pos 1
+                  End
+                End
+              End
+            End
+          End
+        End
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %pos
+
+# Func 9: http_wire::parse_f64_span(rx_off, rx_len) -> f64 (sets META_F64_STATUS 0=ok, -1=err)
+Func f64x1 http_wire::parse_f64_span
+local %roff = 0
+local %rlen = 1
+local %i = 2
+local %neg = 3
+local %has_int = 4
+local %has_frac = 5
+local %exp_neg = 6
+local %exp_val = 7
+local %ch = 8
+local %k = 9
+
+RegionStore i64x1 2 META_F64_STATUS -1
+$f13_z0 = ConstF64 f64x1 const=0.0
+$f13_c10 = ConstF64 f64x1 const=10.0
+$f13_c01 = ConstF64 f64x1 const=0.1
+
+$f13_b0 = CmpLt %roff 0
+$f13_b1 = CmpLt %rlen 1
+$f13_b2 = CmpGt %rlen 128
+$f13_rend = Add %roff %rlen
+$f13_b3 = CmpGt $f13_rend RX_CAP
+$f13_b23 = MaskOr $f13_b2 $f13_b3
+$f13_b123 = MaskOr $f13_b1 $f13_b23
+$f13_bad_in = MaskOr $f13_b0 $f13_b123
+If $f13_bad_in
+  Return f64x1 $f13_z0
+End
+
+%i = 0
+%neg = 0
+$f13_c0u = RegionLoad u8x1 0 %roff
+%ch = Cast $f13_c0u
+$f13_is_m = CmpEq %ch 45
+If $f13_is_m
+  %neg = 1
+  %i = 1
+End
+$f13_has_more = CmpLt %i %rlen
+$f13_no_more = MaskNot $f13_has_more
+If $f13_no_more
+  Return f64x1 $f13_z0
+End
+
+LocalSet f64x1 10 $f13_z0
+%has_int = 0
+Block
+  Loop proof=3
+    $f13_lt = CmpLt %i %rlen
+    $f13_done = MaskNot $f13_lt
+    BrIf $f13_done 1
+    $f13_rp = Add %roff %i
+    $f13_cu = RegionLoad u8x1 0 $f13_rp
+    %ch = Cast $f13_cu
+    $f13_lt0 = CmpLt %ch 48
+    $f13_ge0 = MaskNot $f13_lt0
+    $f13_gt9 = CmpGt %ch 57
+    $f13_le9 = MaskNot $f13_gt9
+    $f13_is_d = MaskAnd $f13_ge0 $f13_le9
+    $f13_not_d = MaskNot $f13_is_d
+    If $f13_not_d
+      Br 2
+    End
+    %has_int = 1
+    $f13_acc = LocalGet f64x1 10
+    $f13_di = Sub %ch 48
+    $f13_df = Cast f64x1 $f13_di
+    $f13_m10 = Mul f64x1 $f13_acc $f13_c10
+    $f13_nacc = Add f64x1 $f13_m10 $f13_df
+    LocalSet f64x1 10 $f13_nacc
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f13_no_int = CmpEq %has_int 0
+If $f13_no_int
+  Return f64x1 $f13_z0
+End
+
+# Optional fractional part
+LocalSet f64x1 11 $f13_c01
+$f13_rem1 = CmpLt %i %rlen
+If $f13_rem1
+  $f13_rp_2 = Add %roff %i
+  $f13_cu_2 = RegionLoad u8x1 0 $f13_rp_2
+  %ch = Cast $f13_cu_2
+  $f13_is_dot = CmpEq %ch 46
+  If $f13_is_dot
+    %i = Add %i 1
+    %has_frac = 0
+    Block
+      Loop proof=3
+        $f13_lt_2 = CmpLt %i %rlen
+        $f13_done_2 = MaskNot $f13_lt_2
+        BrIf $f13_done_2 1
+        $f13_rp2 = Add %roff %i
+        $f13_cu2 = RegionLoad u8x1 0 $f13_rp2
+        %ch = Cast $f13_cu2
+        $f13_lt0_2 = CmpLt %ch 48
+        $f13_ge0_2 = MaskNot $f13_lt0_2
+        $f13_gt9_2 = CmpGt %ch 57
+        $f13_le9_2 = MaskNot $f13_gt9_2
+        $f13_is_d_2 = MaskAnd $f13_ge0_2 $f13_le9_2
+        $f13_not_d_2 = MaskNot $f13_is_d_2
+        If $f13_not_d_2
+          Br 2
+        End
+        %has_frac = 1
+        $f13_acc_2 = LocalGet f64x1 10
+        $f13_sc = LocalGet f64x1 11
+        $f13_di_2 = Sub %ch 48
+        $f13_df_2 = Cast f64x1 $f13_di_2
+        $f13_term = Mul f64x1 $f13_df_2 $f13_sc
+        $f13_nacc_2 = Add f64x1 $f13_acc_2 $f13_term
+        LocalSet f64x1 10 $f13_nacc_2
+        $f13_nsc = Mul f64x1 $f13_sc $f13_c01
+        LocalSet f64x1 11 $f13_nsc
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    $f13_no_fr = CmpEq %has_frac 0
+    If $f13_no_fr
+      Return f64x1 $f13_z0
+    End
+  End
+End
+
+# Optional exponent part (e/E [+|-] digits)
+%exp_neg = 0
+%exp_val = 0
+$f13_rem2 = CmpLt %i %rlen
+If $f13_rem2
+  $f13_rp_3 = Add %roff %i
+  $f13_cu_3 = RegionLoad u8x1 0 $f13_rp_3
+  %ch = Cast $f13_cu_3
+  $f13_is_el = CmpEq %ch 101
+  $f13_is_eu = CmpEq %ch 69
+  $f13_is_e = MaskOr $f13_is_el $f13_is_eu
+  If $f13_is_e
+    %i = Add %i 1
+    $f13_ok_e0 = CmpLt %i %rlen
+    $f13_no_e0 = MaskNot $f13_ok_e0
+    If $f13_no_e0
+      Return f64x1 $f13_z0
+    End
+    $f13_rp2_2 = Add %roff %i
+    $f13_cu2_2 = RegionLoad u8x1 0 $f13_rp2_2
+    %ch = Cast $f13_cu2_2
+    $f13_is_em = CmpEq %ch 45
+    If $f13_is_em
+      %exp_neg = 1
+      %i = Add %i 1
+    Else
+      $f13_is_ep = CmpEq %ch 43
+      If $f13_is_ep
+        %i = Add %i 1
+      End
+    End
+    $f13_ok_e1 = CmpLt %i %rlen
+    $f13_no_e1 = MaskNot $f13_ok_e1
+    If $f13_no_e1
+      Return f64x1 $f13_z0
+    End
+    Block
+      Loop proof=3
+        $f13_lt_3 = CmpLt %i %rlen
+        $f13_done_3 = MaskNot $f13_lt_3
+        BrIf $f13_done_3 1
+        $f13_rp3 = Add %roff %i
+        $f13_cu3 = RegionLoad u8x1 0 $f13_rp3
+        %ch = Cast $f13_cu3
+        $f13_lt0_3 = CmpLt %ch 48
+        $f13_ge0_3 = MaskNot $f13_lt0_3
+        $f13_gt9_3 = CmpGt %ch 57
+        $f13_le9_3 = MaskNot $f13_gt9_3
+        $f13_is_d_3 = MaskAnd $f13_ge0_3 $f13_le9_3
+        $f13_not_d_3 = MaskNot $f13_is_d_3
+        If $f13_not_d_3
+          Return f64x1 $f13_z0
+        End
+        $f13_lt350 = CmpLt %exp_val 350
+        If $f13_lt350
+          $f13_em10 = Mul %exp_val 10
+          $f13_edig = Sub %ch 48
+          %exp_val = Add $f13_em10 $f13_edig
+        End
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    $f13_ovf_e = CmpGt %exp_val 308
+    If $f13_ovf_e
+      $f13_eneg1 = CmpEq %exp_neg 1
+      If $f13_eneg1
+        LocalSet f64x1 10 $f13_z0
+        %exp_val = 0
+      Else
+        Return f64x1 $f13_z0
+      End
+    End
+  End
+End
+
+# Must consume entire span
+$f13_all_used = CmpEq %i %rlen
+$f13_not_all = MaskNot $f13_all_used
+If $f13_not_all
+  Return f64x1 $f13_z0
+End
+
+# Apply bounded exponent
+%k = 0
+Block
+  Loop proof=3
+    $f13_lt_4 = CmpLt %k %exp_val
+    $f13_done_4 = MaskNot $f13_lt_4
+    BrIf $f13_done_4 1
+    $f13_acc_3 = LocalGet f64x1 10
+    $f13_eneg2 = CmpEq %exp_neg 1
+    If $f13_eneg2
+      $f13_na = Mul f64x1 $f13_acc_3 $f13_c01
+      LocalSet f64x1 10 $f13_na
+    Else
+      $f13_na_2 = Mul f64x1 $f13_acc_3 $f13_c10
+      LocalSet f64x1 10 $f13_na_2
+    End
+    %k = Add %k 1
+    Br 0
+  End
+End
+
+$f13_final_v = LocalGet f64x1 10
+$f13_diff_self = Sub f64x1 $f13_final_v $f13_final_v
+$f13_is_fin = CmpEq maskx1 $f13_diff_self $f13_z0
+$f13_not_fin = MaskNot $f13_is_fin
+If $f13_not_fin
+  Return f64x1 $f13_z0
+End
+$f13_is_neg2 = CmpEq %neg 1
+If $f13_is_neg2
+  $f13_neg_v = Sub f64x1 $f13_z0 $f13_final_v
+  LocalSet f64x1 10 $f13_neg_v
+End
+RegionStore i64x1 2 META_F64_STATUS 0
+$f13_ret_v = LocalGet f64x1 10
+End f64x1 a=$f13_ret_v b=1
+
+# Func http_wire::parse_request: http_wire::parse_request(rx_len) -> 0 (ok), -1 (incomplete), or HTTP error status
+Func http_wire::parse_request
+local %rx_len = 0
+local %i = 1
+local %hdr_end = 2
+local %line_end = 3
+local %sp1 = 4
+local %sp2 = 5
+local %method = 6
+local %keep_alive = 7
+local %cl_seen = 8
+local %cl_val = 9
+local %pos = 10
+local %colon = 11
+local %vstart = 12
+local %vend = 13
+local %path_len = 14
+local %route = 15
+local %ent_len = 16
+local %scan_lim = 17
+local %nlen = 18
+local %ch = 19
+local %ver_off = 20
+local %ver_len = 21
+local %tmp = 22
+
+RegionStore i64x1 2 META_STATUS 400
+RegionStore i64x1 2 META_METHOD 0
+RegionStore i64x1 2 META_ROUTE ROUTE_NONE
+RegionStore i64x1 2 META_HDR_END 0
+RegionStore i64x1 2 META_CONTENT_LEN 0
+RegionStore i64x1 2 META_BODY_OFF 0
+RegionStore i64x1 2 META_BODY_LEN 0
+RegionStore i64x1 2 META_ENTITY_OFF ENTITY_DST_OFF
+RegionStore i64x1 2 META_ENTITY_LEN 0
+RegionStore i64x1 2 META_KEEP_ALIVE 0
+
+$f6_neg_rx = CmpLt %rx_len 0
+If $f6_neg_rx
+  RegionStore i64x1 2 META_STATUS 400
+  Return 400
+End
+$f6_big_rx = CmpGt %rx_len MAX_REQ_BYTES
+If $f6_big_rx
+  RegionStore i64x1 2 META_STATUS 413
+  Return 413
+End
+$f6_zero_rx = CmpEq %rx_len 0
+If $f6_zero_rx
+  RegionStore i64x1 2 META_STATUS -1
+  Return -1
+End
+
+# Scan for \r\n\r\n within min(rx_len, MAX_HDR_BYTES)
+%scan_lim = %rx_len
+$f6_gt_hdr = CmpGt %scan_lim MAX_HDR_BYTES
+If $f6_gt_hdr
+  %scan_lim = MAX_HDR_BYTES
+End
+%hdr_end = -1
+%i = 0
+Block
+  Loop proof=2
+    $f6_lt = CmpLt %i %scan_lim
+    $f6_done = MaskNot $f6_lt
+    BrIf $f6_done 1
+    $f6_b0u = RegionLoad u8x1 0 %i
+    $f6_b0 = Cast $f6_b0u
+    $f6_is_nul = CmpEq $f6_b0 0
+    If $f6_is_nul
+      RegionStore i64x1 2 META_STATUS 400
+      Return 400
+    End
+    $f6_rem = Sub %scan_lim %i
+    $f6_lt4 = CmpLt $f6_rem 4
+    $f6_ge4 = MaskNot $f6_lt4
+    If $f6_ge4
+      $f6_is_cr = CmpEq $f6_b0 13
+      If $f6_is_cr
+        $f6_i1 = Add %i 1
+        $f6_i2 = Add %i 2
+        $f6_i3 = Add %i 3
+        $f6_b1u = RegionLoad u8x1 0 $f6_i1
+        $f6_b1 = Cast $f6_b1u
+        $f6_b2u = RegionLoad u8x1 0 $f6_i2
+        $f6_b2 = Cast $f6_b2u
+        $f6_b3u = RegionLoad u8x1 0 $f6_i3
+        $f6_b3 = Cast $f6_b3u
+        $f6_e1 = CmpEq $f6_b1 10
+        $f6_e2 = CmpEq $f6_b2 13
+        $f6_e3 = CmpEq $f6_b3 10
+        $f6_m1 = MaskAnd $f6_e1 $f6_e2
+        $f6_m2 = MaskAnd $f6_m1 $f6_e3
+        If $f6_m2
+          %hdr_end = Add %i 4
+          Br 2
+        End
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f6_no_hdr = CmpLt %hdr_end 0
+If $f6_no_hdr
+  $f6_lt_lim = CmpLt %rx_len MAX_HDR_BYTES
+  $f6_ge_lim = MaskNot $f6_lt_lim
+  If $f6_ge_lim
+    RegionStore i64x1 2 META_STATUS 413
+    Return 413
+  End
+  RegionStore i64x1 2 META_STATUS -1
+  Return -1
+End
+
+# Find first \r\n (end of request line)
+%line_end = -1
+%i = 0
+$f6_hdr_m1 = Sub %hdr_end 1
+Block
+  Loop proof=2
+    $f6_lt_2 = CmpLt %i $f6_hdr_m1
+    $f6_done_2 = MaskNot $f6_lt_2
+    BrIf $f6_done_2 1
+    $f6_b0u_2 = RegionLoad u8x1 0 %i
+    $f6_i1_2 = Add %i 1
+    $f6_b1u_2 = RegionLoad u8x1 0 $f6_i1_2
+    $f6_b0_2 = Cast $f6_b0u_2
+    $f6_b1_2 = Cast $f6_b1u_2
+    $f6_e0 = CmpEq $f6_b0_2 13
+    $f6_e1_2 = CmpEq $f6_b1_2 10
+    $f6_is_crlf = MaskAnd $f6_e0 $f6_e1_2
+    If $f6_is_crlf
+      %line_end = %i
+      Br 2
+    End
+    $f6_is_lf = CmpEq $f6_b0_2 10
+    $f6_bare = MaskOr $f6_e0 $f6_is_lf
+    If $f6_bare
+      RegionStore i64x1 2 META_STATUS 400
+      Return 400
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f6_short_rl = CmpLt %line_end 12
+If $f6_short_rl
+  RegionStore i64x1 2 META_STATUS 400
+  Return 400
+End
+
+# Find first and second SP in request line
+%sp1 = -1
+%sp2 = -1
+%i = 0
+Block
+  Loop proof=2
+    $f6_lt_3 = CmpLt %i %line_end
+    $f6_done_3 = MaskNot $f6_lt_3
+    BrIf $f6_done_3 1
+    $f6_b0u_3 = RegionLoad u8x1 0 %i
+    $f6_b0_3 = Cast $f6_b0u_3
+    $f6_is_sp = CmpEq $f6_b0_3 32
+    If $f6_is_sp
+      $f6_no1 = CmpLt %sp1 0
+      If $f6_no1
+        %sp1 = %i
+      Else
+        $f6_no2 = CmpLt %sp2 0
+        If $f6_no2
+          %sp2 = %i
+        Else
+          RegionStore i64x1 2 META_STATUS 400
+          Return 400
+        End
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f6_sp1_p1 = Add %sp1 1
+$f6_bad_s1 = CmpLt %sp1 1
+$f6_ok_s2 = CmpGt %sp2 $f6_sp1_p1
+$f6_bad_s2 = MaskNot $f6_ok_s2
+$f6_bad_sp = MaskOr $f6_bad_s1 $f6_bad_s2
+If $f6_bad_sp
+  RegionStore i64x1 2 META_STATUS 400
+  Return 400
+End
+
+# Parse HTTP version
+%ver_off = Add %sp2 1
+%ver_len = Sub %line_end %ver_off
+%keep_alive = 0
+$f6_is11 = Call 1(%ver_off, %ver_len, S_HTTP11.off, S_HTTP11.len)
+$f6_eq11 = CmpEq $f6_is11 1
+If $f6_eq11
+  %keep_alive = 1
+Else
+  $f6_is10 = Call 1(%ver_off, %ver_len, S_HTTP10.off, S_HTTP10.len)
+  $f6_eq10 = CmpEq $f6_is10 1
+  $f6_not10 = MaskNot $f6_eq10
+  If $f6_not10
+    RegionStore i64x1 2 META_STATUS 400
+    Return 400
+  End
+End
+
+# Parse method (must be uppercase ASCII token)
+%i = 0
+Block
+  Loop proof=3
+    $f6_lt_4 = CmpLt %i %sp1
+    $f6_done_4 = MaskNot $f6_lt_4
+    BrIf $f6_done_4 1
+    $f6_chu = RegionLoad u8x1 0 %i
+    %ch = Cast $f6_chu
+    $f6_ltA = CmpLt %ch 65
+    $f6_geA = MaskNot $f6_ltA
+    $f6_gtZ = CmpGt %ch 90
+    $f6_leZ = MaskNot $f6_gtZ
+    $f6_okA = MaskAnd $f6_geA $f6_leZ
+    $f6_badA = MaskNot $f6_okA
+    If $f6_badA
+      RegionStore i64x1 2 META_STATUS 400
+      Return 400
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+%method = METHOD_OTHER
+$f6_is_get = Call 1(0, %sp1, S_GET.off, S_GET.len)
+$f6_eq_get = CmpEq $f6_is_get 1
+If $f6_eq_get
+  %method = METHOD_GET
+Else
+  $f6_is_post = Call 1(0, %sp1, S_POST.off, S_POST.len)
+  $f6_eq_post = CmpEq $f6_is_post 1
+  If $f6_eq_post
+    %method = METHOD_POST
+  End
+End
+
+# Validate request target starts with '/' and strip optional '?query'
+%vstart = Add %sp1 1
+%path_len = Sub %sp2 %vstart
+$f6_fp_u = RegionLoad u8x1 0 %vstart
+$f6_first_p = Cast $f6_fp_u
+$f6_is_sl = CmpEq $f6_first_p 47
+$f6_not_sl = MaskNot $f6_is_sl
+If $f6_not_sl
+  RegionStore i64x1 2 META_STATUS 400
+  Return 400
+End
+%i = 0
+Block
+  Loop proof=2
+    $f6_lt_5 = CmpLt %i %path_len
+    $f6_done_5 = MaskNot $f6_lt_5
+    BrIf $f6_done_5 1
+    $f6_pp = Add %vstart %i
+    $f6_chu_2 = RegionLoad u8x1 0 $f6_pp
+    %ch = Cast $f6_chu_2
+    $f6_b_lo = CmpLt %ch 33
+    $f6_b_del = CmpEq %ch 127
+    $f6_b_ch = MaskOr $f6_b_lo $f6_b_del
+    If $f6_b_ch
+      RegionStore i64x1 2 META_STATUS 400
+      Return 400
+    End
+    $f6_is_q = CmpEq %ch 63
+    If $f6_is_q
+      %path_len = %i
+      Br 2
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Parse headers line by line
+%cl_seen = 0
+%cl_val = 0
+%pos = Add %line_end 2
+$f6_hdr_m2 = Sub %hdr_end 2
+Block
+  Loop proof=2
+    $f6_lt_h = CmpLt %pos $f6_hdr_m2
+    $f6_done_hdr = MaskNot $f6_lt_h
+    BrIf $f6_done_hdr 1
+    # Find end of this header line (\r\n)
+    %vend = -1
+    %i = %pos
+    Block
+      Loop proof=2
+        $f6_lt2 = CmpLt %i $f6_hdr_m1
+        $f6_d2 = MaskNot $f6_lt2
+        BrIf $f6_d2 1
+        $f6_c0u = RegionLoad u8x1 0 %i
+        $f6_i1_3 = Add %i 1
+        $f6_c1u = RegionLoad u8x1 0 $f6_i1_3
+        $f6_c0 = Cast $f6_c0u
+        $f6_c1 = Cast $f6_c1u
+        $f6_e0_2 = CmpEq $f6_c0 13
+        $f6_e1_3 = CmpEq $f6_c1 10
+        $f6_is_crlf_2 = MaskAnd $f6_e0_2 $f6_e1_3
+        If $f6_is_crlf_2
+          %vend = %i
+          Br 2
+        End
+        $f6_is_lf_2 = CmpEq $f6_c0 10
+        $f6_bare_2 = MaskOr $f6_e0_2 $f6_is_lf_2
+        If $f6_bare_2
+          RegionStore i64x1 2 META_STATUS 400
+          Return 400
+        End
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    $f6_bad_ve = CmpLt %vend %pos
+    If $f6_bad_ve
+      RegionStore i64x1 2 META_STATUS 400
+      Return 400
+    End
+    # Find ':' in header line
+    %colon = -1
+    %i = %pos
+    Block
+      Loop proof=2
+        $f6_lt3 = CmpLt %i %vend
+        $f6_d3 = MaskNot $f6_lt3
+        BrIf $f6_d3 1
+        $f6_cbu = RegionLoad u8x1 0 %i
+        $f6_cb = Cast $f6_cbu
+        $f6_is_col = CmpEq $f6_cb 58
+        If $f6_is_col
+          %colon = %i
+          Br 2
+        End
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    $f6_ok_col = CmpGt %colon %pos
+    $f6_bad_col = MaskNot $f6_ok_col
+    If $f6_bad_col
+      RegionStore i64x1 2 META_STATUS 400
+      Return 400
+    End
+    %nlen = Sub %colon %pos
+
+    # Trim value SP/HTAB
+    %tmp = Add %colon 1
+    Block
+      Loop proof=2
+        $f6_lt4_2 = CmpLt %tmp %vend
+        $f6_d4 = MaskNot $f6_lt4_2
+        BrIf $f6_d4 1
+        $f6_wbu = RegionLoad u8x1 0 %tmp
+        $f6_wb = Cast $f6_wbu
+        $f6_is_sp_2 = CmpEq $f6_wb 32
+        $f6_is_tb = CmpEq $f6_wb 9
+        $f6_is_ws = MaskOr $f6_is_sp_2 $f6_is_tb
+        $f6_not_ws = MaskNot $f6_is_ws
+        If $f6_not_ws
+          Br 2
+        End
+        %tmp = Add %tmp 1
+        Br 0
+      End
+    End
+    %i = %vend
+    Block
+      Loop proof=2
+        $f6_gt5 = CmpGt %i %tmp
+        $f6_d5 = MaskNot $f6_gt5
+        BrIf $f6_d5 1
+        $f6_im1 = Sub %i 1
+        $f6_wbu_2 = RegionLoad u8x1 0 $f6_im1
+        $f6_wb_2 = Cast $f6_wbu_2
+        $f6_is_sp_3 = CmpEq $f6_wb_2 32
+        $f6_is_tb_2 = CmpEq $f6_wb_2 9
+        $f6_is_ws_2 = MaskOr $f6_is_sp_3 $f6_is_tb_2
+        $f6_not_ws_2 = MaskNot $f6_is_ws_2
+        If $f6_not_ws_2
+          Br 2
+        End
+        %i = Sub %i 1
+        Br 0
+      End
+    End
+
+    # Transfer-Encoding -> fail-closed 400
+    $f6_is_te = Call 2(%pos, %nlen, S_TE.off, S_TE.len)
+    $f6_eq_te = CmpEq $f6_is_te 1
+    If $f6_eq_te
+      RegionStore i64x1 2 META_STATUS 400
+      Return 400
+    End
+
+    # Content-Length
+    $f6_is_cl = Call 2(%pos, %nlen, S_CL.off, S_CL.len)
+    $f6_eq_cl = CmpEq $f6_is_cl 1
+    If $f6_eq_cl
+      $f6_dup_cl = CmpEq %cl_seen 1
+      If $f6_dup_cl
+        RegionStore i64x1 2 META_STATUS 400
+        Return 400
+      End
+      %cl_seen = 1
+      $f6_has_val = CmpGt %i %tmp
+      $f6_empty_cl = MaskNot $f6_has_val
+      If $f6_empty_cl
+        RegionStore i64x1 2 META_STATUS 400
+        Return 400
+      End
+      %cl_val = 0
+      Block
+        Loop proof=3
+          $f6_lt6 = CmpLt %tmp %i
+          $f6_d6 = MaskNot $f6_lt6
+          BrIf $f6_d6 1
+          $f6_chu_3 = RegionLoad u8x1 0 %tmp
+          %ch = Cast $f6_chu_3
+          $f6_lt0 = CmpLt %ch 48
+          $f6_ge0 = MaskNot $f6_lt0
+          $f6_gt9 = CmpGt %ch 57
+          $f6_le9 = MaskNot $f6_gt9
+          $f6_is_dig = MaskAnd $f6_ge0 $f6_le9
+          $f6_not_dig = MaskNot $f6_is_dig
+          If $f6_not_dig
+            RegionStore i64x1 2 META_STATUS 400
+            Return 400
+          End
+          $f6_mul10 = Mul %cl_val 10
+          $f6_dig = Sub %ch 48
+          %cl_val = Add $f6_mul10 $f6_dig
+          $f6_too_big = CmpGt %cl_val MAX_BODY_BYTES
+          If $f6_too_big
+            RegionStore i64x1 2 META_STATUS 413
+            Return 413
+          End
+          %tmp = Add %tmp 1
+          Br 0
+        End
+      End
+    End
+
+    # Connection: close
+    $f6_is_conn = Call 2(%pos, %nlen, S_CONN.off, S_CONN.len)
+    $f6_eq_conn = CmpEq $f6_is_conn 1
+    If $f6_eq_conn
+      $f6_vlen = Sub %i %tmp
+      $f6_is_cl_v = Call 2(%tmp, $f6_vlen, S_CLOSE.off, S_CLOSE.len)
+      $f6_eq_cl_v = CmpEq $f6_is_cl_v 1
+      If $f6_eq_cl_v
+        %keep_alive = 0
+      End
+    End
+
+    %pos = Add %vend 2
+    Br 0
+  End
+End
+
+# Check total payload bounds and completeness
+$f6_total_need = Add %hdr_end %cl_val
+$f6_ovf_req = CmpGt $f6_total_need MAX_REQ_BYTES
+If $f6_ovf_req
+  RegionStore i64x1 2 META_STATUS 413
+  Return 413
+End
+$f6_need_more = CmpLt %rx_len $f6_total_need
+If $f6_need_more
+  RegionStore i64x1 2 META_STATUS -1
+  Return -1
+End
+
+# Route dispatch
+%route = ROUTE_NONE
+%ent_len = 0
+
+$f6_m_health = Call 1(%vstart, %path_len, S_HEALTH_PATH.off, S_HEALTH_PATH.len)
+$f6_eq_h = CmpEq $f6_m_health 1
+If $f6_eq_h
+  $f6_is_g = CmpEq %method METHOD_GET
+  $f6_not_g = MaskNot $f6_is_g
+  If $f6_not_g
+    RegionStore i64x1 2 META_STATUS 405
+    Return 405
+  End
+  %route = ROUTE_HEALTH
+Else
+  $f6_m_recall = Call 1(%vstart, %path_len, S_RECALL_PATH.off, S_RECALL_PATH.len)
+  $f6_eq_r = CmpEq $f6_m_recall 1
+  If $f6_eq_r
+    $f6_is_p = CmpEq %method METHOD_POST
+    $f6_not_p = MaskNot $f6_is_p
+    If $f6_not_p
+      RegionStore i64x1 2 META_STATUS 405
+      Return 405
+    End
+    %route = ROUTE_RECALL
+  Else
+    $f6_gt_pre = CmpGt %path_len S_CTX_PREFIX.len
+    If $f6_gt_pre
+      $f6_m_ctx = Call 1(%vstart, S_CTX_PREFIX.len, S_CTX_PREFIX.off, S_CTX_PREFIX.len)
+      $f6_eq_c = CmpEq $f6_m_ctx 1
+      If $f6_eq_c
+        $f6_is_g_2 = CmpEq %method METHOD_GET
+        $f6_not_g_2 = MaskNot $f6_is_g_2
+        If $f6_not_g_2
+          RegionStore i64x1 2 META_STATUS 405
+          Return 405
+        End
+        $f6_e_off = Add %vstart S_CTX_PREFIX.len
+        $f6_e_raw_len = Sub %path_len S_CTX_PREFIX.len
+        %ent_len = Call 4($f6_e_off, $f6_e_raw_len)
+        $f6_bad_ent = CmpLt %ent_len 1
+        If $f6_bad_ent
+          RegionStore i64x1 2 META_STATUS 400
+          Return 400
+        End
+        %route = ROUTE_CONTEXT
+      End
+    End
+  End
+End
+
+$f6_no_route = CmpEq %route ROUTE_NONE
+If $f6_no_route
+  RegionStore i64x1 2 META_STATUS 404
+  Return 404
+End
+
+RegionStore i64x1 2 META_STATUS 200
+RegionStore i64x1 2 META_METHOD %method
+RegionStore i64x1 2 META_ROUTE %route
+RegionStore i64x1 2 META_HDR_END %hdr_end
+RegionStore i64x1 2 META_CONTENT_LEN %cl_val
+RegionStore i64x1 2 META_BODY_OFF %hdr_end
+RegionStore i64x1 2 META_BODY_LEN %cl_val
+RegionStore i64x1 2 META_ENTITY_OFF ENTITY_DST_OFF
+RegionStore i64x1 2 META_ENTITY_LEN %ent_len
+RegionStore i64x1 2 META_KEEP_ALIVE %keep_alive
+End 0
+
+# Func http_wire::write_error: http_wire::write_error(status, code_id) -> tx_len
+Func http_wire::write_error
+local %status = 0
+local %code_id = 1
+local %hdr_off = 2
+local %hdr_len = 3
+local %msg_off = 4
+local %msg_len = 5
+local %body_len = 6
+local %pos = 7
+local %tx_start = 8
+local %k = 9
+
+%hdr_off = S_HDR_500.off
+%hdr_len = S_HDR_500.len
+%msg_off = S_MSG_500.off
+%msg_len = S_MSG_500.len
+$f7_s400 = CmpEq %status 400
+If $f7_s400
+  %hdr_off = S_HDR_400.off
+  %hdr_len = S_HDR_400.len
+  %msg_off = S_MSG_400.off
+  %msg_len = S_MSG_400.len
+End
+$f7_s404 = CmpEq %status 404
+If $f7_s404
+  %hdr_off = S_HDR_404.off
+  %hdr_len = S_HDR_404.len
+  %msg_off = S_MSG_404.off
+  %msg_len = S_MSG_404.len
+End
+$f7_s405 = CmpEq %status 405
+If $f7_s405
+  %hdr_off = S_HDR_405.off
+  %hdr_len = S_HDR_405.len
+  %msg_off = S_MSG_405.off
+  %msg_len = S_MSG_405.len
+End
+$f7_s413 = CmpEq %status 413
+If $f7_s413
+  %hdr_off = S_HDR_413.off
+  %hdr_len = S_HDR_413.len
+  %msg_off = S_MSG_413.off
+  %msg_len = S_MSG_413.len
+End
+
+$f7_c1 = CmpEq %code_id 1
+If $f7_c1
+  %msg_off = S_MSG_JSON.off
+  %msg_len = S_MSG_JSON.len
+End
+$f7_c2 = CmpEq %code_id 2
+If $f7_c2
+  %msg_off = S_MSG_ENT.off
+  %msg_len = S_MSG_ENT.len
+End
+$f7_c3 = CmpEq %code_id 3
+If $f7_c3
+  %msg_off = S_MSG_QRY.off
+  %msg_len = S_MSG_QRY.len
+End
+$f7_c4 = CmpEq %code_id 4
+If $f7_c4
+  %msg_off = S_MSG_EMB.off
+  %msg_len = S_MSG_EMB.len
+End
+$f7_c5 = CmpEq %code_id 5
+If $f7_c5
+  %msg_off = S_MSG_DB.off
+  %msg_len = S_MSG_DB.len
+End
+$f7_c6 = CmpEq %code_id 6
+If $f7_c6
+  %msg_off = S_MSG_OVF.off
+  %msg_len = S_MSG_OVF.len
+End
+
+%pos = Call 3(S_ERR_PRE.off, S_ERR_PRE.len, TX_BODY_HEADROOM)
+%pos = Call 3(%msg_off, %msg_len, %pos)
+%pos = Call 3(S_ERR_MID.off, S_ERR_MID.len, %pos)
+%pos = Call http_wire::tx_append_i64(%status, %pos)
+%pos = Call 3(S_ERR_END.off, S_ERR_END.len, %pos)
+%body_len = Sub %pos TX_BODY_HEADROOM
+
+%pos = Call 3(%hdr_off, %hdr_len, 0)
+%pos = Call http_wire::tx_append_i64(%body_len, %pos)
+%pos = Call 3(S_CRLF2.off, S_CRLF2.len, %pos)
+
+%tx_start = Sub TX_BODY_HEADROOM %pos
+%k = Sub %pos 1
+Block
+  Loop proof=3
+    $f7_done = CmpLt %k 0
+    BrIf $f7_done 1
+    $f7_hb = RegionLoad u8x1 1 %k
+    $f7_dp = Add %tx_start %k
+    RegionStore u8x1 1 $f7_dp $f7_hb
+    %k = Sub %k 1
+    Br 0
+  End
+End
+
+$f7_total = Add %pos %body_len
+RegionStore i64x1 2 META_TX_START %tx_start
+RegionStore i64x1 2 META_TX_LEN $f7_total
+RegionStore i64x1 2 META_KEEP_ALIVE 0
+End $f7_total
+
+# Func http_wire::write_health: http_wire::write_health(keep_alive) -> tx_len
+Func http_wire::write_health
+local %ka = 0
+local %pos = 1
+%pos = Call 3(S_HDR_200.off, S_HDR_200.len, 0)
+%pos = Call http_wire::tx_append_i64(S_HEALTH_BODY.len, %pos)
+$f8_is_ka = CmpEq %ka 1
+If $f8_is_ka
+  %pos = Call 3(S_CONN_KA.off, S_CONN_KA.len, %pos)
+Else
+  %pos = Call 3(S_CONN_CL.off, S_CONN_CL.len, %pos)
+End
+%pos = Call 3(S_HEALTH_BODY.off, S_HEALTH_BODY.len, %pos)
+RegionStore i64x1 2 META_TX_START 0
+RegionStore i64x1 2 META_TX_LEN %pos
+End %pos
+
+# Func http_wire::finalize_json_ok: http_wire::finalize_json_ok(body_len, keep_alive) -> total tx_len or -1
+Func http_wire::finalize_json_ok
+local %body_len = 0
+local %ka = 1
+local %pos = 2
+local %tx_start = 3
+local %k = 4
+
+$f9_neg_b = CmpLt %body_len 0
+$f9_end_b = Add TX_BODY_HEADROOM %body_len
+$f9_ovf_b = CmpGt $f9_end_b TX_CAP
+$f9_bad_b = MaskOr $f9_neg_b $f9_ovf_b
+If $f9_bad_b
+  Return -1
+End
+%pos = Call 3(S_HDR_200.off, S_HDR_200.len, 0)
+%pos = Call http_wire::tx_append_i64(%body_len, %pos)
+$f9_is_ka = CmpEq %ka 1
+If $f9_is_ka
+  %pos = Call 3(S_CONN_KA.off, S_CONN_KA.len, %pos)
+Else
+  %pos = Call 3(S_CONN_CL.off, S_CONN_CL.len, %pos)
+End
+$f9_bad_p0 = CmpLt %pos 0
+$f9_bad_p1 = CmpGt %pos TX_BODY_HEADROOM
+$f9_bad_p = MaskOr $f9_bad_p0 $f9_bad_p1
+If $f9_bad_p
+  Return -1
+End
+%tx_start = Sub TX_BODY_HEADROOM %pos
+%k = Sub %pos 1
+Block
+  Loop proof=3
+    $f9_done = CmpLt %k 0
+    BrIf $f9_done 1
+    $f9_hb = RegionLoad u8x1 1 %k
+    $f9_dp = Add %tx_start %k
+    RegionStore u8x1 1 $f9_dp $f9_hb
+    %k = Sub %k 1
+    Br 0
+  End
+End
+$f9_total = Add %pos %body_len
+RegionStore i64x1 2 META_TX_START %tx_start
+RegionStore i64x1 2 META_TX_LEN $f9_total
+End $f9_total
