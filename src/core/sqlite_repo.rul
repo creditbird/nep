@@ -89,6 +89,20 @@ const STMT_VEC_ALL = 6
 const STMT_CANON_FTS = 7
 const STMT_EDGES_ACTIVE = 8
 const STMT_EDGES_ALL = 9
+const STMT_VEC_CNT_ACTIVE = 10
+const STMT_VEC_CNT_ALL = 11
+const STMT_VEC_SCAN_ACTIVE = 12
+const STMT_VEC_SCAN_ALL = 13
+const STMT_MEM_BY_ID = 14
+
+const OFF_ENV_TMP = 589760
+const OFF_SQ8_THR = 589816
+const DEFAULT_SQ8_THR = 2000
+const SQ8_SCRATCH_CAP = 983040
+const OFF_NON_SQ8 = 983040
+const SQ8_MAX_BATCH = 512
+const SQ8_RERANK_K = 60
+const SQ8_BATCH_IDS_OFF = 512
 
 # 1 new region owned by this module
 export region nep.hit_text 0
@@ -142,13 +156,20 @@ import func nep_guard::xml_append_raw_tag 28
 import func http_wire::tx_append_i64 29
 import func http_wire::tx_append_f64 30
 import func sqlitx::bind_int64 31
+import func nep_vec::sq8_fast_scan_rerank 56
 
-# Exported repository functions (45..49)
+# Exported repository functions (51..55, 58)
 export func nep_repo::init 51
 export func nep_repo::open_db 52
 export func nep_repo::close_db 53
 export func nep_repo::get_context_bundle 54
 export func nep_repo::recall 55
+export func nep_repo::set_sq8_threshold 58
+
+# libc FFI for NEP_SQ8_FAST_SCAN_THRESHOLD env read (worker_safe=true)
+ffi 0 lib="libc.so.6" sym="getenv" params=ptr_nul ret=i64 worker_safe=true
+ffi 1 lib="libc.so.6" sym="strlen" params=i64 ret=i64 worker_safe=true
+ffi 2 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
 
 data seg 0 {
   SQL_PRAGMAS = "PRAGMA temp_store=MEMORY;PRAGMA mmap_size=268435456;PRAGMA cache_size=-64000;"
@@ -165,6 +186,12 @@ data seg 0 {
   Q_CANON_FTS = "SELECT d.doc_id, d.category, d.title, d.content, -bm25(canonical_docs_fts) FROM canonical_docs_fts JOIN canonical_docs d ON d.rowid = canonical_docs_fts.rowid WHERE canonical_docs_fts MATCH ?1 ORDER BY bm25(canonical_docs_fts) ASC, d.doc_id ASC LIMIT 5"
   Q_EDGES_ACTIVE = "SELECT id, subject_name, predicate, object_name, memory_id, valid_until FROM memory_edges WHERE entity_id = ?1 AND memory_id = ?2 AND valid_until IS NULL ORDER BY id ASC LIMIT 16"
   Q_EDGES_ALL = "SELECT id, subject_name, predicate, object_name, memory_id, valid_until FROM memory_edges WHERE entity_id = ?1 AND memory_id = ?2 ORDER BY id ASC LIMIT 16"
+  Q_VEC_CNT_ACTIVE = "SELECT COUNT(*) FROM memories WHERE entity_id = ?1 AND valid_until IS NULL AND embedding IS NOT NULL"
+  Q_VEC_CNT_ALL = "SELECT COUNT(*) FROM memories WHERE entity_id = ?1 AND embedding IS NOT NULL"
+  Q_VEC_SCAN_ACTIVE = "SELECT id, embedding FROM memories WHERE entity_id = ?1 AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_VEC_SCAN_ALL = "SELECT id, embedding FROM memories WHERE entity_id = ?1 AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_MEM_BY_ID = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until FROM memories WHERE id = ?1 AND entity_id = ?2"
+  ENV_SQ8_THR = "NEP_SQ8_FAST_SCAN_THRESHOLD"
   T_CORE = "core"
   T_PREF = "preference"
   T_EPIS = "episodic"
@@ -275,6 +302,7 @@ proof auto rule=func_sig target=28 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=29 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=30 lo=2 hi=f64,i64 witness=i64
 proof auto rule=func_sig target=31 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=56 lo=3 hi=i64,i64,i64 witness=i64
 
 # Local helper signatures (32..50) and exports (51..55)
 proof auto rule=func_sig target=32 lo=2 hi=i64,i64 witness=i64
@@ -301,6 +329,11 @@ proof auto rule=func_sig target=nep_repo::open_db lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_repo::close_db lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep_repo::get_context_bundle lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_repo::recall lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=57 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_repo::set_sq8_threshold lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=59 lo=4 hi=i64,i64,i64,f64 witness=i64
+proof auto rule=func_sig target=60 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=61 lo=4 hi=i64,i64,i64,i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=4 pre=owned post=owned
@@ -335,6 +368,7 @@ func_region_effect func=28 slot=13 pre=owned post=owned
 func_region_effect func=29 slot=14 pre=owned post=owned
 func_region_effect func=30 slot=14 pre=owned post=owned
 func_region_effect func=31 slot=1 pre=owned post=owned
+func_region_effect func=56 slots=5,7,8,9 pre=owned post=owned
 
 # Local function region effects
 func_region_effect func=32 slot=0 pre=owned post=owned
@@ -361,6 +395,11 @@ func_region_effect func=nep_repo::open_db slots=0..=4 pre=owned post=owned
 func_region_effect func=nep_repo::close_db slot=1 pre=owned post=owned
 func_region_effect func=nep_repo::get_context_bundle slots=0,1,3,5,13,14 pre=owned post=owned
 func_region_effect func=nep_repo::recall slots=0..=14 pre=owned post=owned
+func_region_effect func=57 slot=0 pre=owned post=owned
+func_region_effect func=nep_repo::set_sq8_threshold slot=0 pre=owned post=owned
+func_region_effect func=59 slots=10,11 pre=owned post=owned
+func_region_effect func=60 slots=5,7,8,9,10,11 pre=owned post=owned
+func_region_effect func=61 slots=0,1,3,5,7,8,9,10,11 pre=owned post=owned
 
 # Func 31: store_u16_hit(off, val) -> 0
 Func 32
@@ -1444,6 +1483,7 @@ Call nep_vn::init()
 Call nep_vec::init()
 Call nep_scorer::init()
 Call nep_guard::init()
+Call 57()
 End 0
 
 # Func 46: nep_repo::open_db(path_len) -> 0 on success, non-zero on error
@@ -1575,6 +1615,36 @@ If $fn15_t_61c
   Return %rc
 End
 %rc = Call 35(Q_EDGES_ALL.off, Q_EDGES_ALL.len, STMT_EDGES_ALL)
+$fn15_f46_p9 = CmpEq %rc 0
+$fn15_t_61d = MaskNot $fn15_f46_p9
+If $fn15_t_61d
+  Return %rc
+End
+%rc = Call 35(Q_VEC_CNT_ACTIVE.off, Q_VEC_CNT_ACTIVE.len, STMT_VEC_CNT_ACTIVE)
+$fn15_f46_p10 = CmpEq %rc 0
+$fn15_t_61e = MaskNot $fn15_f46_p10
+If $fn15_t_61e
+  Return %rc
+End
+%rc = Call 35(Q_VEC_CNT_ALL.off, Q_VEC_CNT_ALL.len, STMT_VEC_CNT_ALL)
+$fn15_f46_p11 = CmpEq %rc 0
+$fn15_t_61f = MaskNot $fn15_f46_p11
+If $fn15_t_61f
+  Return %rc
+End
+%rc = Call 35(Q_VEC_SCAN_ACTIVE.off, Q_VEC_SCAN_ACTIVE.len, STMT_VEC_SCAN_ACTIVE)
+$fn15_f46_p12 = CmpEq %rc 0
+$fn15_t_61g = MaskNot $fn15_f46_p12
+If $fn15_t_61g
+  Return %rc
+End
+%rc = Call 35(Q_VEC_SCAN_ALL.off, Q_VEC_SCAN_ALL.len, STMT_VEC_SCAN_ALL)
+$fn15_f46_p13 = CmpEq %rc 0
+$fn15_t_61h = MaskNot $fn15_f46_p13
+If $fn15_t_61h
+  Return %rc
+End
+%rc = Call 35(Q_MEM_BY_ID.off, Q_MEM_BY_ID.len, STMT_MEM_BY_ID)
 End %rc
 
 # Func 47: nep_repo::close_db() -> rc
@@ -1767,6 +1837,7 @@ local %e_start = 43
 local %qd_n = 44
 local %qd_keep = 45
 local %vblen = 46
+local %sq8_use = 48
 
 %q_dim = BitAnd %packed 65535
 # --- WAVE4: optional Qdrant hit list (ids at nep.top_k[512..], score*1e6 at nep.top_k[576..]); count in packed bits 32..39 ---
@@ -1942,6 +2013,46 @@ If $fn18_f49_do_vec
   $fn18_f49_l2ok = CmpEq $fn18_f49_l2 1
   If $fn18_f49_l2ok
     %vec_ok = 1
+
+    # Wave 5A: check NEP_SQ8_FAST_SCAN_THRESHOLD when not using Qdrant
+    %sq8_use = 0
+    $sq8_noqd = CmpEq %qd_n 0
+    If $sq8_noqd
+      $sq8_thr = Call 47(OFF_SQ8_THR)
+      $sq8_en = CmpGt $sq8_thr 0
+      If $sq8_en
+        %stmt = STMT_VEC_CNT_ACTIVE
+        $sq8_tmp0 = CmpEq %route 2
+        If $sq8_tmp0
+          %stmt = STMT_VEC_CNT_ALL
+        End
+        Call sqlitx::reset(%stmt)
+        Call sqlitx::clear_bindings(%stmt)
+        Call 39(OFF_ENT, %ent_len)
+        $sq8_bc = Call sqlitx::bind_text(%stmt, 1, %ent_len)
+        $sq8_bcok = CmpEq $sq8_bc 0
+        If $sq8_bcok
+          %rc = Call sqlitx::step(%stmt)
+          $sq8_cr = CmpEq %rc SQLITE_ROW
+          If $sq8_cr
+            $sq8_cnt = Call sqlitx::column_int64(%stmt, 0)
+            $sq8_lt = CmpLt $sq8_cnt $sq8_thr
+            $sq8_ge = MaskNot $sq8_lt
+            If $sq8_ge
+              %sq8_use = 1
+            End
+          End
+        End
+        Call sqlitx::reset(%stmt)
+      End
+    End
+
+    $sq8_fast_on = CmpEq %sq8_use 1
+    If $sq8_fast_on
+      $sq8_rsh = Shl %route 16
+      $sq8_rpk = BitOr $sq8_rsh %n_fts
+      %n_total = Call 61(%ent_len, %q_dim, $sq8_rpk, %n_total)
+    Else
     %stmt = STMT_VEC_ACTIVE
     $fn18_f49_is_tmp2 = CmpEq %route 2
     If $fn18_f49_is_tmp2
@@ -2182,6 +2293,7 @@ If $fn18_f49_do_vec
       End
     End
     Call sqlitx::reset(%stmt)
+    End
   End
 End
 
@@ -2710,3 +2822,520 @@ If $fn18_f49_badp
 End
 $fn18_f49_blen_3 = Sub %pos TX_BODY_OFF
 End $fn18_f49_blen_3
+
+# Func 57: init_sq8_threshold() -> threshold (reads NEP_SQ8_FAST_SCAN_THRESHOLD, default 2000; 0 disables)
+Func 57
+local %i = 0
+local %ptr = 1
+local %vlen = 2
+local %val = 3
+local %ch = 4
+local %ok = 5
+
+Call 46(OFF_SQ8_THR, DEFAULT_SQ8_THR)
+%i = 0
+Block
+  Loop
+    $f57_lt = CmpLt %i ENV_SQ8_THR.len
+    $f57_dn = MaskNot $f57_lt
+    BrIf $f57_dn 1
+    $f57_sp = Add ENV_SQ8_THR.off %i
+    $f57_b = ConstDataLoad u8x1 0 $f57_sp
+    $f57_dp = Add OFF_ENV_TMP %i
+    RegionStore u8x1 0 $f57_dp $f57_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f57_np = Add OFF_ENV_TMP ENV_SQ8_THR.len
+$f57_z = Cast u8x1 0
+RegionStore u8x1 0 $f57_np $f57_z
+
+$f57_enoff = ConstI64 OFF_ENV_TMP
+$f57_enlen = Add ENV_SQ8_THR.len 1
+RegionLease u8x1 a=0 b=0
+$f57_nbuf = FfiBuf i64x1 a=0 b=ptr_nul c=$f57_enoff d=$f57_enlen
+%ptr = FfiCall i64x1 a=0 b=$f57_nbuf c=none d=none
+RegionEndLease u8x1 a=0 b=0
+
+$f57_unset = CmpEq %ptr 0
+If $f57_unset
+  Return DEFAULT_SQ8_THR
+End
+%vlen = FfiCall i64x1 a=1 b=%ptr c=none d=none
+$f57_v0 = CmpLt %vlen 1
+$f57_v1 = CmpGt %vlen 12
+$f57_vbad = MaskOr $f57_v0 $f57_v1
+If $f57_vbad
+  Return DEFAULT_SQ8_THR
+End
+$f57_doff = ConstI64 OFF_ENV_TMP
+$f57_vbuf = FfiBuf i64x1 a=0 b=ptr_mut c=$f57_doff d=%vlen
+_ = FfiCall i64x1 a=2 b=$f57_vbuf c=%ptr d=%vlen
+
+%val = 0
+%ok = 1
+%i = 0
+Block
+  Loop
+    $f57_dlt = CmpLt %i %vlen
+    $f57_ddn = MaskNot $f57_dlt
+    BrIf $f57_ddn 1
+    $f57_dp2 = Add OFF_ENV_TMP %i
+    $f57_cb = RegionLoad u8x1 0 $f57_dp2
+    %ch = Cast $f57_cb
+    $f57_lt0 = CmpLt %ch 48
+    $f57_gt9 = CmpGt %ch 57
+    $f57_nd = MaskOr $f57_lt0 $f57_gt9
+    If $f57_nd
+      %ok = 0
+      Br 2
+    End
+    $f57_m = Mul %val 10
+    $f57_d = Sub %ch 48
+    %val = Add $f57_m $f57_d
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f57_ok1 = CmpEq %ok 1
+$f57_cap = CmpGt %val 1000000000
+$f57_incap = MaskNot $f57_cap
+$f57_apply = MaskAnd $f57_ok1 $f57_incap
+If $f57_apply
+  Call 46(OFF_SQ8_THR, %val)
+  Return %val
+End
+End DEFAULT_SQ8_THR
+
+# Func 58: nep_repo::set_sq8_threshold(thr) -> 0 | -1
+Func nep_repo::set_sq8_threshold
+local %thr = 0
+$f58_neg = CmpLt %thr 0
+$f58_big = CmpGt %thr 1000000000
+$f58_bad = MaskOr $f58_neg $f58_big
+If $f58_bad
+  Return -1
+End
+Call 46(OFF_SQ8_THR, %thr)
+End 0
+
+# Func 59: insert_vec_cand_id_only(mid, n_fts, n_total, cos) -> new_n_total
+# Preserves exact cos > 0.0001 cutoff, FTS5 backfill, and (desc cos, asc id) Top-30 tie-break.
+Func 59
+local %mid = 0
+local %n_fts = 1
+local %n_total = 2
+local %i = 4
+local %found = 5
+local %min_idx = 6
+local %min_id = 7
+
+$f59_cos = LocalGet f64x1 3
+$f59_eps = ConstF64 f64x1 const=0.0001
+$f59_above = CmpGt maskx1 $f59_cos $f59_eps
+$f59_skip = MaskNot $f59_above
+If $f59_skip
+  Return %n_total
+End
+
+# Check if memory_id already exists in FTS5 hits [0..n_fts)
+%found = -1
+%i = 0
+Block
+  Loop
+    $f59_lt = CmpLt %i %n_fts
+    $f59_dn = MaskNot $f59_lt
+    BrIf $f59_dn 1
+    $f59_io = Mul %i 8
+    $f59_eid = RegionLoad i64x1 10 $f59_io
+    $f59_eq = CmpEq $f59_eid %mid
+    If $f59_eq
+      %found = %i
+      Br 2
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f59_nf = CmpLt %found 0
+$f59_infts = MaskNot $f59_nf
+If $f59_infts
+  $f59_so = Mul %found 4
+  RegionStore f64x1 11 $f59_so $f59_cos
+  Return %n_total
+End
+
+# Pure-vector candidate: keep Top-30 non-FTS hits (id + cos only; metadata hydrated after scan)
+$f59_nvec = Sub %n_total %n_fts
+$f59_room = CmpLt $f59_nvec 30
+If $f59_room
+  $f59_io2 = Mul %n_total 8
+  $f59_so2 = Mul %n_total 4
+  RegionStore i64x1 10 $f59_io2 %mid
+  RegionStore f64x1 11 $f59_so2 $f59_cos
+  %n_total = Add %n_total 1
+  Return %n_total
+End
+
+# Find worst candidate in [n_fts .. n_total)
+%min_idx = %n_fts
+$f59_m0i = Mul %n_fts 8
+$f59_m0s = Mul %n_fts 4
+%min_id = RegionLoad i64x1 10 $f59_m0i
+$f59_m0c = RegionLoad f64x1 11 $f59_m0s
+LocalSet f64x1 8 $f59_m0c
+%i = Add %n_fts 1
+Block
+  Loop
+    $f59_lt2 = CmpLt %i %n_total
+    $f59_dn2 = MaskNot $f59_lt2
+    BrIf $f59_dn2 1
+    $f59_io3 = Mul %i 8
+    $f59_so3 = Mul %i 4
+    $f59_cid = RegionLoad i64x1 10 $f59_io3
+    $f59_cc = RegionLoad f64x1 11 $f59_so3
+    $f59_mc = LocalGet f64x1 8
+    $f59_w1 = CmpLt maskx1 $f59_cc $f59_mc
+    $f59_weq = CmpEq maskx1 $f59_cc $f59_mc
+    $f59_wg = CmpGt $f59_cid %min_id
+    $f59_w2 = MaskAnd $f59_weq $f59_wg
+    $f59_worse = MaskOr $f59_w1 $f59_w2
+    If $f59_worse
+      %min_idx = %i
+      %min_id = $f59_cid
+      LocalSet f64x1 8 $f59_cc
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$f59_wc = LocalGet f64x1 8
+$f59_b1 = CmpGt maskx1 $f59_cos $f59_wc
+$f59_beq = CmpEq maskx1 $f59_cos $f59_wc
+$f59_blt = CmpLt %mid %min_id
+$f59_b2 = MaskAnd $f59_beq $f59_blt
+$f59_better = MaskOr $f59_b1 $f59_b2
+If $f59_better
+  $f59_io4 = Mul %min_idx 8
+  $f59_so4 = Mul %min_idx 4
+  RegionStore i64x1 10 $f59_io4 %mid
+  RegionStore f64x1 11 $f59_so4 $f59_cos
+End
+End %n_total
+
+# Func 60: flush_sq8_batch(batch_n, q_dim, n_fts, n_total) -> new_n_total
+# Invokes nep_vec::sq8_fast_scan_rerank on packed Sq8 blobs in nep.scratch_a[0..batch_n*stride).
+# Guarantees exact SIMD cosine for all FTS5 backfill hits and falls back per-row if any blob is corrupt.
+Func 60
+local %batch_n = 0
+local %q_dim = 1
+local %n_fts = 2
+local %n_total = 3
+local %stride = 4
+local %c = 5
+local %j = 6
+local %rk = 7
+local %mid = 8
+local %in_fts = 9
+
+$f60_z0 = ConstF64 f64x1 const=0.0
+%stride = Add 9 %q_dim
+
+# Zero vec_cand[0..4096) so sq8_fast_scan_rerank never sees stale decoded vectors
+%c = 0
+Block
+  Loop
+    $f60_ltz = CmpLt %c 4096
+    $f60_dnz = MaskNot $f60_ltz
+    BrIf $f60_dnz 1
+    RegionStore f64x1 8 %c $f60_z0
+    %c = Add %c 1
+    Br 0
+  End
+End
+
+%rk = Call nep_vec::sq8_fast_scan_rerank(%batch_n, %q_dim, SQ8_RERANK_K)
+$f60_fail = CmpLt %rk 0
+If $f60_fail
+  # Corrupt blob in batch: score each item individually via cosine_blob
+  %c = 0
+  Block
+    Loop
+      $f60_ltf = CmpLt %c %batch_n
+      $f60_dnf = MaskNot $f60_ltf
+      BrIf $f60_dnf 1
+      $f60_idp = Add SQ8_BATCH_IDS_OFF %c
+      %mid = RegionLoad i64x1 10 $f60_idp
+      $f60_bo = Mul %c %stride
+      $f60_cf = Call f64x1 nep_vec::cosine_blob($f60_bo, %stride, %q_dim)
+      %n_total = Call 59(%mid, %n_fts, %n_total, $f60_cf)
+      %c = Add %c 1
+      Br 0
+    End
+  End
+  Return %n_total
+End
+
+%c = 0
+Block
+  Loop
+    $f60_ltc = CmpLt %c %batch_n
+    $f60_dnc = MaskNot $f60_ltc
+    BrIf $f60_dnc 1
+    $f60_idp2 = Add SQ8_BATCH_IDS_OFF %c
+    %mid = RegionLoad i64x1 10 $f60_idp2
+    $f60_sc = RegionLoad f64x1 9 %c
+    LocalSet f64x1 10 $f60_sc
+
+    # Recompute exact SIMD cosine for FTS5 hits (at most 30 across whole DB)
+    %in_fts = 0
+    %j = 0
+    Block
+      Loop
+        $f60_ltj = CmpLt %j %n_fts
+        $f60_dnj = MaskNot $f60_ltj
+        BrIf $f60_dnj 1
+        $f60_jo = Mul %j 8
+        $f60_fid = RegionLoad i64x1 10 $f60_jo
+        $f60_feq = CmpEq $f60_fid %mid
+        If $f60_feq
+          %in_fts = 1
+          Br 2
+        End
+        %j = Add %j 1
+        Br 0
+      End
+    End
+    $f60_isfts = CmpEq %in_fts 1
+    If $f60_isfts
+      $f60_bo2 = Mul %c %stride
+      $f60_ex = Call f64x1 nep_vec::cosine_blob($f60_bo2, %stride, %q_dim)
+      LocalSet f64x1 10 $f60_ex
+    End
+
+    $f60_cv = LocalGet f64x1 10
+    %n_total = Call 59(%mid, %n_fts, %n_total, $f60_cv)
+    %c = Add %c 1
+    Br 0
+  End
+End
+End %n_total
+
+# Func 61: scan_vec_sq8_fast(ent_len, q_dim, route_nfts, n_total) -> new_n_total
+# Streams (id, embedding), batches Sq8 (0x02) blobs through sq8_fast_scan_rerank, handles
+# interleaved non-Sq8 codecs via cosine_blob, then hydrates metadata for <= 30 pure-vector winners.
+Func 61
+local %ent_len = 0
+local %q_dim = 1
+local %route_nfts = 2
+local %n_total = 3
+local %route = 4
+local %n_fts = 5
+local %stride = 6
+local %max_batch = 7
+local %batch_n = 8
+local %stmt = 9
+local %rc = 10
+local %mid = 11
+local %vblen = 12
+local %i = 13
+local %dst = 14
+local %k = 15
+local %acc = 16
+local %last_at = 17
+local %is_sup = 18
+local %tcode = 19
+local %id_off = 20
+local %sc_off = 21
+local %is_sq8 = 22
+
+%route = ShrU %route_nfts 16
+%n_fts = BitAnd %route_nfts 65535
+%stride = Add 9 %q_dim
+%max_batch = Div SQ8_SCRATCH_CAP %stride
+$f61_mbhi = CmpGt %max_batch SQ8_MAX_BATCH
+If $f61_mbhi
+  %max_batch = SQ8_MAX_BATCH
+End
+$f61_mblo = CmpLt %max_batch 1
+If $f61_mblo
+  %max_batch = 1
+End
+
+# Ensure nep.scratch_a is full 1 MiB (0..983040 for Sq8 batches, 983040..1048576 for non-Sq8 blobs)
+$f61_sal = RegionLen 5
+$f61_sasm = CmpLt $f61_sal 1048576
+If $f61_sasm
+  $f61_sad = Sub 1048576 $f61_sal
+  RegionGrow 5 $f61_sad
+End
+
+%stmt = STMT_VEC_SCAN_ACTIVE
+$f61_tmp = CmpEq %route 2
+If $f61_tmp
+  %stmt = STMT_VEC_SCAN_ALL
+End
+Call sqlitx::reset(%stmt)
+Call sqlitx::clear_bindings(%stmt)
+Call 39(OFF_ENT, %ent_len)
+$f61_bv = Call sqlitx::bind_text(%stmt, 1, %ent_len)
+$f61_bok = CmpEq $f61_bv 0
+$f61_bbad = MaskNot $f61_bok
+If $f61_bbad
+  Return %n_total
+End
+
+%batch_n = 0
+Block
+  Loop
+    %rc = Call sqlitx::step(%stmt)
+    $f61_isrow = CmpEq %rc SQLITE_ROW
+    $f61_stop = MaskNot $f61_isrow
+    BrIf $f61_stop 1
+
+    %mid = Call sqlitx::column_int64(%stmt, 0)
+    %vblen = Call sqlitx::column_blob(%stmt, 1)
+    $f61_hasb = CmpGt %vblen 0
+    If $f61_hasb
+      $f61_is_len = CmpEq %vblen %stride
+      %is_sq8 = 0
+      If $f61_is_len
+        $f61_t0 = RegionLoad u8x1 3 0
+        $f61_ti = Cast $f61_t0
+        $f61_t2 = CmpEq $f61_ti 2
+        If $f61_t2
+          %is_sq8 = 1
+        End
+      End
+      $f61_is_sq8 = CmpEq %is_sq8 1
+      If $f61_is_sq8
+        %dst = Mul %batch_n %stride
+        %i = 0
+        Block
+          Loop
+            $f61_lt = CmpLt %i %stride
+            $f61_dn = MaskNot $f61_lt
+            BrIf $f61_dn 1
+            $f61_bb = RegionLoad u8x1 3 %i
+            $f61_dp = Add %dst %i
+            RegionStore u8x1 5 $f61_dp $f61_bb
+            %i = Add %i 1
+            Br 0
+          End
+        End
+        $f61_idp = Add SQ8_BATCH_IDS_OFF %batch_n
+        RegionStore i64x1 10 $f61_idp %mid
+        %batch_n = Add %batch_n 1
+        $f61_full = CmpEq %batch_n %max_batch
+        If $f61_full
+          %n_total = Call 60(%batch_n, %q_dim, %n_fts, %n_total)
+          %batch_n = 0
+        End
+      Else
+        # Interleaved f32 / f64 / zero-norm / other dim: score immediately in top 64 KiB of scratch_a
+        $f61_fits = CmpLt %vblen 65537
+        If $f61_fits
+          %i = 0
+          Block
+            Loop
+              $f61_lt2 = CmpLt %i %vblen
+              $f61_dn2 = MaskNot $f61_lt2
+              BrIf $f61_dn2 1
+              $f61_bb2 = RegionLoad u8x1 3 %i
+              $f61_dp2 = Add OFF_NON_SQ8 %i
+              RegionStore u8x1 5 $f61_dp2 $f61_bb2
+              %i = Add %i 1
+              Br 0
+            End
+          End
+          $f61_c0 = Call f64x1 nep_vec::cosine_blob(OFF_NON_SQ8, %vblen, %q_dim)
+          %n_total = Call 59(%mid, %n_fts, %n_total, $f61_c0)
+        End
+      End
+    End
+    Br 0
+  End
+End
+Call sqlitx::reset(%stmt)
+
+# Flush remaining Sq8 batch
+$f61_rem = CmpGt %batch_n 0
+If $f61_rem
+  %n_total = Call 60(%batch_n, %q_dim, %n_fts, %n_total)
+End
+
+# Hydrate metadata for winning pure-vector candidates [n_fts .. n_total)
+$f61_z = ConstF64 f64x1 const=0.0
+%k = %n_fts
+Block
+  Loop
+    $f61_ltk = CmpLt %k %n_total
+    $f61_dnk = MaskNot $f61_ltk
+    BrIf $f61_dnk 1
+    %id_off = Mul %k 8
+    %sc_off = Mul %k 4
+    %mid = RegionLoad i64x1 10 %id_off
+
+    Call sqlitx::reset(STMT_MEM_BY_ID)
+    Call sqlitx::clear_bindings(STMT_MEM_BY_ID)
+    $f61_hb1 = Call sqlitx::bind_int64(STMT_MEM_BY_ID, 1, %mid)
+    Call 39(OFF_ENT, %ent_len)
+    $f61_hb2 = Call sqlitx::bind_text(STMT_MEM_BY_ID, 2, %ent_len)
+    $f61_h1ok = CmpEq $f61_hb1 0
+    $f61_h2ok = CmpEq $f61_hb2 0
+    $f61_hok = MaskAnd $f61_h1ok $f61_h2ok
+    %rc = 0
+    If $f61_hok
+      %rc = Call sqlitx::step(STMT_MEM_BY_ID)
+    End
+    $f61_hrow = CmpEq %rc SQLITE_ROW
+    If $f61_hrow
+      %acc = Call sqlitx::column_int64(STMT_MEM_BY_ID, 3)
+      %last_at = Call sqlitx::column_int64(STMT_MEM_BY_ID, 4)
+      $f61_fb = Call f64x1 sqlitx::column_double(STMT_MEM_BY_ID, 5)
+      $f61_vut = Call sqlitx::column_type(STMT_MEM_BY_ID, 7)
+      %is_sup = 1
+      $f61_vun = CmpEq $f61_vut SQLITE_NULL
+      If $f61_vun
+        %is_sup = 0
+      End
+      %tcode = Call 44(STMT_MEM_BY_ID, %k)
+      $f61_i1 = Add %id_off 1
+      $f61_i2 = Add %id_off 2
+      $f61_i3 = Add %id_off 3
+      $f61_i4 = Add %id_off 4
+      $f61_i5 = Add %id_off 5
+      $f61_i6 = Add %id_off 6
+      $f61_i7 = Add %id_off 7
+      RegionStore i64x1 10 $f61_i1 %tcode
+      RegionStore i64x1 10 $f61_i2 %acc
+      RegionStore i64x1 10 $f61_i3 %last_at
+      RegionStore i64x1 10 $f61_i4 0
+      RegionStore i64x1 10 $f61_i5 0
+      RegionStore i64x1 10 $f61_i6 %is_sup
+      RegionStore i64x1 10 $f61_i7 %k
+      $f61_s1 = Add %sc_off 1
+      $f61_s2 = Add %sc_off 2
+      $f61_s3 = Add %sc_off 3
+      RegionStore f64x1 11 $f61_s1 $f61_z
+      RegionStore f64x1 11 $f61_s2 $f61_fb
+      RegionStore f64x1 11 $f61_s3 $f61_z
+    Else
+      # Defensive: if row disappeared, zero cosine so scorer excludes it
+      RegionStore f64x1 11 %sc_off $f61_z
+      $f61_s1e = Add %sc_off 1
+      $f61_s2e = Add %sc_off 2
+      $f61_s3e = Add %sc_off 3
+      RegionStore f64x1 11 $f61_s1e $f61_z
+      RegionStore f64x1 11 $f61_s2e $f61_z
+      RegionStore f64x1 11 $f61_s3e $f61_z
+    End
+    Call sqlitx::reset(STMT_MEM_BY_ID)
+    %k = Add %k 1
+    Br 0
+  End
+End
+End %n_total

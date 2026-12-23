@@ -1325,9 +1325,32 @@ Block
   End
 End
 $t27_rk = Call nep_vec::sq8_fast_scan_rerank(4, 8, 2)
+$t27_s0 = RegionLoad f64x1 4 0
 $t27_s1 = RegionLoad f64x1 4 1
+$t27_s2 = RegionLoad f64x1 4 2
+$t27_s3 = RegionLoad f64x1 4 3
 $t27_d1 = Sub f64x1 $t27_s1 $v_c1
 $t27_e1 = Abs f64x1 $t27_d1
+$t27_d0 = Sub f64x1 $t27_s0 $v_c06
+$t27_e0 = Abs f64x1 $t27_d0
+# Pure-Sq8 rerank must match scalar cosine_blob bit-identically on top-K (including cand 0)
+$t27_cb0 = Call f64x1 nep_vec::cosine_blob(0, 17, 8)
+$t27_cb1 = Call f64x1 nep_vec::cosine_blob(17, 17, 8)
+$t27_eq0 = CmpEq $t27_s0 $t27_cb0
+$t27_eq1 = CmpEq $t27_s1 $t27_cb1
+$t27_ord1 = CmpGt $t27_s1 $t27_s0
+$t27_ord2 = CmpGt $t27_s0 $t27_s2
+$t27_ord3 = CmpGt $t27_s2 $t27_s3
+$t27_p0 = MaskAnd $t27_eq0 $t27_eq1
+$t27_p1 = MaskAnd $t27_ord1 $t27_ord2
+$t27_p2 = MaskAnd $t27_p1 $t27_ord3
+$t27_p3 = CmpLt $t27_e0 $v_eps_sq8
+$t27_p4 = MaskAnd $t27_p0 $t27_p2
+$t27_sq8_ok = MaskAnd $t27_p4 $t27_p3
+$t27_sq8_bad = MaskNot $t27_sq8_ok
+If $t27_sq8_bad
+  Return -270
+End
 # Bit-exact check: dot_single_simd vs dot8_batch_scan on fractional 10-dim vectors
 $v_p1 = ConstF64 const=0.1
 $v_p2 = ConstF64 const=-0.2

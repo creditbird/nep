@@ -120,6 +120,7 @@ const STMT_EXT_SUM = 40
 const STMT_EXT_MEMS = 41
 const STMT_EXT_EMB = 42
 
+const KIND_HOOK_INGEST = 0
 const KIND_OPENAI_LLM = 1
 const KIND_GEMINI_LLM = 2
 const KIND_OLLAMA_EMB = 3
@@ -211,6 +212,7 @@ export func nep_ext::qd_upsert 78
 export func nep_ext::qd_deactivate 79
 export func nep_ext::apply_deadline 80
 export func nep_ext::qd_mirror_mem 84
+export func nep_ext::post_ingest 85
 
 # libc FFI imports (all worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getaddrinfo" params=ptr_nul,ptr_nul,ptr_ro,ptr_mut ret=i64 worker_safe=true
@@ -237,6 +239,7 @@ data seg 0 {
   PATH_QD_SEARCH = "/points/search"
   PATH_QD_UPSERT = "/points?wait=true"
   PATH_QD_PAYLOAD = "/points/payload?wait=true"
+  PATH_HOOK_INGEST = "/v1/ingest"
   PATH_OAI_CHAT = "/v1/chat/completions"
   PATH_OAI_EMB = "/v1/embeddings"
   PATH_OLL_EMB = "/api/embeddings"
@@ -390,6 +393,7 @@ proof auto rule=func_sig target=nep_ext::qd_upsert lo=4 hi=i64,i64,i64,i64 witne
 proof auto rule=func_sig target=nep_ext::qd_deactivate lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_ext::apply_deadline lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep_ext::qd_mirror_mem lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=nep_ext::post_ingest lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=5 pre=owned post=owned
@@ -481,6 +485,7 @@ func_region_effect func=nep_ext::qd_upsert slots=0..=16 pre=owned post=owned
 func_region_effect func=nep_ext::qd_deactivate slots=0..=16 pre=owned post=owned
 func_region_effect func=nep_ext::apply_deadline slot=0 pre=owned post=owned
 func_region_effect func=nep_ext::qd_mirror_mem slots=0..=16,18..=21 pre=owned post=owned
+func_region_effect func=nep_ext::post_ingest slots=0..=10,14,15 pre=owned post=owned
 
 # ============================================================================
 # Local Helpers (35..60)
@@ -1732,6 +1737,24 @@ End
 $f58_auto = CmpEq %is_auto 1
 If $f58_auto
   %path_len = 0
+  $f58_k0 = CmpEq %kind KIND_HOOK_INGEST
+  If $f58_k0
+    %i = 0
+    Block
+      Loop
+        $f58_a0 = CmpLt %i PATH_HOOK_INGEST.len
+        $f58_d0 = MaskNot $f58_a0
+        BrIf $f58_d0 1
+        $f58_s0 = Add PATH_HOOK_INGEST.off %i
+        $f58_o0 = Add OFF_PATH_BUF %i
+        $f58_b0 = ConstDataLoad u8x1 0 $f58_s0
+        RegionStore u8x1 0 $f58_o0 $f58_b0
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %path_len = PATH_HOOK_INGEST.len
+  Else
   $f58_k1 = CmpEq %kind KIND_OPENAI_LLM
   If $f58_k1
     %i = 0
@@ -1910,6 +1933,7 @@ If $f58_auto
         End
       End
     End
+  End
   End
 Else
   # Copy caller path from scratch_a[path_off..+path_len) (not for Qdrant kinds: path already built)
@@ -4462,4 +4486,20 @@ If $f84_dok
   Return %res
 End
 Return 0
+End
+
+# Func 85: nep_ext::post_ingest(body_len) -> resp_len (>=0 on HTTP 2xx) | <0 on error
+# Caller writes server URL (u16 LE len + bytes) to ext.buf[CFG_LLM_URL..] and JSON body to httpc.body[0..body_len).
+Func nep_ext::post_ingest
+local %body_len = 0
+local %rc = 1
+_ = Call 47(CFG_CONN_TO, 2000)
+_ = Call 47(CFG_READ_TO, 5000)
+_ = Call 47(CFG_TLS_VER, 1)
+$f85_z = Cast u8x1 0
+$f85_k1 = Add CFG_LLM_KEY 1
+RegionStore u8x1 0 CFG_LLM_KEY $f85_z
+RegionStore u8x1 0 $f85_k1 $f85_z
+%rc = Call 65(CFG_LLM_URL, CFG_LLM_KEY, KIND_HOOK_INGEST, %body_len)
+Return %rc
 End
