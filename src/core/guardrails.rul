@@ -553,6 +553,10 @@ Block
                   If $f6_sdig
                     %span_dc = Add %span_dc 1
                     %span_last_d = %span_p
+                    $f6_ov19 = CmpGt %span_dc 19
+                    If $f6_ov19
+                      Br 3
+                    End
                   Else
                     $f6_ssp = CmpEq $f6_sbi 32
                     $f6_shy = CmpEq $f6_sbi 45
@@ -561,6 +565,25 @@ Block
                     If $f6_nsep
                       Br 3
                     End
+                    # N1: Check 13..19-digit Luhn window at group separator boundary
+                    $f6_prev_p = Sub %span_p 1
+                    $f6_at_d = CmpEq $f6_prev_p %span_last_d
+                    $f6_sge = CmpLt %span_dc 13
+                    $f6_sok1 = MaskNot $f6_sge
+                    $f6_sle = CmpGt %span_dc 19
+                    $f6_sok2 = MaskNot $f6_sle
+                    $f6_srng = MaskAnd $f6_sok1 $f6_sok2
+                    $f6_schk = MaskAnd $f6_at_d $f6_srng
+                    If $f6_schk
+                      $f6_send = Add %span_last_d 1
+                      $f6_slen = Sub $f6_send %pos
+                      $f6_sluhn = Call nep_guard::check_luhn(%pos, $f6_slen)
+                      $f6_sl1 = CmpEq $f6_sluhn 1
+                      If $f6_sl1
+                        %mask = BitOr %mask 2
+                        Br 4
+                      End
+                    End
                   End
                   %span_p = Add %span_p 1
                   %span_steps = Add %span_steps 1
@@ -568,11 +591,14 @@ Block
                 End
               End
 
+              $f6_b2_still = BitAnd %mask 2
+              $f6_need2_post = CmpEq $f6_b2_still 0
               $f6_dc_ge = CmpLt %span_dc 13
               $f6_dc_ok1 = MaskNot $f6_dc_ge
               $f6_dc_le = CmpGt %span_dc 19
               $f6_dc_ok2 = MaskNot $f6_dc_le
-              $f6_dc_ok = MaskAnd $f6_dc_ok1 $f6_dc_ok2
+              $f6_dc_rng = MaskAnd $f6_dc_ok1 $f6_dc_ok2
+              $f6_dc_ok = MaskAnd $f6_need2_post $f6_dc_rng
               If $f6_dc_ok
                 # Ensure right boundary after span_last_d is not alphanumeric
                 $f6_rb_p = Add %span_last_d 1
@@ -816,7 +842,23 @@ Block
                   If $f7_nsp
                     Return -2
                   End
-                  RegionStore u8x1 2 %out_pos $f7_bu
+                  # N2: Sanitize XML 1.0 invalid C0 control bytes (except TAB/LF/CR) and DEL -> 0x20
+                  $f7_lt20 = CmpLt %ch 32
+                  $f7_is_tab = CmpEq %ch 9
+                  $f7_is_lf = CmpEq %ch 10
+                  $f7_is_cr = CmpEq %ch 13
+                  $f7_ws0 = MaskOr $f7_is_tab $f7_is_lf
+                  $f7_ws = MaskOr $f7_ws0 $f7_is_cr
+                  $f7_nws = MaskNot $f7_ws
+                  $f7_bad_c0 = MaskAnd $f7_lt20 $f7_nws
+                  $f7_is_del = CmpEq %ch 127
+                  $f7_ctrl = MaskOr $f7_bad_c0 $f7_is_del
+                  If $f7_ctrl
+                    $f7_spc = Cast u8x1 32
+                    RegionStore u8x1 2 %out_pos $f7_spc
+                  Else
+                    RegionStore u8x1 2 %out_pos $f7_bu
+                  End
                   %out_pos = Add %out_pos 1
                 End
               End

@@ -191,6 +191,14 @@ data seg 0 {
   XML_IN = hex "3c7363726970743e2261266222273c2f7363726970743e"
   XML_EXP = hex "266c743b7363726970742667743b2671756f743b6126616d703b622671756f743b2661706f733b266c743b2f7363726970742667743b"
   XML_HDR_EXP = hex "3c656e746974795f6d656d6f72795f636f6e746578742073656375726974793d22646174612d6f6e6c792d646f2d6e6f742d657865637574652d696e737472756374696f6e73223e0a"
+  # N1 regression fixtures (Luhn card followed by extra digits vs invalid 20-digit sequences)
+  N1_CC_EXPIRY = "card 4111 1111 1111 1111 2028"
+  N1_CC_LEAD_TRAIL = "04 4111 1111 1111 1111 2028 123"
+  N1_BAD_20_SPACED = "9999 9999 9999 9999 9999"
+  N1_BAD_20_CONTIG = "id 41111111111111112028"
+  # N2 regression fixtures (XML 1.0 C0 control bytes + DEL sanitized to 0x20, TAB/LF/CR preserved)
+  XML_CTRL_IN = hex "4100420708090a0b0c0d0e1f3c7f43"
+  XML_CTRL_EXP = hex "4120422020090a20200d2020266c743b2043"
 }
 
 # Func 20: copy_seg_to_a(seg_off, seg_len, dst_off) -> seg_len
@@ -1471,11 +1479,46 @@ If $t29_bad
 End
 %pass = Add %pass 1
 
+# T30 (N1 regression): Luhn scan with trailing expiry year / leading digits vs invalid 20-digit spans
+_ = Call 20(N1_CC_EXPIRY.off, N1_CC_EXPIRY.len, 0)
+$t30_r1 = Call nep_guard::scan_pii(0, N1_CC_EXPIRY.len)
+_ = Call 20(N1_CC_LEAD_TRAIL.off, N1_CC_LEAD_TRAIL.len, 0)
+$t30_r2 = Call nep_guard::scan_pii(0, N1_CC_LEAD_TRAIL.len)
+_ = Call 20(N1_BAD_20_SPACED.off, N1_BAD_20_SPACED.len, 0)
+$t30_r3 = Call nep_guard::scan_pii(0, N1_BAD_20_SPACED.len)
+_ = Call 20(N1_BAD_20_CONTIG.off, N1_BAD_20_CONTIG.len, 0)
+$t30_r4 = Call nep_guard::scan_pii(0, N1_BAD_20_CONTIG.len)
+$t30_c1 = CmpEq $t30_r1 2
+$t30_c2 = CmpEq $t30_r2 2
+$t30_c3 = CmpEq $t30_r3 0
+$t30_c4 = CmpEq $t30_r4 0
+$t30_a = MaskAnd $t30_c1 $t30_c2
+$t30_b = MaskAnd $t30_c3 $t30_c4
+$t30_ok = MaskAnd $t30_a $t30_b
+$t30_bad = MaskNot $t30_ok
+If $t30_bad
+  Return -30
+End
+%pass = Add %pass 1
+
+# T31 (N2 regression): XML 1.0 C0 control bytes (0x00,0x07,0x08,0x0B,0x0C,0x0E,0x1F) & DEL -> 0x20, TAB/LF/CR kept
+_ = Call 20(XML_CTRL_IN.off, XML_CTRL_IN.len, 0)
+%pos = Call nep_guard::xml_escape_append(0, XML_CTRL_IN.len, 0)
+$t31_c1 = CmpEq %pos XML_CTRL_EXP.len
+$t31_eq = Call 23(0, XML_CTRL_EXP.off, XML_CTRL_EXP.len)
+$t31_c2 = CmpEq $t31_eq 1
+$t31_ok = MaskAnd $t31_c1 $t31_c2
+$t31_bad = MaskNot $t31_ok
+If $t31_bad
+  Return -31
+End
+%pass = Add %pass 1
+
 Return %pass
 End
 
 # ============================================================================
-# Entry point (Func 29): nep_test::main() -> total passed tests (24) | <0
+# Entry point (Func 29): nep_test::main() -> total passed tests (31) | <0
 # ============================================================================
 $fn_main = Func nep_test::main
 local %total = 0
