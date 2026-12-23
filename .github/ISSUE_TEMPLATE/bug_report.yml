@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a crash, incorrect recall result, or unexpected behavior in NEP
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Minimal command, HTTP request, MCP call, or hook payload to reproduce the issue.
+      placeholder: |
+        1. Start `nepd serve --db /tmp/test.db`
+        2. Run `curl ...`
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: NEP & Rul versions
+      description: Output of `nepd --version` and `rul --version` (if built from source).
+      placeholder: "nepd 0.1.0 / rul 1.3.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux x86_64
+        - Linux aarch64
+        - macOS Apple Silicon (arm64)
+        - Windows x86_64
+        - C-ABI (libnep_core)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or response output
+      description: Redact any API keys or private data before pasting.
+      render: shell

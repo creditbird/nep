@@ -222,6 +222,12 @@ export RUL_EXT=/path/to/rul-ext
 ./scripts/build.sh all      # check, test-core, build, 4-target cross-compile & C-ABI shared lib
 ```
 
+## Contributing & Security
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a Pull Request.
+- Ask questions or share ideas in [GitHub Discussions](https://github.com/creditbird/nep/discussions), or track changes in [CHANGELOG.md](CHANGELOG.md).
+- Report security issues privately following [SECURITY.md](SECURITY.md).
+
 ## License
 
-Dual-licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT License](LICENSE-MIT), at your option.
+Dual-licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT License](LICENSE-MIT), at your option. See [NOTICE](NOTICE) for attribution details.

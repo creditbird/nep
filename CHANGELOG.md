@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to **NEP** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Documentation
+- Redesigned `README.md` for quick onboarding and added `README.vi.md`.
+- Added open-source community health files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `NOTICE`, `CHANGELOG.md`, and GitHub Issue/PR templates).
+
+## [0.1.0] - 2026-12-23
+
+### Added
+- **Core `CAP_NONE` Algorithms**: UTF-8 Vietnamese diacritics normalizer (`đ`/`Đ -> d`), `O(N)` Byte-DFA query router, `dot8` `RegionColumn f64x8` SIMD cosine & `Sq8` vector decoder, hybrid RRF (`k=60`) + Hebbian + EMA + 4-tier exponential decay scorer with deterministic tie-breaking, and PII/Luhn/API-key/JWT + XML anti-injection guardrails (`102/102` bit-exact `Tier 0 == Native AOT` checks).
+- **Bi-Temporal SQLite Storage & HTTP API**: SQLite `WAL` + `FTS5` schema, dedicated single-writer task (`TaskSpawn` + bounded MPMC channel + `ChanBindEventfd`, `0% SQLITE_BUSY`), `GET /health`, `GET /v1/context/{entity_id}`, `POST /v1/recall`, `POST /v1/ingest`, `POST /v1/flush`, `POST /v1/feedback`, `POST /v1/invalidate`, 1-hop `memory_edges`, and `nepd sync-canonical` (SHA-256 read-only Markdown policy sync).
+- **Async Extraction & Multi-Tenancy**: Sliding-window debounce queue (`30 s` / `6` messages / `session_end`), 1-call structured LLM extractor (OpenAI-compatible & Gemini), HTTP/TLS embedding client (Ollama / OpenAI / Gemini) with SSRF guards, secret zeroization, circuit breaker & offline FTS5 fallback, and multi-tenant LRU SQLite WAL pool (`--data-dir`, `X-Tenant-Id`).
+- **MCP Server, CLI Hooks, Qdrant & C-ABI**: Dual-transport MCP server (`nepd mcp` over `stdio` and `POST /mcp` Streamable HTTP, 5 tools), CLI lifecycle hooks (`nepd hook session-start|pre-invocation|on-stop`) with ready-made plugin in `plugins/nep/`, optional Qdrant REST adapter, `RLFX v1` C-ABI shared library (`libnep_core.so` + `nep_core.h`, `83/83` boundary checks), and 4-target AOT release binaries (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`).
+
+[Unreleased]: https://github.com/creditbird/nep/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/creditbird/nep/releases/tag/v0.1.0

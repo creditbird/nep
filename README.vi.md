@@ -222,6 +222,12 @@ export RUL_EXT=/path/to/rul-ext
 ./scripts/build.sh all      # kiểm tra, build 4 nền tảng & thư viện chia sẻ C-ABI
 ```
 
+## Đóng góp & Bảo mật
+
+- Xem [CONTRIBUTING.md](CONTRIBUTING.md) và [Quy tắc ứng xử](CODE_OF_CONDUCT.md) trước khi mở Pull Request.
+- Hỏi đáp hoặc đề xuất tính năng tại [GitHub Discussions](https://github.com/creditbird/nep/discussions), xem lịch sử thay đổi tại [CHANGELOG.md](CHANGELOG.md).
+- Báo cáo lỗ hổng bảo mật riêng tư theo hướng dẫn tại [SECURITY.md](SECURITY.md).
+
 ## Giấy phép
 
-Phát hành theo giấy phép kép [Apache License, Version 2.0](LICENSE-APACHE) hoặc [MIT License](LICENSE-MIT), tùy chọn theo nhu cầu sử dụng.
+Phát hành theo giấy phép kép [Apache License, Version 2.0](LICENSE-APACHE) hoặc [MIT License](LICENSE-MIT), tùy chọn theo nhu cầu sử dụng. Xem thêm [NOTICE](NOTICE).
