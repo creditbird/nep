@@ -547,7 +547,9 @@ local %pos = 2
 local %i = 3
 local %ch = 4
 $fn6_f37_bad = CmpLt %pos 0
-If $fn6_f37_bad
+$fn6_f37_bad_len = CmpLt %xlen 0
+$fn6_f37_bad_any = MaskOr $fn6_f37_bad $fn6_f37_bad_len
+If $fn6_f37_bad_any
   Return -1
 End
 %i = 0
@@ -751,7 +753,7 @@ Block
         $fn10_f41_maxt = CmpLt %tok_cnt 32
         $fn10_f41_full = MaskNot $fn10_f41_maxt
         If $fn10_f41_full
-          Br 2
+          Br 4
         End
         $fn10_f41_has_prev = CmpGt %tok_cnt 0
         If $fn10_f41_has_prev
@@ -939,7 +941,15 @@ $fn13_f44_l2 = Add %base OFF_LEN2
 %vflen = Call 32($fn13_f44_l1)
 %vulen = Call 32($fn13_f44_l2)
 
+$fn13_f44_xbad0 = CmpLt %xpos 0
+If $fn13_f44_xbad0
+  Return -1
+End
 %xpos = Call nep_guard::xml_append_raw_tag(7, %xpos)
+$fn13_f44_xbad1 = CmpLt %xpos 0
+If $fn13_f44_xbad1
+  Return -1
+End
 
 # Build label in nep.scratch_a[0..]
 %sp = 0
@@ -1083,10 +1093,26 @@ Else
 End
 
 %xpos = Call nep_guard::xml_escape_append(0, %sp, %xpos)
+$fn13_f44_xbad2 = CmpLt %xpos 0
+If $fn13_f44_xbad2
+  Return -1
+End
 %xpos = Call nep_guard::xml_append_raw_tag(8, %xpos)
+$fn13_f44_xbad3 = CmpLt %xpos 0
+If $fn13_f44_xbad3
+  Return -1
+End
 Call 40(%base, %flen)
 %xpos = Call nep_guard::xml_escape_append(0, %flen, %xpos)
+$fn13_f44_xbad4 = CmpLt %xpos 0
+If $fn13_f44_xbad4
+  Return -1
+End
 %xpos = Call nep_guard::xml_append_raw_tag(9, %xpos)
+$fn13_f44_xbad5 = CmpLt %xpos 0
+If $fn13_f44_xbad5
+  Return -1
+End
 End %xpos
 
 # Func 45: nep_repo::init() -> 0
@@ -1244,16 +1270,24 @@ If $fn17_f48_esum
   Return -1
 End
 
-# Start XML context
+# Start XML context (fail-closed if nep.xml_out overflows)
 %xpos = Call nep_guard::xml_begin()
 %xpos = Call nep_guard::xml_append_raw_tag(0, %xpos)
 $fn17_f48_hsum = CmpGt %sum_len 0
 If $fn17_f48_hsum
   Call 40(OFF_SUMMARY, %sum_len)
   %xpos = Call nep_guard::xml_escape_append(0, %sum_len, %xpos)
+  $fn17_f48_xbad_s = CmpLt %xpos 0
+  If $fn17_f48_xbad_s
+    Return -1
+  End
 End
 %xpos = Call nep_guard::xml_append_raw_tag(1, %xpos)
 %xpos = Call nep_guard::xml_append_raw_tag(2, %xpos)
+$fn17_f48_xbad0 = CmpLt %xpos 0
+If $fn17_f48_xbad0
+  Return -1
+End
 
 # Begin JSON body at srv.tx[TX_BODY_OFF..]
 %pos = Call 35(J_CTX_ENT.off, J_CTX_ENT.len, TX_BODY_OFF)
@@ -1311,6 +1345,11 @@ Block
     %pos = Call 35(J_CLOSE_Q.off, J_CLOSE_Q.len, %pos)
 
     %xpos = Call 44(0, %xpos)
+    $fn17_f48_xbad1 = CmpLt %xpos 0
+    If $fn17_f48_xbad1
+      Call sqlitx::reset(STMT_CORE_MEMS)
+      Return -1
+    End
     %cnt = Add %cnt 1
     Br 0
   End
@@ -1324,7 +1363,15 @@ If $fn17_t_63
 End
 
 %xpos = Call nep_guard::xml_append_raw_tag(3, %xpos)
+$fn17_f48_xbad2a = CmpLt %xpos 0
+If $fn17_f48_xbad2a
+  Return -1
+End
 %xpos = Call nep_guard::xml_append_raw_tag(6, %xpos)
+$fn17_f48_xbad2 = CmpLt %xpos 0
+If $fn17_f48_xbad2
+  Return -1
+End
 
 %pos = Call 35(J_XML_CTX.off, J_XML_CTX.len, %pos)
 %pos = Call 37(0, %xpos, %pos)
@@ -1813,17 +1860,24 @@ If $fn18_f49_has_fq2
   Call sqlitx::reset(STMT_CANON_FTS)
 End
 
-# 8. Build guarded XML context
+# 8. Build guarded XML context (fail-closed on nep.xml_out overflow)
 %xpos = Call nep_guard::xml_begin()
 %xpos = Call nep_guard::xml_append_raw_tag(0, %xpos)
 $fn18_f49_hsum = CmpGt %sum_len 0
 If $fn18_f49_hsum
   Call 40(OFF_SUMMARY, %sum_len)
   %xpos = Call nep_guard::xml_escape_append(0, %sum_len, %xpos)
+  $fn18_f49_xbad_s = CmpLt %xpos 0
+  If $fn18_f49_xbad_s
+    Return -1
+  End
 End
 %xpos = Call nep_guard::xml_append_raw_tag(1, %xpos)
-
 %xpos = Call nep_guard::xml_append_raw_tag(2, %xpos)
+$fn18_f49_xbad0 = CmpLt %xpos 0
+If $fn18_f49_xbad0
+  Return -1
+End
 %i = 0
 Block
   Loop
@@ -1843,13 +1897,24 @@ Block
     $fn18_t_131 = Shl %is_sup 20
     $fn18_f49_pk2 = BitOr $fn18_f49_pk1 $fn18_t_131
     %xpos = Call 44($fn18_f49_pk2, %xpos)
+    $fn18_f49_xbad1 = CmpLt %xpos 0
+    If $fn18_f49_xbad1
+      Return -1
+    End
     %i = Add %i 1
     Br 0
   End
 End
 %xpos = Call nep_guard::xml_append_raw_tag(3, %xpos)
-
+$fn18_f49_xbad2a = CmpLt %xpos 0
+If $fn18_f49_xbad2a
+  Return -1
+End
 %xpos = Call nep_guard::xml_append_raw_tag(4, %xpos)
+$fn18_f49_xbad2 = CmpLt %xpos 0
+If $fn18_f49_xbad2
+  Return -1
+End
 %i = 0
 Block
   Loop
@@ -1863,20 +1928,48 @@ Block
     $fn18_t_134 = Add %base OFF_LEN3
     $fn18_f49_blen_2 = Call 32($fn18_t_134)
     %xpos = Call nep_guard::xml_append_raw_tag(7, %xpos)
+    $fn18_f49_xbad3a = CmpLt %xpos 0
+    If $fn18_f49_xbad3a
+      Return -1
+    End
     $fn18_t_135 = Add %base CANON_OFF_TITLE
     Call 40($fn18_t_135, $fn18_f49_tlen)
     %xpos = Call nep_guard::xml_escape_append(0, $fn18_f49_tlen, %xpos)
+    $fn18_f49_xbad3b = CmpLt %xpos 0
+    If $fn18_f49_xbad3b
+      Return -1
+    End
     %xpos = Call nep_guard::xml_append_raw_tag(8, %xpos)
+    $fn18_f49_xbad3c = CmpLt %xpos 0
+    If $fn18_f49_xbad3c
+      Return -1
+    End
     $fn18_t_136 = Add %base CANON_OFF_BODY
     Call 40($fn18_t_136, $fn18_f49_blen_2)
     %xpos = Call nep_guard::xml_escape_append(0, $fn18_f49_blen_2, %xpos)
+    $fn18_f49_xbad3d = CmpLt %xpos 0
+    If $fn18_f49_xbad3d
+      Return -1
+    End
     %xpos = Call nep_guard::xml_append_raw_tag(9, %xpos)
+    $fn18_f49_xbad3 = CmpLt %xpos 0
+    If $fn18_f49_xbad3
+      Return -1
+    End
     %i = Add %i 1
     Br 0
   End
 End
 %xpos = Call nep_guard::xml_append_raw_tag(5, %xpos)
+$fn18_f49_xbad4a = CmpLt %xpos 0
+If $fn18_f49_xbad4a
+  Return -1
+End
 %xpos = Call nep_guard::xml_append_raw_tag(6, %xpos)
+$fn18_f49_xbad4 = CmpLt %xpos 0
+If $fn18_f49_xbad4
+  Return -1
+End
 
 # 9. Emit JSON response into srv.tx[TX_BODY_OFF..]
 %pos = Call 35(J_CTX_ENT.off, J_CTX_ENT.len, TX_BODY_OFF)

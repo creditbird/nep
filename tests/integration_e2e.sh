@@ -249,6 +249,22 @@ for idx in range(494):
         emb,
     )
 
+# 9. Dedicated entity for XML 2 MiB overflow regression test (B4):
+#    30 FTS5 hits + 30 pure-vector hits, each ~7880 '"' chars -> 60 * 7880 * 6 = ~2.83 MiB > 2 MiB XML_CAP
+ovf_vec = encode_f64(q_anchor)
+for idx in range(30):
+    insert_mem(
+        "cust_xml_ovf",
+        "xmlovftarget " + ('"' * 7860),
+        "episodic", 1, now - 100, 0.5, "2026-12-01", None, None,
+    )
+for idx in range(30):
+    insert_mem(
+        "cust_xml_ovf",
+        "vecovfonly " + ('"' * 7860),
+        "episodic", 1, now - 100, 0.5, "2026-12-01", None, ovf_vec,
+    )
+
 con.commit()
 cnt = con.execute("SELECT COUNT(*) FROM memories WHERE entity_id = 'cust_vn_01'").fetchone()[0]
 assert cnt >= 500, f"expected >= 500 memories, got {cnt}"
@@ -464,7 +480,77 @@ s.close()
 assert b"413 Payload Too Large" in resp_413, resp_413
 print("    PASS: Fail-closed HTTP status codes (400, 404, 405, 413)")
 
-# 10. Split TCP packet (partial read) check
+# 10. Regression tests for QA R1 blockers B1-B4
+def raw_exchange(payload_bytes, timeout=3.0):
+    t0 = time.perf_counter()
+    sk = socket.create_connection((host, port), timeout=timeout)
+    sk.settimeout(timeout)
+    sk.sendall(payload_bytes)
+    chunks = []
+    try:
+        while True:
+            c = sk.recv(4096)
+            if not c:
+                break
+            chunks.append(c)
+    except socket.timeout:
+        pass
+    finally:
+        sk.close()
+    return b"".join(chunks), (time.perf_counter() - t0)
+
+# B1: Remote DoS LoopBound guard (>512B method and >512-digit Content-Length must return 400, NOT crash)
+resp_b1_m, _ = raw_exchange(b"A" * 513 + b" /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+assert b"400 Bad Request" in resp_b1_m, resp_b1_m[:200]
+st, _ = req("GET", "/health")
+assert st == 200, "nepd must stay alive after oversized method"
+
+resp_b1_cl, _ = raw_exchange(
+    b"POST /v1/recall HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + b"0" * 513 + b"\r\n\r\n"
+)
+assert b"400 Bad Request" in resp_b1_cl, resp_b1_cl[:200]
+st, _ = req("GET", "/health")
+assert st == 200, "nepd must stay alive after oversized Content-Length"
+print("    PASS: B1 regression (513B method & 513-digit Content-Length -> 400, zero crash)")
+
+# B2: HTTP Request Smuggling & bare LF rejection (RFC 9112 §5.1-5.2, immediate 400 without 500ms stall)
+b2_cases = [
+    ("space-before-colon TE", b"POST /v1/recall HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding : chunked\r\nContent-Length: 43\r\n\r\n{\"entity_id\":\"cust_vn_01\",\"query\":\"quan 7\"}"),
+    ("space-before-colon CL", b"POST /v1/recall HTTP/1.1\r\nHost: localhost\r\nContent-Length : 43\r\nContent-Length: 43\r\n\r\n{\"entity_id\":\"cust_vn_01\",\"query\":\"quan 7\"}"),
+    ("obs-fold leading space", b"POST /v1/recall HTTP/1.1\r\nHost: localhost\r\n Transfer-Encoding: chunked\r\nContent-Length: 43\r\n\r\n{\"entity_id\":\"cust_vn_01\",\"query\":\"quan 7\"}"),
+    ("bare LF header", b"GET /health HTTP/1.1\nHost: localhost\n\n"),
+]
+for label, raw_req in b2_cases:
+    resp_b2, dt = raw_exchange(raw_req)
+    assert b"400 Bad Request" in resp_b2, (label, resp_b2[:200])
+    assert dt < 0.25, f"B2 ({label}) stalled for {dt:.3f}s instead of immediate 400"
+print("    PASS: B2 regression (smuggling headers, obs-fold, bare LF -> immediate 400)")
+
+# B3: POST body containing valid \r\n\r\n inside JSON must succeed (header scan exits at first \r\n\r\n)
+b3_body = b'{\r\n\r\n  "entity_id": "cust_vn_01", "query": "quan 7"\r\n}'
+b3_req = (
+    f"POST /v1/recall HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+    f"Content-Length: {len(b3_body)}\r\nConnection: close\r\n\r\n"
+).encode("ascii") + b3_body
+resp_b3, _ = raw_exchange(b3_req)
+assert b"HTTP/1.1 200 OK" in resp_b3, resp_b3[:200]
+b3_json = json.loads(resp_b3.split(b"\r\n\r\n", 1)[1])
+assert b3_json["entity_id"] == "cust_vn_01" and len(b3_json["hits"]) >= 1, b3_json
+print("    PASS: B3 regression (POST JSON body containing \\r\\n\\r\\n -> 200 OK)")
+
+# B4: XML 2 MiB overflow must fail-closed with HTTP 500 (never HTTP 200 with xml_context == "")
+st_ovf, raw_ovf = req("POST", "/v1/recall", json.dumps({
+    "entity_id": "cust_xml_ovf",
+    "query": "xmlovftarget",
+    "query_embedding": q_emb,
+    "top_k": 60,
+}))
+assert st_ovf == 500, f"expected 500 on >2 MiB XML overflow, got {st_ovf}: {raw_ovf[:200]}"
+st, _ = req("GET", "/health")
+assert st == 200, "nepd must stay alive after B4 XML overflow 500"
+print("    PASS: B4 regression (>2 MiB xml_context overflow -> fail-closed 500)")
+
+# 11. Split TCP packet (partial read) check
 s = socket.create_connection((host, port), timeout=5)
 body_bytes = json.dumps({"entity_id": "cust_vn_01", "query": "quan 7"}).encode("utf-8")
 hdr = f"POST /v1/recall HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(body_bytes)}\r\nConnection: close\r\n\r\n".encode("ascii")

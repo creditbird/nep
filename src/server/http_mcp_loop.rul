@@ -299,7 +299,7 @@ Block
       End
       $fn2_f21_eintr = CmpEq %n ERR_EINTR
       If $fn2_f21_eintr
-        Br 0
+        Br 2
       End
       $fn2_f21_eag = CmpEq %n ERR_EAGAIN
       $fn2_f21_other = MaskNot $fn2_f21_eag
@@ -354,7 +354,7 @@ Block
     Else
       $fn3_f22_eintr = CmpEq %n ERR_EINTR
       If $fn3_f22_eintr
-        Br 0
+        Br 2
       End
       $fn3_f22_eag = CmpEq %n ERR_EAGAIN
       $fn3_f22_other = MaskNot $fn3_f22_eag
@@ -844,9 +844,9 @@ Block
     If $fn6_f25_neg
       $fn6_f25_ei = CmpEq %nev ERR_EINTR
       If $fn6_f25_ei
-        Br 0
+        Br 2
       End
-      Br 1
+      Br 2
     End
 
     %i = 0

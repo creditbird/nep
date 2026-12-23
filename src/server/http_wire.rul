@@ -71,8 +71,8 @@ export func http_wire::write_health 12
 export func http_wire::finalize_json_ok 13
 
 # Node-referenced loop_bound proofs precede data seg
-proof 1 rule=loop_bound target=0 lo=0 hi=524288 witness=0
-proof 2 rule=loop_bound target=0 lo=0 hi=16384 witness=0
+proof 1 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=32768 witness=0
 proof 3 rule=loop_bound target=0 lo=0 hi=512 witness=0
 
 data seg 0 {
@@ -114,6 +114,7 @@ data seg 0 {
   S_HEX = "0123456789abcdef"
   S_ESC_U00 = "\\u00"
   S_ZERO_F = "0.0"
+  S_TCHAR_LUT = hex "00000000000000000000000000000000000000000000000000000000000000000001000101010101000001010001010001010101010101010101000000000000000101010101010101010101010101010101010101010101010101000000010101010101010101010101010101010101010101010101010101010100010001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 }
 
 proof auto rule=region_decl target=0 lo=0 hi=RX_CAP witness=u8:plain
@@ -992,6 +993,40 @@ Block
       RegionStore i64x1 2 META_STATUS 400
       Return 400
     End
+    # Reject bare LF (LF not immediately preceded by CR) inside header block
+    $f6_hdr_lf = CmpEq $f6_b0 10
+    If $f6_hdr_lf
+      $f6_lf_at0 = CmpEq %i 0
+      If $f6_lf_at0
+        RegionStore i64x1 2 META_STATUS 400
+        Return 400
+      End
+      $f6_lf_pm1 = Sub %i 1
+      $f6_lf_pu = RegionLoad u8x1 0 $f6_lf_pm1
+      $f6_lf_prev = Cast $f6_lf_pu
+      $f6_lf_has_cr = CmpEq $f6_lf_prev 13
+      $f6_lf_bare = MaskNot $f6_lf_has_cr
+      If $f6_lf_bare
+        RegionStore i64x1 2 META_STATUS 400
+        Return 400
+      End
+    End
+    # Reject bare CR (CR followed by an arrived non-LF byte) inside header block
+    $f6_hdr_cr = CmpEq $f6_b0 13
+    If $f6_hdr_cr
+      $f6_cr_p1 = Add %i 1
+      $f6_cr_has_next = CmpLt $f6_cr_p1 %scan_lim
+      If $f6_cr_has_next
+        $f6_cr_nu = RegionLoad u8x1 0 $f6_cr_p1
+        $f6_cr_next = Cast $f6_cr_nu
+        $f6_cr_is_lf = CmpEq $f6_cr_next 10
+        $f6_cr_bare = MaskNot $f6_cr_is_lf
+        If $f6_cr_bare
+          RegionStore i64x1 2 META_STATUS 400
+          Return 400
+        End
+      End
+    End
     $f6_rem = Sub %scan_lim %i
     $f6_lt4 = CmpLt $f6_rem 4
     $f6_ge4 = MaskNot $f6_lt4
@@ -1014,7 +1049,7 @@ Block
         $f6_m2 = MaskAnd $f6_m1 $f6_e3
         If $f6_m2
           %hdr_end = Add %i 4
-          Br 2
+          Br 4
         End
       End
     End
@@ -1131,7 +1166,12 @@ Else
   End
 End
 
-# Parse method (must be uppercase ASCII token)
+# Parse method (must be uppercase ASCII token, bounded <= 16 bytes)
+$f6_m_too_long = CmpGt %sp1 16
+If $f6_m_too_long
+  RegionStore i64x1 2 META_STATUS 400
+  Return 400
+End
 %i = 0
 Block
   Loop proof=3
@@ -1276,6 +1316,29 @@ Block
     End
     %nlen = Sub %colon %pos
 
+    # Validate header field-name strictly against RFC 9110 §5.6.2 tchar (rejects SP/HTAB/obs-fold/separators)
+    %i = %pos
+    Block
+      Loop proof=2
+        $f6_tc_lt = CmpLt %i %colon
+        $f6_tc_done = MaskNot $f6_tc_lt
+        BrIf $f6_tc_done 1
+        $f6_tc_u = RegionLoad u8x1 0 %i
+        $f6_tc_b = Cast $f6_tc_u
+        $f6_tc_off = Add S_TCHAR_LUT.off $f6_tc_b
+        $f6_tc_lu = ConstDataLoad u8x1 0 $f6_tc_off
+        $f6_tc_ok = Cast $f6_tc_lu
+        $f6_tc_is1 = CmpEq $f6_tc_ok 1
+        $f6_tc_bad = MaskNot $f6_tc_is1
+        If $f6_tc_bad
+          RegionStore i64x1 2 META_STATUS 400
+          Return 400
+        End
+        %i = Add %i 1
+        Br 0
+      End
+    End
+
     # Trim value SP/HTAB
     %tmp = Add %colon 1
     Block
@@ -1338,6 +1401,12 @@ Block
       $f6_has_val = CmpGt %i %tmp
       $f6_empty_cl = MaskNot $f6_has_val
       If $f6_empty_cl
+        RegionStore i64x1 2 META_STATUS 400
+        Return 400
+      End
+      $f6_cl_digits = Sub %i %tmp
+      $f6_cl_too_long = CmpGt $f6_cl_digits 16
+      If $f6_cl_too_long
         RegionStore i64x1 2 META_STATUS 400
         Return 400
       End
