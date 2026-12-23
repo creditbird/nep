@@ -86,8 +86,16 @@ cmd_test_core() {
     -o build/core_diff_test.rl
 
   echo "==> Running dual-execution differential test (Tier 0 == Native AOT)..."
-  "$RUL_BIN" run --diff-ro build/core_diff_test.rl
-  echo "==> Core differential tests passed."
+  local diff_out
+  diff_out="$("$RUL_BIN" run --diff-ro build/core_diff_test.rl 2>&1)"
+  printf '%s\n' "$diff_out"
+  local test_rc
+  test_rc="$(printf '%s\n' "$diff_out" | sed -nE 's/.*Output_i64=(-?[0-9]+).*/\1/p' | tail -n 1)"
+  if [[ -z "$test_rc" ]] || (( test_rc <= 0 )); then
+    echo "error: core differential test suite failed (Output_i64=${test_rc:-missing})." >&2
+    exit 1
+  fi
+  echo "==> Core differential tests passed (${test_rc} assertions, Tier 0 == Native AOT bit-exact)."
 }
 
 cmd_build() {

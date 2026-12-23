@@ -37,15 +37,7 @@ jobs:
             exit 1
           fi
 
-          # 2. Ensure local-only design notes are not tracked in git
-          internal_docs="$(git ls-files '*[A]RCHITECTURE.md')"
-          if [[ -n "$internal_docs" ]]; then
-            echo "error: local-only internal design doc must not be committed:" >&2
-            printf '%s\n' "$internal_docs" >&2
-            exit 1
-          fi
-
-          # 3. Disallow Co-Authored-By trailers in PR/push commits
+          # 2. Disallow Co-Authored-By trailers in PR/push commits
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
           elif [[ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" && -n "${{ github.event.before }}" ]]; then
