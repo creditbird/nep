@@ -17,6 +17,7 @@ CORE_MODULES=(
   "src/core/scorer.rul"
   "src/core/guardrails.rul"
   "src/core/extract_codec.rul"
+  "src/core/flush_stats.rul"
 )
 
 require_rul() {

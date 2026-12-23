@@ -1,0 +1,164 @@
+# NEP Core Module: per-tenant flush counter table with LRU eviction (CAP_NONE)
+# Regions: imports srv.deb_state (0, i64 x 4096, owned by the debounce worker thread).
+# Layout inside srv.deb_state (i64 words):
+#   [0]  out: kept_facts of the last take()    [1] out: pii_blocked of the last take()
+#   [4]  monotonic LRU tick (this module)
+#   [64 .. 320)  64 entries x 4 words: stamp (0 = free, >0 = live LRU stamp), tenant_hash,
+#                kept_facts, pii_blocked
+# When all 64 entries are live and a new tenant arrives, the least recently touched entry is
+# evicted (its counters are dropped) instead of silently overwriting the first slot.
+cap NONE
+default fg=1 pol=simd
+
+import region srv.deb_state 0
+
+export func nep_fstats::add 0
+export func nep_fstats::take 1
+
+const TSTATS_BASE = 64
+const TSTATS_CAP = 64
+const TSTATS_STRIDE = 4
+const TICK_WORD = 4
+const STAMP_INF = 4611686018427387904
+
+proof 1 rule=loop_bound target=0 lo=0 hi=65 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=65 witness=0
+proof 3 rule=region_decl target=0 lo=0 hi=4096 witness=i64:plain
+proof 4 rule=func_sig target=nep_fstats::add lo=3 hi=i64,i64,i64 witness=i64
+proof 5 rule=func_sig target=nep_fstats::take lo=1 hi=i64 witness=i64
+func_region_effect func=nep_fstats::add slot=0 pre=owned post=owned
+func_region_effect func=nep_fstats::take slot=0 pre=owned post=owned
+
+# nep_fstats::add(tid_hash, add_k, add_p) -> 0
+# Adds counters to the tenant entry; creates it in a free slot, or evicts the LRU entry when full.
+Func nep_fstats::add
+local %th = 0
+local %ak = 1
+local %ap = 2
+local %i = 3
+local %base = 4
+local %free_s = 5
+local %found = 6
+local %tick = 7
+local %min_s = 8
+local %min_i = 9
+
+$fa_t0 = RegionLoad i64x1 0 TICK_WORD
+%tick = Add $fa_t0 1
+RegionStore i64x1 0 TICK_WORD %tick
+
+%free_s = -1
+%found = -1
+%min_s = STAMP_INF
+%min_i = 0
+%i = 0
+Block
+  Loop proof=1
+    $fa_lt = CmpLt %i TSTATS_CAP
+    $fa_dn = MaskNot $fa_lt
+    BrIf $fa_dn 1
+    $fa_sm = Mul %i TSTATS_STRIDE
+    %base = Add TSTATS_BASE $fa_sm
+    $fa_u = RegionLoad i64x1 0 %base
+    $fa_live = CmpGt $fa_u 0
+    If $fa_live
+      $fa_p1 = Add %base 1
+      $fa_h = RegionLoad i64x1 0 $fa_p1
+      $fa_eq = CmpEq $fa_h %th
+      If $fa_eq
+        %found = %i
+        Br 3
+      End
+      $fa_old = CmpLt $fa_u %min_s
+      If $fa_old
+        %min_s = $fa_u
+        %min_i = %i
+      End
+    Else
+      $fa_nf = CmpLt %free_s 0
+      If $fa_nf
+        %free_s = %i
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$fa_miss = CmpLt %found 0
+If $fa_miss
+  $fa_hf = CmpLt %free_s 0
+  If $fa_hf
+    %found = %min_i
+  Else
+    %found = %free_s
+  End
+  $fa_sm2 = Mul %found TSTATS_STRIDE
+  %base = Add TSTATS_BASE $fa_sm2
+  $fa_nb1 = Add %base 1
+  $fa_nb2 = Add %base 2
+  $fa_nb3 = Add %base 3
+  RegionStore i64x1 0 %base %tick
+  RegionStore i64x1 0 $fa_nb1 %th
+  RegionStore i64x1 0 $fa_nb2 %ak
+  RegionStore i64x1 0 $fa_nb3 %ap
+  Return 0
+End
+
+$fa_sm3 = Mul %found TSTATS_STRIDE
+%base = Add TSTATS_BASE $fa_sm3
+$fa_p2 = Add %base 2
+$fa_p3 = Add %base 3
+$fa_ok = RegionLoad i64x1 0 $fa_p2
+$fa_op = RegionLoad i64x1 0 $fa_p3
+$fa_nk = Add $fa_ok %ak
+$fa_np = Add $fa_op %ap
+RegionStore i64x1 0 %base %tick
+RegionStore i64x1 0 $fa_p2 $fa_nk
+RegionStore i64x1 0 $fa_p3 $fa_np
+End 0
+
+# nep_fstats::take(tid_hash) -> 0
+# Moves the tenant counters into words [0],[1] and frees the entry (words [0..1] are 0 when unknown).
+Func nep_fstats::take
+local %th = 0
+local %i = 1
+local %base = 2
+local %k = 3
+local %p = 4
+
+RegionStore i64x1 0 0 0
+RegionStore i64x1 0 1 0
+%i = 0
+Block
+  Loop proof=2
+    $ft_lt = CmpLt %i TSTATS_CAP
+    $ft_dn = MaskNot $ft_lt
+    BrIf $ft_dn 1
+    $ft_sm = Mul %i TSTATS_STRIDE
+    %base = Add TSTATS_BASE $ft_sm
+    $ft_u = RegionLoad i64x1 0 %base
+    $ft_live = CmpGt $ft_u 0
+    If $ft_live
+      $ft_p1 = Add %base 1
+      $ft_h = RegionLoad i64x1 0 $ft_p1
+      $ft_eq = CmpEq $ft_h %th
+      If $ft_eq
+        $ft_p2 = Add %base 2
+        $ft_p3 = Add %base 3
+        %k = RegionLoad i64x1 0 $ft_p2
+        %p = RegionLoad i64x1 0 $ft_p3
+        RegionStore i64x1 0 0 %k
+        RegionStore i64x1 0 1 %p
+        RegionStore i64x1 0 %base 0
+        RegionStore i64x1 0 $ft_p1 0
+        RegionStore i64x1 0 $ft_p2 0
+        RegionStore i64x1 0 $ft_p3 0
+        Return 0
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0

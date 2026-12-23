@@ -65,7 +65,13 @@ import func nep_codec::validate_url_ssrf 32
 import func nep_codec::parse_llm_extract_json 33
 import func nep_codec::parse_embed_json 34
 
-export func nep_test::main 56
+# Flush-counter LRU table (Wave 4): module nep_fstats::*, region srv.deb_state owned by this test module
+import func nep_fstats::add 58
+import func nep_fstats::take 59
+
+export region srv.deb_state 20
+
+export func nep_test::main 57
 
 proof 1 rule=loop_bound target=0 lo=0 hi=512 witness=0
 proof 2 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
@@ -150,6 +156,11 @@ proof 76 rule=func_sig target=52 lo=0 hi=0 witness=i64
 proof 77 rule=func_sig target=53 lo=0 hi=0 witness=i64
 proof 78 rule=func_sig target=54 lo=0 hi=0 witness=i64
 proof 79 rule=func_sig target=55 lo=0 hi=0 witness=i64
+proof 80 rule=region_decl target=20 lo=0 hi=4096 witness=i64:plain
+proof 81 rule=func_sig target=nep_fstats::add lo=3 hi=i64,i64,i64 witness=i64
+proof 82 rule=func_sig target=nep_fstats::take lo=1 hi=i64 witness=i64
+proof 83 rule=func_sig target=56 lo=0 hi=0 witness=i64
+proof 84 rule=loop_bound target=0 lo=0 hi=65 witness=0
 
 # Imported function region effects (exact match)
 func_region_effect func=nep_vn::init slots=0,1 pre=owned post=owned
@@ -204,6 +215,10 @@ func_region_effect func=nep_codec::check_ipv6_ssrf slot=0 pre=owned post=owned
 func_region_effect func=nep_codec::validate_url_ssrf slots=0,1 pre=owned post=owned
 func_region_effect func=nep_codec::parse_llm_extract_json slots=0,1,16..=19 pre=owned post=owned
 func_region_effect func=nep_codec::parse_embed_json slots=3,16..=19 pre=owned post=owned
+func_region_effect func=nep_fstats::add slot=20 pre=owned post=owned
+func_region_effect func=nep_fstats::take slot=20 pre=owned post=owned
+func_region_effect func=56 slot=20 pre=owned post=owned
+func_region_effect func=nep_test::main slots=20 pre=owned post=owned
 func_region_effect func=50 slot=16 pre=owned post=owned
 func_region_effect func=51 slot=1 pre=owned post=owned
 func_region_effect func=52 slot=0 pre=owned post=owned
@@ -2578,8 +2593,108 @@ End
 Return %pass
 End
 
+# Suite 12 (Func 56): flush-counter table LRU eviction (6 tests -> returns 6 or -48..-53)
+Func 56
+local %pass = 0
+local %i = 1
+RegionNew i64x1 20 4096
+%pass = 0
+
+# Fill all 64 entries: tenant 1000+i gets kept_facts = i + 1
+%i = 0
+Block
+  Loop proof=84
+    $t59_lt = CmpLt %i 64
+    $t59_dn = MaskNot $t59_lt
+    BrIf $t59_dn 1
+    $t59_h = Add 1000 %i
+    $t59_k = Add %i 1
+    _ = Call nep_fstats::add($t59_h, $t59_k, 0)
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Touch tenant 1000 so tenant 1001 becomes the least recently used entry
+_ = Call nep_fstats::add(1000, 100, 0)
+# 65th tenant must evict the LRU entry (1001), never blindly overwrite slot 0 (tenant 1000)
+_ = Call nep_fstats::add(9999, 7, 3)
+
+# T1: evicted LRU tenant 1001 has no counters left
+_ = Call nep_fstats::take(1001)
+$t59_a0 = RegionLoad i64x1 20 0
+$t59_a1 = RegionLoad i64x1 20 1
+$t59_az0 = CmpEq $t59_a0 0
+$t59_az1 = CmpEq $t59_a1 0
+$t59_ae = MaskAnd $t59_az0 $t59_az1
+$t59_abad = MaskNot $t59_ae
+If $t59_abad
+  Return -48
+End
+%pass = Add %pass 1
+
+# T2: tenant 1000 (slot 0, touched recently) survived with accumulated counters 1 + 100
+_ = Call nep_fstats::take(1000)
+$t59_b0 = RegionLoad i64x1 20 0
+$t59_bok = CmpEq $t59_b0 101
+$t59_bbad = MaskNot $t59_bok
+If $t59_bbad
+  Return -49
+End
+%pass = Add %pass 1
+
+# T3: new tenant 9999 holds exactly its own counters
+_ = Call nep_fstats::take(9999)
+$t59_c0 = RegionLoad i64x1 20 0
+$t59_c1 = RegionLoad i64x1 20 1
+$t59_ck = CmpEq $t59_c0 7
+$t59_cp = CmpEq $t59_c1 3
+$t59_cok = MaskAnd $t59_ck $t59_cp
+$t59_cbad = MaskNot $t59_cok
+If $t59_cbad
+  Return -50
+End
+%pass = Add %pass 1
+
+# T4: an untouched middle tenant (1002 -> 3 kept) survived the eviction
+_ = Call nep_fstats::take(1002)
+$t59_d0 = RegionLoad i64x1 20 0
+$t59_dok = CmpEq $t59_d0 3
+$t59_dbad = MaskNot $t59_dok
+If $t59_dbad
+  Return -51
+End
+%pass = Add %pass 1
+
+# T5: with free slots available a new tenant takes one without evicting anyone (1003 -> 4 kept)
+_ = Call nep_fstats::add(5555, 9, 1)
+_ = Call nep_fstats::take(1003)
+$t59_e0 = RegionLoad i64x1 20 0
+$t59_eok = CmpEq $t59_e0 4
+$t59_ebad = MaskNot $t59_eok
+If $t59_ebad
+  Return -52
+End
+%pass = Add %pass 1
+
+# T6: unknown tenant yields zero counters
+_ = Call nep_fstats::take(424242)
+$t59_f0 = RegionLoad i64x1 20 0
+$t59_f1 = RegionLoad i64x1 20 1
+$t59_fz0 = CmpEq $t59_f0 0
+$t59_fz1 = CmpEq $t59_f1 0
+$t59_fe = MaskAnd $t59_fz0 $t59_fz1
+$t59_fbad = MaskNot $t59_fe
+If $t59_fbad
+  Return -53
+End
+%pass = Add %pass 1
+
+Return %pass
+End
+
 # ============================================================================
-# Entry point (Func 56): nep_test::main() -> total passed tests (47) | <0
+# Entry point (Func 57): nep_test::main() -> total passed tests (47) | <0
 # ============================================================================
 $fn_main = Func nep_test::main
 local %total = 0
@@ -2670,6 +2785,13 @@ If $f11
   Return $r11
 End
 %total = Add %total $r11
+
+$r12 = Call 56()
+$f12 = CmpLt $r12 0
+If $f12
+  Return $r12
+End
+%total = Add %total $r12
 
 Return %total
 End
