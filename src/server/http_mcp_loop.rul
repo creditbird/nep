@@ -5149,7 +5149,8 @@ If $f71_keep
   %now = SysClockGettime CLOCK_MONOTONIC
   RegionStore i64x1 3 $f71_p1 STATE_READING
   RegionStore i64x1 3 $f71_p2 %rem
-  RegionStore i64x1 3 $f71_p4 0
+  # -1 marks a keep-alive connection that has served a request (preferred eviction victim when the table is full)
+  RegionStore i64x1 3 $f71_p4 -1
   RegionStore i64x1 3 $f71_p5 %now
   RegionStore i64x1 3 $f71_p6 0
   If $f71_has_rem
@@ -5579,6 +5580,8 @@ local %next_req_id = 16
 local %now = 17
 local %evict_slot = 18
 local %evict_ns = 19
+local %evict_cls = 20
+local %evict_cv = 21
 
 RegionNew i64x1 0 EPOLL_EV_CAP
 RegionNew u8x1 1 ADDR_CAP
@@ -5783,6 +5786,8 @@ Block
               If $f52_full_c0
                 %evict_slot = -1
                 %evict_ns = 0
+                %evict_cls = 0
+                %evict_cv = 0
                 %s = 0
                 Block
                   Loop
@@ -5793,19 +5798,34 @@ Block
                     $f52_evp1 = Add %mbase 1
                     $f52_evp2 = Add %mbase 2
                     $f52_evp5 = Add %mbase 5
+                    $f52_evp4 = Add %mbase 4
                     $f52_est = RegionLoad i64x1 3 $f52_evp1
                     $f52_erx = RegionLoad i64x1 3 $f52_evp2
                     $f52_ens = RegionLoad i64x1 3 $f52_evp5
+                    $f52_emk = RegionLoad i64x1 3 $f52_evp4
                     $f52_erd = CmpEq $f52_est STATE_READING
                     $f52_ez = CmpEq $f52_erx 0
                     $f52_eok = MaskAnd $f52_erd $f52_ez
                     If $f52_eok
+                      # Class 1 = keep-alive connection that already served a request (idle or closed by the peer);
+                      # class 0 = accepted but never read. A class-0 connection may already hold an unread request in
+                      # the kernel buffer, so it is only evicted when no class-1 victim exists.
+                      $f52_ecls = CmpEq $f52_emk -1
+                      %evict_cv = 0
+                      If $f52_ecls
+                        %evict_cv = 1
+                      End
                       $f52_efirst = CmpLt %evict_slot 0
+                      $f52_ebetter = CmpGt %evict_cv %evict_cls
+                      $f52_esame = CmpEq %evict_cv %evict_cls
                       $f52_eold = CmpLt $f52_ens %evict_ns
-                      $f52_epick = MaskOr $f52_efirst $f52_eold
+                      $f52_esold = MaskAnd $f52_esame $f52_eold
+                      $f52_epk1 = MaskOr $f52_efirst $f52_ebetter
+                      $f52_epick = MaskOr $f52_epk1 $f52_esold
                       If $f52_epick
                         %evict_slot = %s
                         %evict_ns = $f52_ens
+                        %evict_cls = %evict_cv
                       End
                     End
                     %s = Add %s 1
