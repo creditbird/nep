@@ -212,6 +212,21 @@ Xuất 9 hàm trả về `rul_abi_result_t` (bắt lỗi biên fail-closed `-1..
 
 Kiểm chứng tự động: `21/21` kiểm tra tĩnh `O(N)`, `102/102` kiểm thử song song `Tier 0 == Native AOT` khớp từng bit, `83/83` bài kiểm tra C-ABI và bộ E2E HTTP/MCP/Hook đầy đủ.
 
+### Truy xuất LongMemEval-S (`n = 470`, chi phí API `$0`)
+
+Đo chất lượng truy xuất cấp phiên trực tiếp trên máy với [LongMemEval-S](benchmarks/LONGMEMEVAL.md) (470 câu hỏi có đáp án, 22.419 phiên hội thoại, embedding `Xenova/all-MiniLM-L6-v2` chạy ONNX cục bộ, dùng chung bộ vector cho mọi cấu hình):
+
+| Cấu hình | R@5 | R@10 | R@20 | NDCG@10 | MRR | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nep-fts5` (không embedder, 0 LLM) | `94.9%` | `98.5%` | `99.4%` | `88.7%` | `89.9%` | `87.9 MB` |
+| `nep-hybrid-f32` (nhúng mọi chunk) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | **`90.7%`** | `122.5 MB` |
+| `nep-hybrid-sq8` (Sq8 scalar trước #11\*) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | **`90.7%`** | `96.0 MB` |
+| `nep-hybrid-f32-first-chunk` (512 ký tự đầu, so ngang) | `96.6%` | `97.9%` | **`99.6%`** | `88.5%` | `89.7%` | `117.3 MB` |
+| `agentmemory-bm25` (`v0.9.16`, in-process) | `88.3%` | `95.1%` | `98.5%` | `74.1%` | `72.5%` | `277.4 MB` |
+| `agentmemory-hybrid` (`v0.9.16`, in-process) | `95.3%` | `98.5%` | `99.4%` | `88.1%` | `88.2%` | `347.9 MB` |
+
+Xem đầy đủ phương pháp đo, phân tách 6 nhóm câu hỏi, thống kê lọc PII (`1.24%` chunk bị từ chối), độ trễ/dung lượng DB và lệnh chạy lại tại [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md). *(Chỉ đo recall truy xuất, không phải độ chính xác QA đầu-cuối có LLM. \*`nep-hybrid-sq8` là số đo đường scalar trước `#11`, sẽ cập nhật thêm số fast-scan khi `#11` gộp.)*
+
 ## Tự biên dịch từ mã nguồn
 
 **Yêu cầu**: [Rul](https://github.com/rul-lang/rul/releases) `v1.3.1+`, thư mục `stdlib/` của Rul (`RUL_STDLIB`), [`rul-ext`](https://github.com/rul-lang/rul-ext) (`RUL_EXT`), SQLite 3 (`libsqlite3`) và OpenSSL 3 (`libssl`, `libcrypto`).

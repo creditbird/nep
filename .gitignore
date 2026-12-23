@@ -19,3 +19,8 @@ data/*.bin
 .env.*
 .DS_Store
 *.swp
+
+# LongMemEval benchmark: downloaded dataset, embedding cache, run output
+benchmarks/longmemeval/data/
+benchmarks/longmemeval/out/
+benchmarks/longmemeval/node_modules/

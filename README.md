@@ -212,6 +212,21 @@ Measured on Linux `x86_64` (release `build/nepd`, `426.8 KB` native AVX2 binary,
 
 Verification suite: `21/21` static `O(N)` module checks, `102/102` bit-exact `Tier 0 == Native AOT` differential assertions, `83/83` C-ABI checks, and full HTTP/MCP/Hook E2E tests.
 
+### LongMemEval-S Retrieval (`n = 470`, `$0` API cost)
+
+Pure session-level retrieval evaluated locally on [LongMemEval-S](benchmarks/LONGMEMEVAL.md) (470 non-abstention questions, 22,419 sessions, `Xenova/all-MiniLM-L6-v2` local ONNX, identical vectors across engines):
+
+| Config | R@5 | R@10 | R@20 | NDCG@10 | MRR | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nep-fts5` (0 embedder, 0 LLM) | `94.9%` | `98.5%` | `99.4%` | `88.7%` | `89.9%` | `87.9 MB` |
+| `nep-hybrid-f32` (all chunks) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | **`90.7%`** | `122.5 MB` |
+| `nep-hybrid-sq8` (scalar Sq8 baseline\*) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | **`90.7%`** | `96.0 MB` |
+| `nep-hybrid-f32-first-chunk` (512-char fair baseline) | `96.6%` | `97.9%` | **`99.6%`** | `88.5%` | `89.7%` | `117.3 MB` |
+| `agentmemory-bm25` (`v0.9.16`, in-process) | `88.3%` | `95.1%` | `98.5%` | `74.1%` | `72.5%` | `277.4 MB` |
+| `agentmemory-hybrid` (`v0.9.16`, in-process) | `95.3%` | `98.5%` | `99.4%` | `88.1%` | `88.2%` | `347.9 MB` |
+
+See [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md) for full methodology, per-question-type breakdown, PII guardrail accounting (`1.24%` chunks rejected), latency/DB telemetry, and reproduction steps. *(Measures retrieval recall only, not end-to-end LLM QA accuracy. \*`nep-hybrid-sq8` is the pre-`#11` scalar Sq8 baseline; fast-scan rerank numbers will be updated once `#11` merges.)*
+
 ## Build from Source
 
 **Prerequisites**: [Rul](https://github.com/rul-lang/rul/releases) `v1.3.1+`, Rul `stdlib/` checkout (`RUL_STDLIB`), [`rul-ext`](https://github.com/rul-lang/rul-ext) checkout (`RUL_EXT`), SQLite 3 (`libsqlite3`), and OpenSSL 3 (`libssl`, `libcrypto`).
