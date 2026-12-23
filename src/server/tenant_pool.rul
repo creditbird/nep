@@ -554,30 +554,12 @@ If $h13_ok
   If $h13_notreg
     Return -403
   End
-
-  # Optional openat(O_RDONLY|O_NOFOLLOW|O_CLOEXEC) defense-in-depth on existing .db
-  $h13_want_o = CmpEq %do_open 1
-  If $h13_want_o
-    $h13_oflags = ConstI64 OPEN_NOFOLLOW_FLAGS
-    $h13_omode = ConstI64 0
-    RegionLease u8x1 a=2 b=0
-    $h13_obuf = FfiBuf i64x1 a=2 b=ptr_nul c=$h13_z0 d=$h13_nlen
-    CallArg i64x1 proof=1 a=$h13_omode b=none c=none
-    %fd = FfiCall i64x1 a=2 b=$h13_atcwd c=$h13_obuf d=$h13_oflags
-    RegionEndLease u8x1 a=2 b=0
-    $h13_fok = CmpLt %fd 0
-    If $h13_fok
-      %err = Call 5()
-      $h13_oeno = CmpEq %err ENOENT
-      $h13_onot = MaskNot $h13_oeno
-      If $h13_onot
-        Return -403
-      End
-    Else
-      $h13_cfd = LocalGet 6
-      FfiCall i64x1 a=3 b=$h13_cfd c=none d=none
-    End
-  End
+  # NOTE: NEVER openat()+close() an existing SQLite .db file in-process!
+  # Under POSIX fcntl locking (SQLite §2.2.1), close() on ANY fd to an open DB
+  # inode immediately cancels ALL advisory locks held by other SQLite connections
+  # in this process, causing external readers to unlink -wal/-shm underneath us.
+  # fstatat(AT_SYMLINK_NOFOLLOW) + S_IFREG above already rejects symlinks/non-regular
+  # files without opening the inode.
   Return 0
 End
 
