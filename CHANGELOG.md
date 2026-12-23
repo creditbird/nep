@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PII is scanned before truncation and also on `session_id` / `entity_id`.
 - `http://localhost` is forwarded over IPv4.
 
+### Security
+- `nep_guard::scan_pii` now flags `Authorization: Bearer <token>` headers and PEM private key block headers (#17).
+
 ### Documentation
 - Redesigned `README.md` for quick onboarding and added `README.vi.md`.
 - Added open-source community health files (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `NOTICE`, `CHANGELOG.md`, and GitHub Issue/PR templates).

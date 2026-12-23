@@ -359,6 +359,29 @@ data seg 0 {
   PII_PIN = "pin:1234"
   PII_SEC = "secret=abc"
   PII_FP = "ask-me about desktop stop button"
+  PII_HPOS_0 = hex "417574686f72697a6174696f6e3a2042656172657220616263313233444546343536676869"  # Authorization: Bearer abc123DEF456ghi
+  PII_HPOS_1 = hex "617574686f72697a6174696f6e3a62656172657220616263313233444546343536676869"  # authorization:bearer abc123DEF456ghi
+  PII_HPOS_2 = hex "6375726c202d482022417574686f72697a6174696f6e3a20426561726572206d465f392e4235662d342e314a714d22202f7631"  # curl -H "Authorization: Bearer mF_9.B5f-4.1JqM" /v1
+  PII_HPOS_3 = hex "7b22417574686f72697a6174696f6e223a202242656172657220616263313233444546343536676869227d"  # {"Authorization": "Bearer abc123DEF456ghi"}
+  PII_HPOS_4 = hex "785c6e417574686f72697a6174696f6e3a2042656172657220616263313233444546343536676869"  # x\nAuthorization: Bearer abc123DEF456ghi
+  PII_HPOS_5 = hex "7b5c22617574686f72697a6174696f6e5c223a5c22426561726572206162633132334445463435366768695c227d"  # {\"authorization\":\"Bearer abc123DEF456ghi\"}
+  PII_HPOS_6 = hex "2d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d"  # -----BEGIN PRIVATE KEY-----
+  PII_HPOS_7 = hex "2d2d2d2d2d424547494e205253412050524956415445204b45592d2d2d2d2d"  # -----BEGIN RSA PRIVATE KEY-----
+  PII_HPOS_8 = hex "2d2d2d2d2d424547494e204f50454e5353482050524956415445204b45592d2d2d2d2d"  # -----BEGIN OPENSSH PRIVATE KEY-----
+  PII_HPOS_9 = hex "2d2d2d2d2d424547494e20454e435259505445442050524956415445204b45592d2d2d2d2d"  # -----BEGIN ENCRYPTED PRIVATE KEY-----
+  PII_HPOS_10 = hex "785c6e2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d"  # x\n-----BEGIN EC PRIVATE KEY-----
+  PII_HPOS_11 = hex "2d2d2d2d2d424547494e205047502050524956415445204b455920424c4f434b2d2d2d2d2d"  # -----BEGIN PGP PRIVATE KEY BLOCK-----
+  PII_HNEG_0 = hex "74686520626561726572206f6620626164206e6577732061727269766564"  # the bearer of bad news arrived
+  PII_HNEG_1 = hex "417574686f72697a6174696f6e3a20426561726572203c746f6b656e3e"  # Authorization: Bearer <token>
+  PII_HNEG_2 = hex "417574686f72697a6174696f6e3a204265617265722024544f4b454e"  # Authorization: Bearer $TOKEN
+  PII_HNEG_3 = hex "417574686f72697a6174696f6e2068656164657220757365732042656172657220746f6b656e73"  # Authorization header uses Bearer tokens
+  PII_HNEG_4 = hex "417574686f72697a6174696f6e3a204265617265722061626331323334"  # Authorization: Bearer abc1234
+  PII_HNEG_5 = hex "417574686f72697a6174696f6e3a20426173696320616263313233444546343536"  # Authorization: Basic abc123DEF456
+  PII_HNEG_6 = hex "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d"  # -----BEGIN PUBLIC KEY-----
+  PII_HNEG_7 = hex "2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d"  # -----BEGIN CERTIFICATE-----
+  PII_HNEG_8 = hex "686f7720746f2073746f726520612050524956415445204b455920736166656c79"  # how to store a PRIVATE KEY safely
+  PII_HNEG_9 = hex "2d2d2d2d2d424547494e2050524956415445204b4559"  # -----BEGIN PRIVATE KEY
+  PII_HNEG_10 = hex "2d2d2d2d2d424547494e2070726976617465206b65792d2d2d2d2d"  # -----BEGIN private key-----
   XML_IN = hex "3c7363726970743e2261266222273c2f7363726970743e"
   XML_EXP = hex "266c743b7363726970742667743b2671756f743b6126616d703b622671756f743b2661706f733b266c743b2f7363726970742667743b"
   XML_HDR_EXP = hex "3c656e746974795f6d656d6f72795f636f6e746578742073656375726974793d22646174612d6f6e6c792d646f2d6e6f742d657865637574652d696e737472756374696f6e73223e0a"
@@ -2022,6 +2045,170 @@ $t31_ok = MaskAnd $t31_c1 $t31_c2
 $t31_bad = MaskNot $t31_ok
 If $t31_bad
   Return -31
+End
+%pass = Add %pass 1
+
+# T150: Authorization Bearer headers and PEM private key blocks -> API/secret bit (issue #17)
+_ = Call 35(PII_HPOS_0.off, PII_HPOS_0.len, 0)
+$t150_pos0r = Call nep_guard::scan_pii(0, PII_HPOS_0.len)
+$t150_pos0c = CmpEq $t150_pos0r 1
+$t150_pos0b = MaskNot $t150_pos0c
+If $t150_pos0b
+  Return -150
+End
+_ = Call 35(PII_HPOS_1.off, PII_HPOS_1.len, 0)
+$t150_pos1r = Call nep_guard::scan_pii(0, PII_HPOS_1.len)
+$t150_pos1c = CmpEq $t150_pos1r 1
+$t150_pos1b = MaskNot $t150_pos1c
+If $t150_pos1b
+  Return -150
+End
+_ = Call 35(PII_HPOS_2.off, PII_HPOS_2.len, 0)
+$t150_pos2r = Call nep_guard::scan_pii(0, PII_HPOS_2.len)
+$t150_pos2c = CmpEq $t150_pos2r 1
+$t150_pos2b = MaskNot $t150_pos2c
+If $t150_pos2b
+  Return -150
+End
+_ = Call 35(PII_HPOS_3.off, PII_HPOS_3.len, 0)
+$t150_pos3r = Call nep_guard::scan_pii(0, PII_HPOS_3.len)
+$t150_pos3c = CmpEq $t150_pos3r 1
+$t150_pos3b = MaskNot $t150_pos3c
+If $t150_pos3b
+  Return -150
+End
+_ = Call 35(PII_HPOS_4.off, PII_HPOS_4.len, 0)
+$t150_pos4r = Call nep_guard::scan_pii(0, PII_HPOS_4.len)
+$t150_pos4c = CmpEq $t150_pos4r 1
+$t150_pos4b = MaskNot $t150_pos4c
+If $t150_pos4b
+  Return -150
+End
+_ = Call 35(PII_HPOS_5.off, PII_HPOS_5.len, 0)
+$t150_pos5r = Call nep_guard::scan_pii(0, PII_HPOS_5.len)
+$t150_pos5c = CmpEq $t150_pos5r 1
+$t150_pos5b = MaskNot $t150_pos5c
+If $t150_pos5b
+  Return -150
+End
+_ = Call 35(PII_HPOS_6.off, PII_HPOS_6.len, 0)
+$t150_pos6r = Call nep_guard::scan_pii(0, PII_HPOS_6.len)
+$t150_pos6c = CmpEq $t150_pos6r 1
+$t150_pos6b = MaskNot $t150_pos6c
+If $t150_pos6b
+  Return -150
+End
+_ = Call 35(PII_HPOS_7.off, PII_HPOS_7.len, 0)
+$t150_pos7r = Call nep_guard::scan_pii(0, PII_HPOS_7.len)
+$t150_pos7c = CmpEq $t150_pos7r 1
+$t150_pos7b = MaskNot $t150_pos7c
+If $t150_pos7b
+  Return -150
+End
+_ = Call 35(PII_HPOS_8.off, PII_HPOS_8.len, 0)
+$t150_pos8r = Call nep_guard::scan_pii(0, PII_HPOS_8.len)
+$t150_pos8c = CmpEq $t150_pos8r 1
+$t150_pos8b = MaskNot $t150_pos8c
+If $t150_pos8b
+  Return -150
+End
+_ = Call 35(PII_HPOS_9.off, PII_HPOS_9.len, 0)
+$t150_pos9r = Call nep_guard::scan_pii(0, PII_HPOS_9.len)
+$t150_pos9c = CmpEq $t150_pos9r 1
+$t150_pos9b = MaskNot $t150_pos9c
+If $t150_pos9b
+  Return -150
+End
+_ = Call 35(PII_HPOS_10.off, PII_HPOS_10.len, 0)
+$t150_pos10r = Call nep_guard::scan_pii(0, PII_HPOS_10.len)
+$t150_pos10c = CmpEq $t150_pos10r 1
+$t150_pos10b = MaskNot $t150_pos10c
+If $t150_pos10b
+  Return -150
+End
+_ = Call 35(PII_HPOS_11.off, PII_HPOS_11.len, 0)
+$t150_pos11r = Call nep_guard::scan_pii(0, PII_HPOS_11.len)
+$t150_pos11c = CmpEq $t150_pos11r 1
+$t150_pos11b = MaskNot $t150_pos11c
+If $t150_pos11b
+  Return -150
+End
+_ = Call 35(PII_HNEG_0.off, PII_HNEG_0.len, 0)
+$t150_neg0r = Call nep_guard::scan_pii(0, PII_HNEG_0.len)
+$t150_neg0c = CmpEq $t150_neg0r 0
+$t150_neg0b = MaskNot $t150_neg0c
+If $t150_neg0b
+  Return -150
+End
+_ = Call 35(PII_HNEG_1.off, PII_HNEG_1.len, 0)
+$t150_neg1r = Call nep_guard::scan_pii(0, PII_HNEG_1.len)
+$t150_neg1c = CmpEq $t150_neg1r 0
+$t150_neg1b = MaskNot $t150_neg1c
+If $t150_neg1b
+  Return -150
+End
+_ = Call 35(PII_HNEG_2.off, PII_HNEG_2.len, 0)
+$t150_neg2r = Call nep_guard::scan_pii(0, PII_HNEG_2.len)
+$t150_neg2c = CmpEq $t150_neg2r 0
+$t150_neg2b = MaskNot $t150_neg2c
+If $t150_neg2b
+  Return -150
+End
+_ = Call 35(PII_HNEG_3.off, PII_HNEG_3.len, 0)
+$t150_neg3r = Call nep_guard::scan_pii(0, PII_HNEG_3.len)
+$t150_neg3c = CmpEq $t150_neg3r 0
+$t150_neg3b = MaskNot $t150_neg3c
+If $t150_neg3b
+  Return -150
+End
+_ = Call 35(PII_HNEG_4.off, PII_HNEG_4.len, 0)
+$t150_neg4r = Call nep_guard::scan_pii(0, PII_HNEG_4.len)
+$t150_neg4c = CmpEq $t150_neg4r 0
+$t150_neg4b = MaskNot $t150_neg4c
+If $t150_neg4b
+  Return -150
+End
+_ = Call 35(PII_HNEG_5.off, PII_HNEG_5.len, 0)
+$t150_neg5r = Call nep_guard::scan_pii(0, PII_HNEG_5.len)
+$t150_neg5c = CmpEq $t150_neg5r 0
+$t150_neg5b = MaskNot $t150_neg5c
+If $t150_neg5b
+  Return -150
+End
+_ = Call 35(PII_HNEG_6.off, PII_HNEG_6.len, 0)
+$t150_neg6r = Call nep_guard::scan_pii(0, PII_HNEG_6.len)
+$t150_neg6c = CmpEq $t150_neg6r 0
+$t150_neg6b = MaskNot $t150_neg6c
+If $t150_neg6b
+  Return -150
+End
+_ = Call 35(PII_HNEG_7.off, PII_HNEG_7.len, 0)
+$t150_neg7r = Call nep_guard::scan_pii(0, PII_HNEG_7.len)
+$t150_neg7c = CmpEq $t150_neg7r 0
+$t150_neg7b = MaskNot $t150_neg7c
+If $t150_neg7b
+  Return -150
+End
+_ = Call 35(PII_HNEG_8.off, PII_HNEG_8.len, 0)
+$t150_neg8r = Call nep_guard::scan_pii(0, PII_HNEG_8.len)
+$t150_neg8c = CmpEq $t150_neg8r 0
+$t150_neg8b = MaskNot $t150_neg8c
+If $t150_neg8b
+  Return -150
+End
+_ = Call 35(PII_HNEG_9.off, PII_HNEG_9.len, 0)
+$t150_neg9r = Call nep_guard::scan_pii(0, PII_HNEG_9.len)
+$t150_neg9c = CmpEq $t150_neg9r 0
+$t150_neg9b = MaskNot $t150_neg9c
+If $t150_neg9b
+  Return -150
+End
+_ = Call 35(PII_HNEG_10.off, PII_HNEG_10.len, 0)
+$t150_neg10r = Call nep_guard::scan_pii(0, PII_HNEG_10.len)
+$t150_neg10c = CmpEq $t150_neg10r 0
+$t150_neg10b = MaskNot $t150_neg10c
+If $t150_neg10b
+  Return -150
 End
 %pass = Add %pass 1
 
