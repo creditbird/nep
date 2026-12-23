@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-test:
+    name: Verify, Diff-Test, Build & E2E
+    runs-on: ubuntu-latest
+    env:
+      RUL_VERSION: v1.3.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Repository hygiene checks
+        run: |
+          set -euo pipefail
+
+          # 1. Pure Rul policy: no Rust sources or Cargo manifests
+          rust_files="$(git ls-files '*.rs' 'Cargo.toml' '*/Cargo.toml')"
+          if [[ -n "$rust_files" ]]; then
+            echo "error: disallowed Rust/Cargo files found in repository:" >&2
+            printf '%s\n' "$rust_files" >&2
+            exit 1
+          fi
+
+          # 2. Ensure local-only design notes are not tracked in git
+          internal_docs="$(git ls-files '*[A]RCHITECTURE.md')"
+          if [[ -n "$internal_docs" ]]; then
+            echo "error: local-only internal design doc must not be committed:" >&2
+            printf '%s\n' "$internal_docs" >&2
+            exit 1
+          fi
+
+          # 3. Disallow Co-Authored-By trailers in PR/push commits
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          elif [[ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" && -n "${{ github.event.before }}" ]]; then
+            range="${{ github.event.before }}..${{ github.sha }}"
+          else
+            range="${{ github.sha }}^..${{ github.sha }}"
+          fi
+
+          if git rev-parse --verify "${range%%..*}" >/dev/null 2>&1; then
+            commits_log="$(git log --format='%H %B' "$range")"
+          else
+            commits_log="$(git log -n 1 --format='%H %B' "${{ github.sha }}")"
+          fi
+
+          if printf '%s\n' "$commits_log" | grep -iqE 'Co-Authored-By:|Generated with Claude'; then
+            echo "error: disallowed commit trailer detected in commit history." >&2
+            exit 1
+          fi
+
+      - name: Install prebuilt Rul toolchain (${{ env.RUL_VERSION }})
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          base_url="https://github.com/rul-lang/rul/releases/download/${RUL_VERSION}"
+          curl -fsSL "${base_url}/rul-linux-x86_64.tar.gz" -o "${tmp_dir}/rul-linux-x86_64.tar.gz"
+          curl -fsSL "${base_url}/rul-linux-x86_64.tar.gz.sha256" -o "${tmp_dir}/rul-linux-x86_64.tar.gz.sha256"
+
+          (cd "$tmp_dir" && sha256sum -c rul-linux-x86_64.tar.gz.sha256)
+
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "${tmp_dir}/rul-linux-x86_64.tar.gz" -C "$tmp_dir" rul
+          install -m 0755 "${tmp_dir}/rul" "$HOME/.local/bin/rul"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/rul" --version
+
+      - name: Sparse-checkout Rul stdlib (${{ env.RUL_VERSION }})
+        run: |
+          set -euo pipefail
+          stdlib_repo="${RUNNER_TEMP}/rul-stdlib"
+          rm -rf "$stdlib_repo"
+          git clone --depth 1 --branch "${RUL_VERSION}" --filter=blob:none --sparse \
+            https://github.com/rul-lang/rul.git "$stdlib_repo"
+          git -C "$stdlib_repo" sparse-checkout set stdlib
+          echo "RUL_STDLIB=${stdlib_repo}/stdlib" >> "$GITHUB_ENV"
+
+      - name: Ensure SQLite 3 runtime and CLI
+        run: |
+          set -euo pipefail
+          if ! command -v sqlite3 >/dev/null 2>&1 || ! ldconfig -p | grep -q 'libsqlite3\.so\.0'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends sqlite3 libsqlite3-0
+          fi
+          sqlite3 --version
+
+      - name: Static module verification
+        run: ./scripts/build.sh check
+
+      - name: Core differential tests (Tier 0 == AOT)
+        run: ./scripts/build.sh test-core
+
+      - name: Link, region-budget check & AOT build
+        run: ./scripts/build.sh build
+
+      - name: End-to-end integration tests
+        run: ./scripts/build.sh e2e
