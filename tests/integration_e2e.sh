@@ -1145,12 +1145,16 @@ SERVER_PID=""
 
 echo "==> [7/8] Running Wave 3 E2E Suite (Debounce Queue, 1-Call 3-in-1 Extractor, PII Guardrails, Embeddings, Offline Fallback, Multi-Tenant LRU, SSRF & HTTPS/TLS)"
 
-# 7a. Fail-closed startup SSRF & CLI flag exclusivity checks
+# 7a. Fail-closed startup SSRF (incl. N1 extended IMDS/IPv6-translation), CLI exclusivity, & N4 oversized env var
 for bad_args in \
   "serve --db ${TMP_DIR}/ssrf1.db --llm-provider openai --llm-url http://169.254.169.254/latest/meta-data" \
   "serve --db ${TMP_DIR}/ssrf2.db --embed-provider ollama --embed-url http://169.254.169.254/api/embed" \
   "serve --db ${TMP_DIR}/ssrf3.db --llm-provider openai --llm-url http://0.0.0.0:8080/v1/chat/completions" \
   "serve --db ${TMP_DIR}/ssrf4.db --llm-provider openai --llm-url file:///etc/passwd" \
+  "serve --db ${TMP_DIR}/ssrf5.db --llm-provider openai --llm-url http://100.100.100.200/latest/meta-data/" \
+  "serve --db ${TMP_DIR}/ssrf6.db --llm-provider openai --llm-url http://[fd00:ec2::254]/latest/meta-data/" \
+  "serve --db ${TMP_DIR}/ssrf7.db --llm-provider openai --llm-url http://[::ffff:0:169.254.169.254]/" \
+  "serve --db ${TMP_DIR}/ssrf8.db --llm-provider openai --llm-url http://[64:ff9b::169.254.169.254]/" \
   "serve --db ${TMP_DIR}/both.db --data-dir ${TMP_DIR}/both_dir"; do
   rc_bad=0
   timeout 5 "${NEPD_BIN}" ${bad_args} >/dev/null 2>&1 || rc_bad=$?
@@ -1163,7 +1167,14 @@ for bad_args in \
     exit 1
   fi
 done
-echo "    PASS: Startup SSRF fail-closed (169.254.169.254, 0.0.0.0, file://) & --db/--data-dir exclusivity"
+# N4: Oversized env var MUST fail closed with rc=2 (never silently dropped)
+rc_env=0
+NEP_LLM_MODEL="$(python3 -c 'print("m"*300)')" timeout 5 "${NEPD_BIN}" serve --db "${TMP_DIR}/env_ovf.db" >/dev/null 2>&1 || rc_env=$?
+if [[ "${rc_env}" -ne 2 ]]; then
+  echo "FAIL: expected rc=2 for oversized NEP_LLM_MODEL env var, got ${rc_env}" >&2
+  exit 1
+fi
+echo "    PASS: Startup SSRF fail-closed (IMDS v4/v6, Alibaba, NAT64, 0.0.0.0, file://), --db/--data-dir exclusivity & N4 env overflow (rc=2)"
 
 # 7b. Run full Wave 3 E2E orchestration with Mock HTTP OpenAI/Ollama + Mock HTTPS Gemini/OpenAI
 python3 - "${NEPD_BIN}" "${TMP_DIR}" <<'PYEOF'
@@ -1242,6 +1253,37 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 "extracted_facts": [],
                 "updated_entity_summary": "Leaked key sk-live-secret999999999999999999999 must be blocked",
             }
+        elif "EXTRACT_JWT_LEAK" in user_msg:
+            jwt_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+            content_obj = {
+                "extracted_facts": [
+                    {"action": "ADD", "tier": "core", "fact_text": f"Leaked JWT {jwt_tok}", "edges": []},
+                    {
+                        "action": "ADD",
+                        "tier": "core",
+                        "fact_text": "Clean text with JWT edge",
+                        "edges": [{"subject": "ent_jwt", "predicate": "bearer", "object": jwt_tok}],
+                    },
+                ],
+                "updated_entity_summary": f"Summary with {jwt_tok} must be blocked",
+            }
+        elif "EXTRACT_EOF_CLOSE" in user_msg:
+            content_obj = {
+                "extracted_facts": [
+                    {"action": "ADD", "tier": "core", "fact_text": "EOF close response without Content-Length verified", "edges": []},
+                ],
+                "updated_entity_summary": "",
+            }
+            resp_body = json.dumps({
+                "id": "chatcmpl-eof",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(content_obj)}}],
+            }).encode("utf-8")
+            self.wfile.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" + resp_body
+            )
+            self.wfile.flush()
+            self.close_connection = True
+            return
         elif "EXTRACT_FULL_3IN1" in user_msg:
             content_obj = {
                 "extracted_facts": [
@@ -1527,7 +1569,46 @@ try:
     assert st == 200 and "sk-live-" not in json.loads(raw)["hot_summary"] and "Phu My Hung" in json.loads(raw)["hot_summary"]
     with llm_lock:
         llm_state["poison_summary"] = False
-    print("    PASS: 1-Call 3-in-1 Extractor (ADD+SUPERSEDE+edges+Hot Summary+L2 f32 BLOB) & PII Guardrail blocked secrets/Luhn/poisoned summary")
+
+    # B1 regression: Direct & LLM-extracted JWTs MUST be blocked (0 leaks in memories, edges, summaries)
+    sample_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    st_j1, _ = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_jwt",
+        "facts": [{"action": "ADD", "tier": "core", "fact_text": f"Session token {sample_jwt}"}],
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st_j1 == 422, f"expected 422 for direct JWT fact_text, got {st_j1}"
+    st_j2, _ = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_jwt",
+        "raw_content": f"Bearer {sample_jwt}",
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st_j2 == 422, f"expected 422 for direct JWT raw_content, got {st_j2}"
+    st_j3, raw_j3 = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_jwt",
+        "session_id": "sess_jwt",
+        "raw_content": "EXTRACT_JWT_LEAK",
+        "session_end": True,
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st_j3 == 202, (st_j3, raw_j3)
+    st_jf, raw_jf = hreq(nepd_port, "POST", "/v1/flush", json.dumps({"entity_id": "ent_jwt"}), headers={"X-Tenant-Id": "tenant-a"})
+    assert st_jf == 200 and json.loads(raw_jf)["pii_blocked"] >= 3 and json.loads(raw_jf)["extracted_facts"] == 0, raw_jf
+    con_a = sqlite3.connect(os.path.join(data_dir, "tenant-a.db"))
+    jwt_m = con_a.execute("SELECT COUNT(*) FROM memories WHERE fact_text LIKE '%eyJhbGci%'").fetchone()[0]
+    jwt_e = con_a.execute("SELECT COUNT(*) FROM memory_edges WHERE object_name LIKE '%eyJhbGci%'").fetchone()[0]
+    jwt_s = con_a.execute("SELECT COUNT(*) FROM entity_summaries WHERE summary_text LIKE '%eyJhbGci%'").fetchone()[0]
+    con_a.close()
+    assert jwt_m == 0 and jwt_e == 0 and jwt_s == 0, (jwt_m, jwt_e, jwt_s)
+
+    # N2 regression: HTTP/1.1 Connection: close response WITHOUT Content-Length MUST parse cleanly on EOF
+    st_eof, _ = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_eof",
+        "session_id": "sess_eof",
+        "raw_content": "EXTRACT_EOF_CLOSE",
+        "session_end": True,
+    }), headers={"X-Tenant-Id": "tenant-a"})
+    assert st_eof == 202, st_eof
+    st_efl, raw_efl = hreq(nepd_port, "POST", "/v1/flush", json.dumps({"entity_id": "ent_eof"}), headers={"X-Tenant-Id": "tenant-a"})
+    assert st_efl == 200 and json.loads(raw_efl)["extracted_facts"] == 1, raw_efl
+    print("    PASS: 1-Call 3-in-1 Extractor, PII/JWT Guardrail (B1: 0 leaks across facts/edges/summaries) & HTTP EOF close (N2)")
 
     # 4. Batch overflow 413 & Session cap 503
     st_413, raw_413 = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
@@ -1567,8 +1648,14 @@ try:
     assert st == 200
     con_a = sqlite3.connect(os.path.join(data_dir, "tenant-a.db"))
     emb_row = con_a.execute("SELECT embedding, embedding_model FROM memories WHERE id = ?", (emb_mid,)).fetchone()
+    if emb_row is None or emb_row[0] is None or emb_row[0][0] != 1 or emb_row[1] != "nomic-embed-text":
+        diag_rows = con_a.execute("SELECT id, entity_id, embedding_model, length(embedding) FROM memories ORDER BY id DESC LIMIT 10").fetchall()
+        con_a.close()
+        raise AssertionError(
+            f"Step 5 auto-embed mismatch: emb_mid={emb_mid} raw={raw!r} emb_row={emb_row!r} "
+            f"files={os.listdir(data_dir)} tail_rows={diag_rows}"
+        )
     con_a.close()
-    assert emb_row is not None and emb_row[0] is not None and emb_row[0][0] == 1 and emb_row[1] == "nomic-embed-text", emb_row
 
     # Natural-language query MUST call embedder (+1)
     with emb_lock:
@@ -1612,7 +1699,32 @@ try:
     assert len(r_off["hits"]) >= 1 and "#DH77889" in r_off["hits"][0]["fact_text"], r_off
     print("    PASS: Auto-embedding L2 BLOB, Router-gated recall (0 embedder calls for EXACT_CODE_OR_QUOTED), & graceful Offline FTS5 fallback (200 OK)")
 
-    # 6. Multi-Tenant Isolation, Path Traversal 400, Symlink 403, & Bounded LRU Pool 0 FD Leak
+    # 6. Multi-Tenant Isolation, B3 Cross-Tenant /v1/flush Counter Isolation, Path Traversal 400, Symlink 403, & Bounded LRU Pool 0 FD Leak
+    # B3 regression: tenant-beta calling /v1/flush MUST NOT read or zero tenant-alpha's extraction counters!
+    with llm_lock:
+        b3_base = len(llm_calls)
+    st_b3, _ = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        "entity_id": "ent_b3",
+        "session_id": "sess_b3",
+        "raw_content": "tenant-alpha isolated counter check",
+        "session_end": True,
+    }), headers={"X-Tenant-Id": "tenant-alpha"})
+    assert st_b3 == 202, st_b3
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        with llm_lock:
+            if len(llm_calls) >= b3_base + 1:
+                break
+        time.sleep(0.02)
+    st_b3_beta, raw_b3_beta = hreq(nepd_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-beta"})
+    assert st_b3_beta == 200, (st_b3_beta, raw_b3_beta)
+    jb_beta = json.loads(raw_b3_beta)
+    assert jb_beta["flushed_sessions"] == 0 and jb_beta["extracted_facts"] == 0 and jb_beta["pii_blocked"] == 0, jb_beta
+    st_b3_alpha, raw_b3_alpha = hreq(nepd_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-alpha"})
+    assert st_b3_alpha == 200, (st_b3_alpha, raw_b3_alpha)
+    jb_alpha = json.loads(raw_b3_alpha)
+    assert jb_alpha["extracted_facts"] >= 1, jb_alpha
+
     st, raw = hreq(nepd_port, "GET", "/v1/context/ent_ext", headers={"X-Tenant-Id": "tenant-b"})
     assert st == 200 and json.loads(raw)["hot_summary"] == "" and len(json.loads(raw)["core_memories"]) == 0, raw
     st, raw = hreq(nepd_port, "POST", "/v1/recall", json.dumps({
@@ -1807,27 +1919,50 @@ if shutil.which("openssl"):
         assert row_t[2] == "text-embedding-3-small", row_t
         assert tls_calls["gemini"] == 1 and tls_calls["openai_emb"] >= 1, tls_calls
 
-        # Hard upstream timeout test (1.5s mock hang vs 400ms --http-timeout-ms): must fall back to 200 OK within <1.2s
-        t0 = time.perf_counter()
-        st, raw = hreq(tls_nepd_port, "POST", "/v1/recall", json.dumps({
-            "entity_id": "ent_tls",
-            "query": "TRIGGER_TIMEOUT silk scarf",
-            "top_k": 5,
-        }))
-        dt_tmo = time.perf_counter() - t0
-        assert st == 200 and dt_tmo < 1.2, (st, dt_tmo, raw)
-        assert len(json.loads(raw)["hits"]) >= 1, raw
-        assert tls_calls["timeout_hits"] >= 1, tls_calls
+        # B4 + Hard upstream timeout test (1.5s mock hang vs 400ms --http-timeout-ms):
+        # Launch recall in background thread and assert concurrent /health, /v1/context, /v1/ingest
+        # complete in < 30 ms while Worker 4 is blocked on the hanging embedder!
+        rec_res = {}
+        def run_hanging_recall():
+            t_start = time.perf_counter()
+            st_r, raw_r = hreq(tls_nepd_port, "POST", "/v1/recall", json.dumps({
+                "entity_id": "ent_tls",
+                "query": "TRIGGER_TIMEOUT silk scarf",
+                "top_k": 5,
+            }))
+            rec_res["st"] = st_r
+            rec_res["raw"] = raw_r
+            rec_res["dt"] = time.perf_counter() - t_start
 
-        # Verify /health and /v1/ingest stay fast & unblocked after upstream timeout
-        t1 = time.perf_counter()
+        rec_thr = threading.Thread(target=run_hanging_recall)
+        rec_thr.start()
+        # Wait until mock embedder receives TRIGGER_TIMEOUT (confirming Worker 4 is actively blocked)
+        t_wait = time.time() + 1.0
+        while time.time() < t_wait:
+            with tls_lock:
+                if tls_calls["timeout_hits"] >= 1:
+                    break
+            time.sleep(0.01)
+        assert tls_calls["timeout_hits"] >= 1, "mock embedder never received TRIGGER_TIMEOUT"
+
+        # Fire concurrent /health, /v1/context, /v1/ingest while embedder is hung!
+        t_conc = time.perf_counter()
         st_h, _ = hreq(tls_nepd_port, "GET", "/health")
+        st_c, raw_c = hreq(tls_nepd_port, "GET", "/v1/context/ent_tls")
         st_i, _ = hreq(tls_nepd_port, "POST", "/v1/ingest", json.dumps({
-            "entity_id": "ent_tls", "raw_content": "post-timeout check"
+            "entity_id": "ent_tls", "raw_content": "concurrent during hanging embedder"
         }))
-        dt_ok = (time.perf_counter() - t1) * 1000.0
-        assert st_h == 200 and st_i == 202 and dt_ok < 50.0, (st_h, st_i, dt_ok)
-        print(f"    PASS: HTTPS/TLS (--ca-file), Gemini LLM + OpenAI sq8 Embedder, & 400ms hard timeout non-blocking fallback ({dt_tmo*1000:.0f} ms -> 200 OK)")
+        dt_conc_ms = (time.perf_counter() - t_conc) * 1000.0
+        assert st_h == 200 and st_c == 200 and st_i == 202, (st_h, st_c, st_i)
+        assert "Gemini extractor" in json.loads(raw_c)["hot_summary"], raw_c
+        assert dt_conc_ms < 50.0, f"B4 REGRESSION: main epoll loop blocked during hanging embedder ({dt_conc_ms:.1f} ms)"
+
+        rec_thr.join(timeout=3.0)
+        assert not rec_thr.is_alive(), "hanging recall thread did not finish"
+        dt_tmo = rec_res["dt"]
+        assert rec_res["st"] == 200 and dt_tmo < 1.2, rec_res
+        assert len(json.loads(rec_res["raw"])["hits"]) >= 1, rec_res["raw"]
+        print(f"    PASS: HTTPS/TLS (--ca-file), Gemini + OpenAI sq8, & B4 non-blocking async recall (concurrent health+ctx+ingest={dt_conc_ms:.1f}ms while embedder hung {dt_tmo*1000:.0f}ms -> 200 OK)")
     finally:
         tls_proc.terminate()
         try:
@@ -1836,6 +1971,58 @@ if shutil.which("openssl"):
             tls_proc.kill()
         tls_srv.shutdown()
         tls_srv.server_close()
+
+    # N4 regression: CRLF in NEP_LLM_API_KEY MUST fail closed (0 upstream requests sent)
+    crlf_hits = [0]
+    class CrlfSpyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+        def do_POST(self):
+            crlf_hits[0] += 1
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    crlf_port = free_port()
+    crlf_nepd_port = free_port()
+    crlf_srv = http.server.ThreadingHTTPServer(("127.0.0.1", crlf_port), CrlfSpyHandler)
+    threading.Thread(target=crlf_srv.serve_forever, daemon=True).start()
+    crlf_db = os.path.join(tmp_dir, "crlf_nep.db")
+    crlf_log = os.path.join(tmp_dir, "nepd_crlf.log")
+    crlf_env = dict(os.environ)
+    crlf_env["NEP_LLM_API_KEY"] = "good\r\nX-Injected: evil"
+    crlf_proc = subprocess.Popen(
+        [
+            nepd_bin, "serve",
+            "--db", crlf_db,
+            "--listen", f"127.0.0.1:{crlf_nepd_port}",
+            "--llm-provider", "openai",
+            "--llm-url", f"http://127.0.0.1:{crlf_port}/v1/chat/completions",
+            "--llm-model", "gpt-4o-mini",
+        ],
+        stdout=open(crlf_log, "wb"),
+        stderr=subprocess.STDOUT,
+        env=crlf_env,
+    )
+    try:
+        wait_health(crlf_nepd_port, crlf_proc, crlf_log)
+        st_cr, _ = hreq(crlf_nepd_port, "POST", "/v1/ingest", json.dumps({
+            "entity_id": "ent_crlf", "session_id": "s1", "raw_content": "crlf key probe", "session_end": True
+        }))
+        assert st_cr == 202, st_cr
+        st_cf, _ = hreq(crlf_nepd_port, "POST", "/v1/flush", "{}")
+        assert st_cf == 200, st_cf
+        assert crlf_hits[0] == 0, f"N4 REGRESSION: CRLF in NEP_LLM_API_KEY still sent {crlf_hits[0]} upstream request(s)!"
+        print("    PASS: N4 CRLF in NEP_LLM_API_KEY fails closed (0 upstream requests sent)")
+    finally:
+        crlf_proc.terminate()
+        try:
+            crlf_proc.wait(timeout=3)
+        except Exception:
+            crlf_proc.kill()
+        crlf_srv.shutdown()
+        crlf_srv.server_close()
 else:
     print("    SKIP: openssl CLI not installed; skipping HTTPS/TLS CA mock test")
 PYEOF

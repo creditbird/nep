@@ -113,9 +113,9 @@ data seg 0 {
   SQL_BEGIN = "BEGIN IMMEDIATE"
   SQL_COMMIT = "COMMIT"
   SQL_ROLLBACK = "ROLLBACK"
-  Q_INS_EPISODE = "INSERT INTO episodes(entity_id,session_id,source_type,raw_content,reference_time,created_at) VALUES(?1,?2,?3,?4,?5,?6)"
+  Q_INS_EPISODE = "INSERT INTO episodes(entity_id,session_id,source_type,raw_content,reference_time,created_at) VALUES(?1,?2,?3,?4,?5,?6) RETURNING id"
   Q_LAST_ROWID = "SELECT last_insert_rowid()"
-  Q_INS_MEMORY = "INSERT INTO memories(entity_id,fact_text,fact_normalized,tier,access_count,last_accessed_at,feedback_weight,created_at,valid_from,valid_until,superseded_by,source_episode_id,embedding,embedding_model) VALUES(?1,?2,?3,?4,1,?5,0.5,?6,?7,NULL,NULL,?8,?9,?10)"
+  Q_INS_MEMORY = "INSERT INTO memories(entity_id,fact_text,fact_normalized,tier,access_count,last_accessed_at,feedback_weight,created_at,valid_from,valid_until,superseded_by,source_episode_id,embedding,embedding_model) VALUES(?1,?2,?3,?4,1,?5,0.5,?6,?7,NULL,NULL,?8,?9,?10) RETURNING id"
   Q_SUPERSEDE_MEM = "UPDATE memories SET valid_until=?1,superseded_by=?2 WHERE id=?3 AND entity_id=?4 AND valid_until IS NULL"
   Q_INV_EDGES = "UPDATE memory_edges SET valid_until=?1 WHERE memory_id=?2 AND entity_id=?3 AND valid_until IS NULL"
   Q_INS_EDGE = "INSERT INTO memory_edges(entity_id,subject_name,predicate,object_name,memory_id,valid_until) VALUES(?1,?2,?3,?4,?5,NULL)"
@@ -639,17 +639,17 @@ If $f41_n0
   Return %rc
 End
 
-# Apply all 7 mandatory PRAGMAs (same as sqlite_repo.rul)
-%rc = Call sqlitx::wal_enable()
-$f41_o1 = CmpEq %rc 0
-$f41_n1 = MaskNot $f41_o1
-If $f41_n1
-  Return %rc
-End
+# Apply busy_timeout BEFORE journal_mode=WAL & DDL to prevent concurrent first-open SQLITE_BUSY
 %rc = Call sqlitx::busy_timeout(5000)
 $f41_o2 = CmpEq %rc 0
 $f41_n2 = MaskNot $f41_o2
 If $f41_n2
+  Return %rc
+End
+%rc = Call sqlitx::wal_enable()
+$f41_o1 = CmpEq %rc 0
+$f41_n1 = MaskNot $f41_o1
+If $f41_n1
   Return %rc
 End
 %rc = Call 32(SQL_PRAGMAS.off, SQL_PRAGMAS.len)
@@ -1423,15 +1423,24 @@ If $f44_has_raw
   Call 34(STMT_INS_EPISODE, 5, BT_TMP_REF, 20)
   Call sqlitx::bind_int64(STMT_INS_EPISODE, 6, %now_sec)
   %rc = Call sqlitx::step(STMT_INS_EPISODE)
-  Call sqlitx::reset(STMT_INS_EPISODE)
-  $f44_epok = CmpEq %rc SQLITE_DONE
+  $f44_epok = CmpEq %rc SQLITE_ROW
   $f44_epbad = MaskNot $f44_epok
   If $f44_epbad
+    Call sqlitx::reset(STMT_INS_EPISODE)
     Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
     Call 31(500, ERR_DB, 0)
     Return -500
   End
-  %ep_id = Call 38()
+  %ep_id = Call sqlitx::column_int64(STMT_INS_EPISODE, 0)
+  %rc = Call sqlitx::step(STMT_INS_EPISODE)
+  Call sqlitx::reset(STMT_INS_EPISODE)
+  $f44_epdn = CmpEq %rc SQLITE_DONE
+  $f44_epdnb = MaskNot $f44_epdn
+  If $f44_epdnb
+    Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+    Call 31(500, ERR_DB, 0)
+    Return -500
+  End
   $f44_epneg = CmpLt %ep_id 1
   If $f44_epneg
     Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
@@ -1560,16 +1569,25 @@ Block
     End
 
     %rc = Call sqlitx::step(STMT_INS_MEMORY)
-    Call sqlitx::reset(STMT_INS_MEMORY)
-    $f44_mok = CmpEq %rc SQLITE_DONE
+    $f44_mok = CmpEq %rc SQLITE_ROW
     $f44_mbad = MaskNot $f44_mok
     If $f44_mbad
+      Call sqlitx::reset(STMT_INS_MEMORY)
       Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
       Call 31(500, ERR_DB, 0)
       Return -500
     End
 
-    %new_id = Call 38()
+    %new_id = Call sqlitx::column_int64(STMT_INS_MEMORY, 0)
+    %rc = Call sqlitx::step(STMT_INS_MEMORY)
+    Call sqlitx::reset(STMT_INS_MEMORY)
+    $f44_mdn = CmpEq %rc SQLITE_DONE
+    $f44_mdnb = MaskNot $f44_mdn
+    If $f44_mdnb
+      Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+      Call 31(500, ERR_DB, 0)
+      Return -500
+    End
     $f44_nidb = CmpLt %new_id 1
     If $f44_nidb
       Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)

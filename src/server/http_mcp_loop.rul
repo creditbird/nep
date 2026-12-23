@@ -46,6 +46,7 @@ const STATE_READING = 1
 const STATE_WAIT_WRITER = 2
 const STATE_WAIT_DEB_INGEST = 3
 const STATE_WAIT_DEB_FLUSH = 4
+const STATE_WAIT_DEB_RECALL = 5
 
 const AF_INET = 2
 const SOCK_STREAM = 1
@@ -135,6 +136,7 @@ const OP_BUMP_ACCESS = 5
 const DEB_OP_INGEST = 2
 const DEB_OP_FLUSH = 3
 const DEB_OP_EMBED_MEM = 4
+const DEB_OP_EMBED_QUERY = 6
 
 const KIND_NULL = 1
 const KIND_FALSE = 2
@@ -220,7 +222,7 @@ import func nep_vn::normalize 26
 import func nep_router::classify 27
 import func nep_codec::validate_tenant_id 28
 import func tenant_pool::select_reader 29
-import func nep_ext::embed_query 30
+import func nep_vec::decode_blob_to_cand 30
 import func debounce::try_enqueue 31
 import func debounce::try_recv_resp 32
 
@@ -394,7 +396,7 @@ proof auto rule=func_sig target=26 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=27 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=28 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=29 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=30 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=30 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=32 lo=0 hi=0 witness=i64
 
@@ -419,7 +421,7 @@ proof auto rule=func_sig target=49 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=50 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=51 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=52 lo=0 hi=0 witness=i64
-proof auto rule=func_sig target=53 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=53 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=54 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=55 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=56 lo=2 hi=i64,i64 witness=i64
@@ -472,7 +474,7 @@ func_region_effect func=26 slots=16,17 pre=owned post=owned
 func_region_effect func=27 slots=16,17 pre=owned post=owned
 func_region_effect func=28 slot=16 pre=owned post=owned
 func_region_effect func=29 slots=28,29,16,11,12..=15 pre=owned post=owned
-func_region_effect func=30 slots=27,32..=40,7..=10,16,17,19,18 pre=owned post=owned
+func_region_effect func=30 slots=16,19 pre=owned post=owned
 func_region_effect func=31 slot=30 pre=owned post=owned
 func_region_effect func=32 slot=30 pre=owned post=owned
 
@@ -497,7 +499,7 @@ func_region_effect func=49 slot=0 pre=owned post=owned
 func_region_effect func=50 slots=0,5,6 pre=owned post=owned
 func_region_effect func=51 slot=3 pre=owned post=owned
 func_region_effect func=52 slots=4..=9 pre=owned post=owned
-func_region_effect func=53 slots=4..=25,27..=29,32..=40 pre=owned post=owned
+func_region_effect func=53 slots=2..=25,27..=30 pre=owned post=owned
 func_region_effect func=54 slots=2..=10,16,19,25,27,29,30 pre=owned post=owned
 func_region_effect func=55 slots=2..=10,16,25,27,29 pre=owned post=owned
 func_region_effect func=56 slots=2..=10,16,25,27,29 pre=owned post=owned
@@ -1228,35 +1230,42 @@ If $f45_notobj
 End
 End 0
 
-# Func 53: dispatch_recall() -> 0 (multi-tenant + router-gated embedder + offline FTS5 fallback)
+# Func 53: dispatch_recall(slot, req_id, skip_emb, pre_dim) -> 1 if queued WAIT_DEB_RECALL, 0 if sync in srv.tx
 Func 53
-local %boff = 0
-local %ka = 1
-local %i = 2
-local %knode = 3
-local %elen = 4
-local %qlen = 5
-local %top_k = 6
-local %q_dim = 7
-local %arr_sz = 8
-local %enode = 9
-local %eoff = 10
-local %eslen = 11
-local %now_sec = 12
-local %packed = 13
-local %resp_len = 14
-local %actual_k = 15
-local %wp = 16
-local %cidx = 17
-local %mid = 18
-local %tid_len = 19
-local %sr_rc = 20
-local %emb_prov = 21
-local %nlen = 22
-local %rmode = 23
+local %slot = 0
+local %req_id = 1
+local %skip_emb = 2
+local %pre_dim = 3
+local %boff = 4
+local %ka = 5
+local %i = 6
+local %knode = 7
+local %elen = 8
+local %qlen = 9
+local %top_k = 10
+local %q_dim = 11
+local %arr_sz = 12
+local %enode = 13
+local %eoff = 14
+local %eslen = 15
+local %now_sec = 16
+local %packed = 17
+local %resp_len = 18
+local %actual_k = 19
+local %wp = 20
+local %cidx = 21
+local %mid = 22
+local %tid_len = 23
+local %sr_rc = 24
+local %emb_prov = 25
+local %nlen = 26
+local %rmode = 27
+local %mbase = 28
+local %erc = 29
 
 %boff = RegionLoad i64x1 6 META_BODY_OFF
 %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
+%mbase = Mul %slot CONN_META_STRIDE
 
 $f46_pok = Call 52()
 $f46_pbad = CmpLt $f46_pok 0
@@ -1459,9 +1468,17 @@ If $f46_has_emb
   End
 End
 
-# Router-gated automatic query embedding when no explicit query_embedding was supplied
+# If resumed from Worker 4 async query embedder (skip_emb == 1), adopt pre_dim (0 on timeout/offline)
+$f46_is_se1 = CmpEq %skip_emb 1
+If $f46_is_se1
+  %q_dim = %pre_dim
+End
+
+# Router-gated async query embedding when no explicit query_embedding was supplied (B4: never block main epoll)
 $f46_no_qemb = CmpEq %q_dim 0
-If $f46_no_qemb
+$f46_se0 = CmpEq %skip_emb 0
+$f46_chk_emb = MaskAnd $f46_no_qemb $f46_se0
+If $f46_chk_emb
   %emb_prov = Call 59(CFG_EMB_PROV)
   $f46_has_ep = CmpGt %emb_prov 0
   If $f46_has_ep
@@ -1484,11 +1501,56 @@ If $f46_no_qemb
     $f46_is_exact = CmpEq %rmode 1
     $f46_do_emb = MaskNot $f46_is_exact
     If $f46_do_emb
-      $f46_edim = Call nep_ext::embed_query(0, %qlen)
-      $f46_eok = CmpGt $f46_edim 0
-      If $f46_eok
-        %q_dim = $f46_edim
+      $f46_tot_req = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+      Call 64(%slot, TAIL_TOT_REQ, $f46_tot_req)
+      Call 64(%slot, TAIL_FLAGS, 0)
+      # Pack DEB_OP_EMBED_QUERY (6): [0]=6, [8..16)=req_id, [16..20)=qlen, [24..)=query bytes
+      $f46_qz = Cast u8x1 0
+      %i = 0
+      Block
+        Loop
+          $f46_qzl = CmpLt %i 24
+          $f46_qzd = MaskNot $f46_qzl
+          BrIf $f46_qzd 1
+          RegionStore u8x1 30 %i $f46_qz
+          %i = Add %i 1
+          Br 0
+        End
       End
+      $f46_qop6 = Cast u8x1 DEB_OP_EMBED_QUERY
+      RegionStore u8x1 30 0 $f46_qop6
+      Call 61(8, %req_id)
+      Call 63(16, %qlen)
+      %i = 0
+      Block
+        Loop
+          $f46_qcl = CmpLt %i %qlen
+          $f46_qcd = MaskNot $f46_qcl
+          BrIf $f46_qcd 1
+          $f46_qcb = RegionLoad u8x1 16 %i
+          $f46_qdp = Add 24 %i
+          RegionStore u8x1 30 $f46_qdp $f46_qcb
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      $f46_qpkt = Add 24 %qlen
+      %erc = Call debounce::try_enqueue($f46_qpkt)
+      $f46_qok = CmpEq %erc 0
+      If $f46_qok
+        $f46_m1 = Add %mbase 1
+        $f46_m3 = Add %mbase 3
+        $f46_m4 = Add %mbase 4
+        $f46_m6 = Add %mbase 6
+        $f46_m7 = Add %mbase 7
+        RegionStore i64x1 3 $f46_m1 STATE_WAIT_DEB_RECALL
+        RegionStore i64x1 3 $f46_m3 %ka
+        RegionStore i64x1 3 $f46_m4 %req_id
+        RegionStore i64x1 3 $f46_m6 0
+        RegionStore i64x1 3 $f46_m7 0
+        Return 1
+      End
+      # On queue full (-11), silently fall back to synchronous FTS5 (q_dim = 0)
     End
   End
 End
@@ -4741,7 +4803,8 @@ Block
       Else
         $f70_r3 = CmpEq %route ROUTE_RECALL
         If $f70_r3
-          Call 53()
+          %next_req_id = Add %next_req_id 1
+          %queued = Call 53(%slot, %next_req_id, 0, 0)
         Else
           $f70_r4 = CmpEq %route ROUTE_INGEST
           If $f70_r4
@@ -4969,6 +5032,7 @@ local %wrc = 23
 local %http_st = 24
 local %has_more = 25
 local %queued = 26
+local %final_dim = 27
 
 # Drain 8-byte eventfd counter
 SysRead %deb_evfd 1 0 8
@@ -4988,7 +5052,7 @@ Block
     %ext_facts = Call 60(32)
     %pii_blk = Call 60(40)
 
-    # Match req_id to active STATE_WAIT_DEB_INGEST or STATE_WAIT_DEB_FLUSH slot
+    # Match req_id to active STATE_WAIT_DEB_INGEST, STATE_WAIT_DEB_FLUSH, or STATE_WAIT_DEB_RECALL slot
     %found = -1
     %s = 0
     Block
@@ -5003,7 +5067,9 @@ Block
         $f72_srid = RegionLoad i64x1 3 $f72_p4
         $f72_isd1 = CmpEq $f72_sst STATE_WAIT_DEB_INGEST
         $f72_isd2 = CmpEq $f72_sst STATE_WAIT_DEB_FLUSH
-        $f72_isd = MaskOr $f72_isd1 $f72_isd2
+        $f72_isd3 = CmpEq $f72_sst STATE_WAIT_DEB_RECALL
+        $f72_isd12 = MaskOr $f72_isd1 $f72_isd2
+        $f72_isd = MaskOr $f72_isd12 $f72_isd3
         $f72_eqr = CmpEq $f72_srid %req_id
         $f72_hit = MaskAnd $f72_isd $f72_eqr
         If $f72_hit
@@ -5127,6 +5193,98 @@ Block
         $f72_hm2 = CmpEq %has_more 1
         If $f72_hm2
           %next_req_id = Call 70(%epfd, %io_ep, %found, %next_req_id)
+        End
+      Else
+        $f72_is_qe = CmpEq %op DEB_OP_EMBED_QUERY
+        If $f72_is_qe
+          # Async recall query embedding completed on Worker 4 (status=dim, err_or_fl=blob_len, [32..]=0x03 f64 blob)
+          %final_dim = 0
+          $f72_d0 = CmpGt %status 0
+          $f72_d1 = CmpGt %status MAX_VEC_DIM
+          $f72_d1ok = MaskNot $f72_d1
+          $f72_b0 = CmpGt %err_or_fl 0
+          $f72_bend = Add 32 %err_or_fl
+          $f72_b1 = CmpGt $f72_bend DEB_PKT_CAP
+          $f72_b1ok = MaskNot $f72_b1
+          $f72_qa = MaskAnd $f72_d0 $f72_d1ok
+          $f72_qb = MaskAnd $f72_b0 $f72_b1ok
+          $f72_qok = MaskAnd $f72_qa $f72_qb
+          If $f72_qok
+            %i = 0
+            Block
+              Loop
+                $f72_qlt = CmpLt %i %err_or_fl
+                $f72_qdn = MaskNot $f72_qlt
+                BrIf $f72_qdn 1
+                $f72_qsp = Add 32 %i
+                $f72_qb2 = RegionLoad u8x1 30 $f72_qsp
+                RegionStore u8x1 16 %i $f72_qb2
+                %i = Add %i 1
+                Br 0
+              End
+            End
+            $f72_ddim = Call nep_vec::decode_blob_to_cand(0, %err_or_fl, 0)
+            $f72_deq = CmpEq $f72_ddim %status
+            If $f72_deq
+              $f72_vlen = RegionLen 18
+              $f72_vsm = CmpLt $f72_vlen $f72_ddim
+              If $f72_vsm
+                $f72_vd = Sub $f72_ddim $f72_vlen
+                RegionGrow 18 $f72_vd
+              End
+              %i = 0
+              Block
+                Loop
+                  $f72_vlt = CmpLt %i $f72_ddim
+                  $f72_vdn = MaskNot $f72_vlt
+                  BrIf $f72_vdn 1
+                  $f72_fv = RegionLoad f64x1 19 %i
+                  RegionStore f64x1 18 %i $f72_fv
+                  %i = Add %i 1
+                  Br 0
+                End
+              End
+              %final_dim = $f72_ddim
+            End
+          End
+
+          # Replay recall synchronously with pre-embedded vector (or 0 for FTS5 fallback)
+          %tot_req = Call 65(%found, TAIL_TOT_REQ)
+          %i = 0
+          Block
+            Loop
+              $f72_rlt = CmpLt %i %tot_req
+              $f72_rdn = MaskNot $f72_rlt
+              BrIf $f72_rdn 1
+              $f72_rcp = Add %cbase %i
+              $f72_rcb = RegionLoad u8x1 2 $f72_rcp
+              RegionStore u8x1 4 %i $f72_rcb
+              %i = Add %i 1
+              Br 0
+            End
+          End
+          %http_st = 200
+          $f72_rpst = Call http_wire::parse_request(%tot_req)
+          $f72_rpok = CmpEq $f72_rpst 0
+          If $f72_rpok
+            Call 53(%found, 0, 1, %final_dim)
+            $f72_ka_after = RegionLoad i64x1 6 META_KEEP_ALIVE
+            $f72_was_ka = CmpEq %ka 1
+            $f72_now_cl = CmpEq $f72_ka_after 0
+            $f72_erred = MaskAnd $f72_was_ka $f72_now_cl
+            If $f72_erred
+              %http_st = 500
+            End
+          Else
+            Call http_wire::write_error(500, 5)
+            %http_st = 500
+          End
+          %wrc = Call 50(%io_ep, %cfd)
+          %has_more = Call 71(%epfd, %found, %http_st, %wrc)
+          $f72_hm3 = CmpEq %has_more 1
+          If $f72_hm3
+            %next_req_id = Call 70(%epfd, %io_ep, %found, %next_req_id)
+          End
         End
       End
     End

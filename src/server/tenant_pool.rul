@@ -109,6 +109,7 @@ ffi 3 lib="libc.so.6" sym="close" params=i64 ret=i64 worker_safe=true
 ffi 4 lib="libc.so.6" sym="fstatat" params=i64,ptr_nul,ptr_mut,i64 ret=i64 worker_safe=true
 ffi 5 lib="libc.so.6" sym="__errno_location" params=none ret=i64 worker_safe=true
 ffi 6 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
+ffi 7 lib="libc.so.6" sym="usleep" params=i64 ret=i64 worker_safe=true
 
 data seg 0 {
   DEF_TENANT = "default"
@@ -1018,6 +1019,7 @@ local %plen = 4
 local %rc = 5
 local %i = 6
 local %tick = 7
+local %tries = 8
 
 $f23_tlo = CmpLt %tlen 0
 $f23_thi = CmpGt %tlen 64
@@ -1068,27 +1070,53 @@ If $f23_is0
     Return -500
   End
 
-  Call 8()
-  %i = 0
+  %rc = -500
+  %tries = 0
   Block
     Loop
-      $f23_lt = CmpLt %i %plen
-      $f23_dn = MaskNot $f23_lt
-      BrIf $f23_dn 1
-      $f23_sp = Add OFF_SINGLE_DB %i
-      $f23_b = RegionLoad u8x1 1 $f23_sp
-      RegionStore u8x1 3 %i $f23_b
-      %i = Add %i 1
+      $f23_tlt0 = CmpLt %tries 16
+      $f23_tdn0 = MaskNot $f23_tlt0
+      BrIf $f23_tdn0 1
+      Call 8()
+      %i = 0
+      Block
+        Loop
+          $f23_lt = CmpLt %i %plen
+          $f23_dn = MaskNot $f23_lt
+          BrIf $f23_dn 1
+          $f23_sp = Add OFF_SINGLE_DB %i
+          $f23_b = RegionLoad u8x1 1 $f23_sp
+          RegionStore u8x1 3 %i $f23_b
+          %i = Add %i 1
+          Br 0
+        End
+      End
+
+      %rc = Call nep_repo::open_db(%plen)
+      $f23_ook = CmpEq %rc 0
+      If $f23_ook
+        Br 2
+      End
+      Call sqlitx::close()
+      Call 8()
+      $f23_b5 = CmpEq %rc 5
+      $f23_b6 = CmpEq %rc 6
+      $f23_b15 = CmpEq %rc 15
+      $f23_b56 = MaskOr $f23_b5 $f23_b6
+      $f23_bret = MaskOr $f23_b56 $f23_b15
+      $f23_bfat = MaskNot $f23_bret
+      If $f23_bfat
+        Br 2
+      End
+      $f23_us0 = ConstI64 10000
+      FfiCall i64x1 a=7 b=$f23_us0 c=none d=none
+      %tries = Add %tries 1
       Br 0
     End
   End
-
-  %rc = Call nep_repo::open_db(%plen)
-  $f23_ook = CmpEq %rc 0
-  $f23_obad = MaskNot $f23_ook
+  $f23_ook2 = CmpEq %rc 0
+  $f23_obad = MaskNot $f23_ook2
   If $f23_obad
-    Call sqlitx::close()
-    Call 8()
     RegionStore i64x1 0 META_ACTIVE -1
     Return -500
   End
@@ -1180,28 +1208,53 @@ If $f23_apos
 End
 
 %slot = Call 12()
-Call 8()
-
-%i = 0
+%rc = -500
+%tries = 0
 Block
   Loop
-    $f23_clt = CmpLt %i %plen
-    $f23_cdn = MaskNot $f23_clt
-    BrIf $f23_cdn 1
-    $f23_csp = Add OFF_FULL_PATH %i
-    $f23_cb = RegionLoad u8x1 1 $f23_csp
-    RegionStore u8x1 3 %i $f23_cb
-    %i = Add %i 1
+    $f23_tlt1 = CmpLt %tries 16
+    $f23_tdn1 = MaskNot $f23_tlt1
+    BrIf $f23_tdn1 1
+    Call 8()
+    %i = 0
+    Block
+      Loop
+        $f23_clt = CmpLt %i %plen
+        $f23_cdn = MaskNot $f23_clt
+        BrIf $f23_cdn 1
+        $f23_csp = Add OFF_FULL_PATH %i
+        $f23_cb = RegionLoad u8x1 1 $f23_csp
+        RegionStore u8x1 3 %i $f23_cb
+        %i = Add %i 1
+        Br 0
+      End
+    End
+
+    %rc = Call nep_repo::open_db(%plen)
+    $f23_rok = CmpEq %rc 0
+    If $f23_rok
+      Br 2
+    End
+    Call sqlitx::close()
+    Call 8()
+    $f23_mb5 = CmpEq %rc 5
+    $f23_mb6 = CmpEq %rc 6
+    $f23_mb15 = CmpEq %rc 15
+    $f23_mb56 = MaskOr $f23_mb5 $f23_mb6
+    $f23_mbret = MaskOr $f23_mb56 $f23_mb15
+    $f23_mbfat = MaskNot $f23_mbret
+    If $f23_mbfat
+      Br 2
+    End
+    $f23_us1 = ConstI64 10000
+    FfiCall i64x1 a=7 b=$f23_us1 c=none d=none
+    %tries = Add %tries 1
     Br 0
   End
 End
-
-%rc = Call nep_repo::open_db(%plen)
-$f23_rok = CmpEq %rc 0
-$f23_rbad = MaskNot $f23_rok
+$f23_rok2 = CmpEq %rc 0
+$f23_rbad = MaskNot $f23_rok2
 If $f23_rbad
-  Call sqlitx::close()
-  Call 8()
   RegionStore i64x1 0 META_ACTIVE -1
   Return -500
 End
@@ -1221,6 +1274,7 @@ local %plen = 4
 local %rc = 5
 local %i = 6
 local %tick = 7
+local %tries = 8
 
 $f24_tlo = CmpLt %tlen 0
 $f24_thi = CmpGt %tlen 64
@@ -1271,27 +1325,53 @@ If $f24_is0
     Return -500
   End
 
-  Call 8()
-  %i = 0
+  %rc = -500
+  %tries = 0
   Block
     Loop
-      $f24_lt = CmpLt %i %plen
-      $f24_dn = MaskNot $f24_lt
-      BrIf $f24_dn 1
-      $f24_sp = Add OFF_SINGLE_DB %i
-      $f24_b = RegionLoad u8x1 1 $f24_sp
-      RegionStore u8x1 4 %i $f24_b
-      %i = Add %i 1
+      $f24_tlt0 = CmpLt %tries 16
+      $f24_tdn0 = MaskNot $f24_tlt0
+      BrIf $f24_tdn0 1
+      Call 8()
+      %i = 0
+      Block
+        Loop
+          $f24_lt = CmpLt %i %plen
+          $f24_dn = MaskNot $f24_lt
+          BrIf $f24_dn 1
+          $f24_sp = Add OFF_SINGLE_DB %i
+          $f24_b = RegionLoad u8x1 1 $f24_sp
+          RegionStore u8x1 4 %i $f24_b
+          %i = Add %i 1
+          Br 0
+        End
+      End
+
+      %rc = Call nep_bitemp::open_db(%plen)
+      $f24_ook = CmpEq %rc 0
+      If $f24_ook
+        Br 2
+      End
+      Call sqlitx::close()
+      Call 8()
+      $f24_b5 = CmpEq %rc 5
+      $f24_b6 = CmpEq %rc 6
+      $f24_b15 = CmpEq %rc 15
+      $f24_b56 = MaskOr $f24_b5 $f24_b6
+      $f24_bret = MaskOr $f24_b56 $f24_b15
+      $f24_bfat = MaskNot $f24_bret
+      If $f24_bfat
+        Br 2
+      End
+      $f24_us0 = ConstI64 10000
+      FfiCall i64x1 a=7 b=$f24_us0 c=none d=none
+      %tries = Add %tries 1
       Br 0
     End
   End
-
-  %rc = Call nep_bitemp::open_db(%plen)
-  $f24_ook = CmpEq %rc 0
-  $f24_obad = MaskNot $f24_ook
+  $f24_ook2 = CmpEq %rc 0
+  $f24_obad = MaskNot $f24_ook2
   If $f24_obad
-    Call sqlitx::close()
-    Call 8()
     RegionStore i64x1 0 META_ACTIVE -1
     Return -500
   End
@@ -1383,28 +1463,53 @@ If $f24_apos
 End
 
 %slot = Call 12()
-Call 8()
-
-%i = 0
+%rc = -500
+%tries = 0
 Block
   Loop
-    $f24_clt = CmpLt %i %plen
-    $f24_cdn = MaskNot $f24_clt
-    BrIf $f24_cdn 1
-    $f24_csp = Add OFF_FULL_PATH %i
-    $f24_cb = RegionLoad u8x1 1 $f24_csp
-    RegionStore u8x1 4 %i $f24_cb
-    %i = Add %i 1
+    $f24_tlt1 = CmpLt %tries 16
+    $f24_tdn1 = MaskNot $f24_tlt1
+    BrIf $f24_tdn1 1
+    Call 8()
+    %i = 0
+    Block
+      Loop
+        $f24_clt = CmpLt %i %plen
+        $f24_cdn = MaskNot $f24_clt
+        BrIf $f24_cdn 1
+        $f24_csp = Add OFF_FULL_PATH %i
+        $f24_cb = RegionLoad u8x1 1 $f24_csp
+        RegionStore u8x1 4 %i $f24_cb
+        %i = Add %i 1
+        Br 0
+      End
+    End
+
+    %rc = Call nep_bitemp::open_db(%plen)
+    $f24_rok = CmpEq %rc 0
+    If $f24_rok
+      Br 2
+    End
+    Call sqlitx::close()
+    Call 8()
+    $f24_mb5 = CmpEq %rc 5
+    $f24_mb6 = CmpEq %rc 6
+    $f24_mb15 = CmpEq %rc 15
+    $f24_mb56 = MaskOr $f24_mb5 $f24_mb6
+    $f24_mbret = MaskOr $f24_mb56 $f24_mb15
+    $f24_mbfat = MaskNot $f24_mbret
+    If $f24_mbfat
+      Br 2
+    End
+    $f24_us1 = ConstI64 10000
+    FfiCall i64x1 a=7 b=$f24_us1 c=none d=none
+    %tries = Add %tries 1
     Br 0
   End
 End
-
-%rc = Call nep_bitemp::open_db(%plen)
-$f24_rok = CmpEq %rc 0
-$f24_rbad = MaskNot $f24_rok
+$f24_rok2 = CmpEq %rc 0
+$f24_rbad = MaskNot $f24_rok2
 If $f24_rbad
-  Call sqlitx::close()
-  Call 8()
   RegionStore i64x1 0 META_ACTIVE -1
   Return -500
 End

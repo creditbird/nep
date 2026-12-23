@@ -303,7 +303,7 @@ func_region_effect func=13 slots=35,36,17 pre=owned post=owned
 func_region_effect func=14 slots=35,36,17,12,13..=16 pre=owned post=owned
 func_region_effect func=15 slots=35,13 pre=owned post=owned
 func_region_effect func=16 slots=37,38 pre=owned post=owned
-func_region_effect func=17 slots=37,38 pre=owned post=owned
+func_region_effect func=17 slots=34,37,38 pre=owned post=owned
 func_region_effect func=18 slot=none pre=owned post=owned
 
 # Local function region effects
@@ -802,10 +802,13 @@ End
 
 %vlen = FfiCall i64x1 a=1 b=%ptr c=none d=none
 $f29_v0 = CmpLt %vlen 1
-$f29_v1 = CmpGt %vlen %mout
-$f29_vbad = MaskOr $f29_v0 $f29_v1
-If $f29_vbad
+If $f29_v0
   Return -1
+End
+$f29_v1 = CmpGt %vlen %mout
+If $f29_v1
+  Call 19(2, ERR_OPT.off, ERR_OPT.len)
+  SysExit 2
 End
 
 $f29_c0 = ConstI64 0

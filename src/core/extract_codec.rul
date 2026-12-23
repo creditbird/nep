@@ -1690,14 +1690,21 @@ End
 Func nep_codec::check_ipv4_ssrf
 local %ip = 0
 $f28_ip32 = BitAnd %ip 4294967295
+# 169.254.0.0/16 link-local & AWS/GCP/Azure IMDS
 $f28_hi16 = ShrU $f28_ip32 16
 $f28_is_ll = CmpEq $f28_hi16 43518
 If $f28_is_ll
   Return -2
 End
+# 0.0.0.0/8 unspecified
 $f28_hi8 = ShrU $f28_ip32 24
 $f28_is_z = CmpEq $f28_hi8 0
 If $f28_is_z
+  Return -2
+End
+# 100.100.100.200 (Alibaba Cloud IMDS)
+$f28_ali = CmpEq $f28_ip32 1684301000
+If $f28_ali
   Return -2
 End
 Return 0
@@ -1708,15 +1715,20 @@ Func nep_codec::check_ipv6_ssrf
 local %off = 0
 local %alen = 1
 local %i = 2
-local %or09 = 3
+local %or07 = 3
 local %b0 = 4
 local %b1 = 5
-local %b10 = 6
-local %b11 = 7
-local %b12 = 8
-local %b13 = 9
-local %b14 = 10
-local %b15 = 11
+local %b2 = 6
+local %b3 = 7
+local %b8 = 8
+local %b9 = 9
+local %b10 = 10
+local %b11 = 11
+local %b12 = 12
+local %b13 = 13
+local %b14 = 14
+local %b15 = 15
+local %or411 = 16
 
 %alen = RegionLen 0
 $f29_neg = CmpLt %off 0
@@ -1732,6 +1744,12 @@ $f29_u0 = RegionLoad u8x1 0 %off
 $f29_p1 = Add %off 1
 $f29_u1 = RegionLoad u8x1 0 $f29_p1
 %b1 = Cast $f29_u1
+$f29_p2 = Add %off 2
+$f29_u2 = RegionLoad u8x1 0 $f29_p2
+%b2 = Cast $f29_u2
+$f29_p3 = Add %off 3
+$f29_u3 = RegionLoad u8x1 0 $f29_p3
+%b3 = Cast $f29_u3
 
 # Block fe80::/10 link-local
 $f29_isfe = CmpEq %b0 254
@@ -1742,75 +1760,165 @@ If $f29_ll
   Return -2
 End
 
-# Check bytes [0..10) all zero
-%or09 = 0
+# Block fd00:ec2::/32 (AWS EC2 IPv6 IMDS fd00:ec2::254)
+$f29_ec0 = CmpEq %b0 253
+$f29_ec1 = CmpEq %b1 0
+$f29_ec2 = CmpEq %b2 14
+$f29_ec3 = CmpEq %b3 194
+$f29_eca = MaskAnd $f29_ec0 $f29_ec1
+$f29_ecb = MaskAnd $f29_ec2 $f29_ec3
+$f29_ec = MaskAnd $f29_eca $f29_ecb
+If $f29_ec
+  Return -2
+End
+
+# Preload tail bytes [8..16)
+$f29_p8 = Add %off 8
+$f29_p9 = Add %off 9
+$f29_p10 = Add %off 10
+$f29_p11 = Add %off 11
+$f29_p12 = Add %off 12
+$f29_p13 = Add %off 13
+$f29_p14 = Add %off 14
+$f29_p15 = Add %off 15
+$f29_u8 = RegionLoad u8x1 0 $f29_p8
+$f29_u9 = RegionLoad u8x1 0 $f29_p9
+$f29_u10 = RegionLoad u8x1 0 $f29_p10
+$f29_u11 = RegionLoad u8x1 0 $f29_p11
+$f29_u12 = RegionLoad u8x1 0 $f29_p12
+$f29_u13 = RegionLoad u8x1 0 $f29_p13
+$f29_u14 = RegionLoad u8x1 0 $f29_p14
+$f29_u15 = RegionLoad u8x1 0 $f29_p15
+%b8 = Cast $f29_u8
+%b9 = Cast $f29_u9
+%b10 = Cast $f29_u10
+%b11 = Cast $f29_u11
+%b12 = Cast $f29_u12
+%b13 = Cast $f29_u13
+%b14 = Cast $f29_u14
+%b15 = Cast $f29_u15
+
+# NAT64 64:ff9b::/96 (RFC 6052) and 64:ff9b:1::/48 (RFC 8215) -> check embedded IPv4 in [12..16)
+$f29_n0 = CmpEq %b0 0
+$f29_n1 = CmpEq %b1 100
+$f29_n2 = CmpEq %b2 255
+$f29_n3 = CmpEq %b3 155
+$f29_na = MaskAnd $f29_n0 $f29_n1
+$f29_nb = MaskAnd $f29_n2 $f29_n3
+$f29_is_n64 = MaskAnd $f29_na $f29_nb
+If $f29_is_n64
+  %or411 = 0
+  %i = 4
+  Block
+    Loop proof=1
+      $f29_nlt = CmpLt %i 12
+      $f29_ndn = MaskNot $f29_nlt
+      BrIf $f29_ndn 1
+      $f29_npi = Add %off %i
+      $f29_nui = RegionLoad u8x1 0 $f29_npi
+      $f29_nvi = Cast $f29_nui
+      %or411 = BitOr %or411 $f29_nvi
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $f29_n64_wk = CmpEq %or411 0
+  $f29_p4 = Add %off 4
+  $f29_p5 = Add %off 5
+  $f29_u4 = RegionLoad u8x1 0 $f29_p4
+  $f29_u5 = RegionLoad u8x1 0 $f29_p5
+  $f29_v4 = Cast $f29_u4
+  $f29_v5 = Cast $f29_u5
+  $f29_l4 = CmpEq $f29_v4 0
+  $f29_l5 = CmpEq $f29_v5 1
+  $f29_n64_loc = MaskAnd $f29_l4 $f29_l5
+  $f29_n64_any = MaskOr $f29_n64_wk $f29_n64_loc
+  If $f29_n64_any
+    $f29_ns24 = Shl %b12 24
+    $f29_ns16 = Shl %b13 16
+    $f29_ns8 = Shl %b14 8
+    $f29_no0 = BitOr $f29_ns24 $f29_ns16
+    $f29_no1 = BitOr $f29_ns8 %b15
+    $f29_nip4 = BitOr $f29_no0 $f29_no1
+    $f29_nrc = Call nep_codec::check_ipv4_ssrf($f29_nip4)
+    Return $f29_nrc
+  End
+End
+
+# Check bytes [0..8) all zero
+%or07 = 0
 %i = 0
 Block
   Loop proof=1
-    $f29_lt = CmpLt %i 10
+    $f29_lt = CmpLt %i 8
     $f29_dn = MaskNot $f29_lt
     BrIf $f29_dn 1
     $f29_pi = Add %off %i
     $f29_ui = RegionLoad u8x1 0 $f29_pi
     $f29_vi = Cast $f29_ui
-    %or09 = BitOr %or09 $f29_vi
+    %or07 = BitOr %or07 $f29_vi
     %i = Add %i 1
     Br 0
   End
 End
 
-$f29_z09 = CmpEq %or09 0
-If $f29_z09
-  $f29_p10 = Add %off 10
-  $f29_p11 = Add %off 11
-  $f29_p12 = Add %off 12
-  $f29_p13 = Add %off 13
-  $f29_p14 = Add %off 14
-  $f29_p15 = Add %off 15
-  $f29_u10 = RegionLoad u8x1 0 $f29_p10
-  $f29_u11 = RegionLoad u8x1 0 $f29_p11
-  $f29_u12 = RegionLoad u8x1 0 $f29_p12
-  $f29_u13 = RegionLoad u8x1 0 $f29_p13
-  $f29_u14 = RegionLoad u8x1 0 $f29_p14
-  $f29_u15 = RegionLoad u8x1 0 $f29_p15
-  %b10 = Cast $f29_u10
-  %b11 = Cast $f29_u11
-  %b12 = Cast $f29_u12
-  %b13 = Cast $f29_u13
-  %b14 = Cast $f29_u14
-  %b15 = Cast $f29_u15
-
-  # IPv4-mapped ::ffff:0:0/96 -> delegate last 4B to check_ipv4_ssrf
-  $f29_f10 = CmpEq %b10 255
-  $f29_f11 = CmpEq %b11 255
-  $f29_mapped = MaskAnd $f29_f10 $f29_f11
-  If $f29_mapped
-    $f29_s24 = Shl %b12 24
-    $f29_s16 = Shl %b13 16
-    $f29_s8 = Shl %b14 8
-    $f29_o0 = BitOr $f29_s24 $f29_s16
-    $f29_o1 = BitOr $f29_s8 %b15
-    $f29_ip4 = BitOr $f29_o0 $f29_o1
-    $f29_rc = Call nep_codec::check_ipv4_ssrf($f29_ip4)
-    Return $f29_rc
+$f29_z07 = CmpEq %or07 0
+If $f29_z07
+  # RFC 2765 IPv4-translated ::ffff:0:0:0/96 -> delegate last 4B to check_ipv4_ssrf
+  $f29_t8 = CmpEq %b8 255
+  $f29_t9 = CmpEq %b9 255
+  $f29_t10 = CmpEq %b10 0
+  $f29_t11 = CmpEq %b11 0
+  $f29_ta = MaskAnd $f29_t8 $f29_t9
+  $f29_tb = MaskAnd $f29_t10 $f29_t11
+  $f29_trans = MaskAnd $f29_ta $f29_tb
+  If $f29_trans
+    $f29_ts24 = Shl %b12 24
+    $f29_ts16 = Shl %b13 16
+    $f29_ts8 = Shl %b14 8
+    $f29_to0 = BitOr $f29_ts24 $f29_ts16
+    $f29_to1 = BitOr $f29_ts8 %b15
+    $f29_tip4 = BitOr $f29_to0 $f29_to1
+    $f29_trc = Call nep_codec::check_ipv4_ssrf($f29_tip4)
+    Return $f29_trc
   End
 
-  # ::/96 (includes :: all-zero and IPv4-compatible) -> allow ONLY ::1 loopback
-  $f29_z10 = CmpEq %b10 0
-  $f29_z11 = CmpEq %b11 0
-  $f29_z96 = MaskAnd $f29_z10 $f29_z11
-  If $f29_z96
-    $f29_z12 = CmpEq %b12 0
-    $f29_z13 = CmpEq %b13 0
-    $f29_z14 = CmpEq %b14 0
-    $f29_is1 = CmpEq %b15 1
-    $f29_a0 = MaskAnd $f29_z12 $f29_z13
-    $f29_a1 = MaskAnd $f29_z14 $f29_is1
-    $f29_lo1 = MaskAnd $f29_a0 $f29_a1
-    If $f29_lo1
-      Return 0
+  $f29_z8 = CmpEq %b8 0
+  $f29_z9 = CmpEq %b9 0
+  $f29_z09 = MaskAnd $f29_z8 $f29_z9
+  If $f29_z09
+    # IPv4-mapped ::ffff:0:0/96 -> delegate last 4B to check_ipv4_ssrf
+    $f29_f10 = CmpEq %b10 255
+    $f29_f11 = CmpEq %b11 255
+    $f29_mapped = MaskAnd $f29_f10 $f29_f11
+    If $f29_mapped
+      $f29_s24 = Shl %b12 24
+      $f29_s16 = Shl %b13 16
+      $f29_s8 = Shl %b14 8
+      $f29_o0 = BitOr $f29_s24 $f29_s16
+      $f29_o1 = BitOr $f29_s8 %b15
+      $f29_ip4 = BitOr $f29_o0 $f29_o1
+      $f29_rc = Call nep_codec::check_ipv4_ssrf($f29_ip4)
+      Return $f29_rc
     End
-    Return -2
+
+    # ::/96 (includes :: all-zero and IPv4-compatible) -> allow ONLY ::1 loopback
+    $f29_z10 = CmpEq %b10 0
+    $f29_z11 = CmpEq %b11 0
+    $f29_z96 = MaskAnd $f29_z10 $f29_z11
+    If $f29_z96
+      $f29_z12 = CmpEq %b12 0
+      $f29_z13 = CmpEq %b13 0
+      $f29_z14 = CmpEq %b14 0
+      $f29_is1 = CmpEq %b15 1
+      $f29_a0 = MaskAnd $f29_z12 $f29_z13
+      $f29_a1 = MaskAnd $f29_z14 $f29_is1
+      $f29_lo1 = MaskAnd $f29_a0 $f29_a1
+      If $f29_lo1
+        Return 0
+      End
+      Return -2
+    End
   End
 End
 

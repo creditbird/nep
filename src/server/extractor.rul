@@ -1560,6 +1560,8 @@ local %cto_ms = 27
 local %rto_ms = 28
 local %tv_arg = 29
 local %wchunk = 30
+local %eof_mode = 31
+local %eof_boff = 32
 
 %url_len = Call 36(%url_off)
 $f58_ul0 = CmpLt %url_len 8
@@ -2047,7 +2049,13 @@ If $f58_kuse
         Br 0
       End
     End
-    _ = Call httpc::req_add_header(0, HDR_GOOG_KEY.len, 256, %key_len)
+    $f58_ah1 = Call httpc::req_add_header(0, HDR_GOOG_KEY.len, 256, %key_len)
+    $f58_ah1b = CmpLt $f58_ah1 0
+    If $f58_ah1b
+      _ = Call 50(4096)
+      _ = FfiCall i64x1 a=8 b=%fd c=none d=none
+      Return -27
+    End
   Else
     %i = 0
     Block
@@ -2093,7 +2101,13 @@ If $f58_kuse
       End
     End
     $f58_bvlen = Add HDR_BEARER.len %key_len
-    _ = Call httpc::req_add_header(0, HDR_AUTH_NAME.len, 256, $f58_bvlen)
+    $f58_ah2 = Call httpc::req_add_header(0, HDR_AUTH_NAME.len, 256, $f58_bvlen)
+    $f58_ah2b = CmpLt $f58_ah2 0
+    If $f58_ah2b
+      _ = Call 50(4096)
+      _ = FfiCall i64x1 a=8 b=%fd c=none d=none
+      Return -27
+    End
   End
 End
 
@@ -2120,6 +2134,8 @@ $f58_rtons = Mul %rto_ms 1000000
 
 _ = Call httpc::resp_reset()
 %rx_len = 0
+%eof_mode = 0
+%eof_boff = 0
 
 $f58_plain_http = CmpEq %scheme 1
 If $f58_plain_http
@@ -2202,21 +2218,60 @@ If $f58_plain_http
       $f58_rgt = CmpGt $f58_rn 0
       If $f58_rgt
         %rx_len = Add %rx_len $f58_rn
-        $f58_pstat = Call httpc::resp_parse(%rx_len, 0)
-        $f58_pdone = CmpGt $f58_pstat 0
-        If $f58_pdone
-          %rc = 0
-          Br 3
-        End
-        $f58_perr = CmpLt $f58_pstat 0
-        If $f58_perr
-          %rc = -39
-          Br 3
+        $f58_em0 = CmpEq %eof_mode 0
+        If $f58_em0
+          $f58_pstat = Call httpc::resp_parse(%rx_len, 0)
+          $f58_pdone = CmpGt $f58_pstat 0
+          If $f58_pdone
+            %rc = 0
+            Br 4
+          End
+          $f58_perr = CmpLt $f58_pstat 0
+          If $f58_perr
+            $f58_is11 = CmpEq $f58_pstat -11
+            $f58_mcl = RegionLoad i64x1 5 14
+            $f58_mch = RegionLoad i64x1 5 15
+            $f58_mka = RegionLoad i64x1 5 11
+            $f58_mst = RegionLoad i64x1 5 9
+            $f58_mco = RegionLoad i64x1 5 16
+            $f58_ec0 = CmpEq $f58_mcl -1
+            $f58_ec1 = CmpEq $f58_mch 0
+            $f58_ec2 = CmpEq $f58_mka 0
+            $f58_ec3 = CmpLt $f58_mst 200
+            $f58_ec3ok = MaskNot $f58_ec3
+            $f58_ec4 = CmpGt $f58_mco 0
+            $f58_ec5 = CmpGt $f58_mco %rx_len
+            $f58_ec5ok = MaskNot $f58_ec5
+            $f58_efa0 = MaskAnd $f58_is11 $f58_ec0
+            $f58_efa1 = MaskAnd $f58_ec1 $f58_ec2
+            $f58_efa2 = MaskAnd $f58_ec3ok $f58_ec4
+            $f58_efa3 = MaskAnd $f58_efa0 $f58_efa1
+            $f58_efa4 = MaskAnd $f58_efa2 $f58_ec5ok
+            $f58_eok = MaskAnd $f58_efa3 $f58_efa4
+            If $f58_eok
+              %eof_mode = 1
+              %eof_boff = $f58_mco
+            Else
+              %rc = -39
+              Br 5
+            End
+          End
         End
       Else
         $f58_reof = CmpEq $f58_rn 0
         If $f58_reof
-          %rc = 0
+          $f58_em1 = CmpEq %eof_mode 1
+          If $f58_em1
+            %rc = 0
+          Else
+            $f58_peof = Call httpc::resp_parse(%rx_len, 0)
+            $f58_peok = CmpGt $f58_peof 0
+            If $f58_peok
+              %rc = 0
+            Else
+              %rc = -39
+            End
+          End
           Br 3
         End
         %err = Call 47()
@@ -2459,21 +2514,60 @@ Else
             End
           End
           %rx_len = $f58_need2
-          $f58_ps2 = Call httpc::resp_parse(%rx_len, 0)
-          $f58_pd2 = CmpGt $f58_ps2 0
-          If $f58_pd2
-            %rc = 0
-            Br 3
-          End
-          $f58_pe2 = CmpLt $f58_ps2 0
-          If $f58_pe2
-            %rc = -39
-            Br 3
+          $f58_tem0 = CmpEq %eof_mode 0
+          If $f58_tem0
+            $f58_ps2 = Call httpc::resp_parse(%rx_len, 0)
+            $f58_pd2 = CmpGt $f58_ps2 0
+            If $f58_pd2
+              %rc = 0
+              Br 4
+            End
+            $f58_pe2 = CmpLt $f58_ps2 0
+            If $f58_pe2
+              $f58_tis11 = CmpEq $f58_ps2 -11
+              $f58_tmcl = RegionLoad i64x1 5 14
+              $f58_tmch = RegionLoad i64x1 5 15
+              $f58_tmka = RegionLoad i64x1 5 11
+              $f58_tmst = RegionLoad i64x1 5 9
+              $f58_tmco = RegionLoad i64x1 5 16
+              $f58_tec0 = CmpEq $f58_tmcl -1
+              $f58_tec1 = CmpEq $f58_tmch 0
+              $f58_tec2 = CmpEq $f58_tmka 0
+              $f58_tec3 = CmpLt $f58_tmst 200
+              $f58_tec3ok = MaskNot $f58_tec3
+              $f58_tec4 = CmpGt $f58_tmco 0
+              $f58_tec5 = CmpGt $f58_tmco %rx_len
+              $f58_tec5ok = MaskNot $f58_tec5
+              $f58_tea0 = MaskAnd $f58_tis11 $f58_tec0
+              $f58_tea1 = MaskAnd $f58_tec1 $f58_tec2
+              $f58_tea2 = MaskAnd $f58_tec3ok $f58_tec4
+              $f58_tea3 = MaskAnd $f58_tea0 $f58_tea1
+              $f58_tea4 = MaskAnd $f58_tea2 $f58_tec5ok
+              $f58_tefok = MaskAnd $f58_tea3 $f58_tea4
+              If $f58_tefok
+                %eof_mode = 1
+                %eof_boff = $f58_tmco
+              Else
+                %rc = -39
+                Br 5
+              End
+            End
           End
         Else
           $f58_teof = CmpEq $f58_tr -1
           If $f58_teof
-            %rc = 0
+            $f58_tem1 = CmpEq %eof_mode 1
+            If $f58_tem1
+              %rc = 0
+            Else
+              $f58_teofp = Call httpc::resp_parse(%rx_len, 0)
+              $f58_teok = CmpGt $f58_teofp 0
+              If $f58_teok
+                %rc = 0
+              Else
+                %rc = -39
+              End
+            End
             Br 3
           End
           $f58_terr = CmpLt $f58_tr -1
@@ -2512,7 +2606,18 @@ Else
           Else
             $f58_rreof = CmpEq $f58_rrn 0
             If $f58_rreof
-              %rc = 0
+              $f58_rem1 = CmpEq %eof_mode 1
+              If $f58_rem1
+                %rc = 0
+              Else
+                $f58_reofp = Call httpc::resp_parse(%rx_len, 0)
+                $f58_reok = CmpGt $f58_reofp 0
+                If $f58_reok
+                  %rc = 0
+                Else
+                  %rc = -39
+                End
+              End
               Br 4
             End
             %err = Call 47()
@@ -2541,6 +2646,39 @@ Else
   If $f58_tfail
     Return %rc
   End
+End
+
+# Finalize close-delimited (RFC 9112 s6.3) body into httpc.body if eof_mode == 1
+$f58_fin_em = CmpEq %eof_mode 1
+If $f58_fin_em
+  $f58_eblen = Sub %rx_len %eof_boff
+  $f58_ebneg = CmpLt $f58_eblen 0
+  $f58_ebbig = CmpGt $f58_eblen MAX_HTTP_RESP
+  $f58_ebbad = MaskOr $f58_ebneg $f58_ebbig
+  If $f58_ebbad
+    Return -41
+  End
+  $f58_bcur = RegionLen 3
+  $f58_bsm = CmpLt $f58_bcur $f58_eblen
+  If $f58_bsm
+    $f58_bgr = Sub $f58_eblen $f58_bcur
+    RegionGrow 3 $f58_bgr
+  End
+  %i = 0
+  Block
+    Loop
+      $f58_eblt = CmpLt %i $f58_eblen
+      $f58_ebdn = MaskNot $f58_eblt
+      BrIf $f58_ebdn 1
+      $f58_ebsp = Add %eof_boff %i
+      $f58_ebb = RegionLoad u8x1 2 $f58_ebsp
+      RegionStore u8x1 3 %i $f58_ebb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  RegionStore i64x1 5 10 $f58_eblen
+  RegionStore i64x1 5 8 6
 End
 
 # Verify HTTP 2xx status and copy response body to json.src[0..resp_len)
