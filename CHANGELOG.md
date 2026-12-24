@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The server's write-ahead log is bounded: when a long-running reader blocks checkpoints and the WAL passes 512 MiB, write operations are rejected with `503` until it can be checkpointed again, instead of filling the disk (#51). CLI commands are not affected.
+
 ## [0.2.2] - 2026-12-24
 
 ### Added

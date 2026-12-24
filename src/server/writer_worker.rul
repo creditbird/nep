@@ -1,5 +1,11 @@
 # NEP Wave 3: Multi-Tenant Single-Writer SQLite Worker Task & Bounded MPMC Channel IPC
-# Capability: cap TASK|NET|FFI|DIVERGE (2 exported regions: srv.writer_pkt, srv.resp_pkt; 0 new regions)
+# Capability: cap TASK|NET|FFI|FS_READ|STDIO|DIVERGE
+# (4 exported regions: srv.writer_pkt, srv.resp_pkt, srv.wal_buf, srv.wal_state)
+#
+# WAL size limit (#51): SQLite's auto-checkpoint cannot restart the WAL while a long-lived
+# reader holds an old snapshot, so the file grows without bound. Before a write operation the
+# writer checks its size; above WAL_HARD_BYTES it runs a TRUNCATE checkpoint and, while that
+# fails, rejects write operations with 503.
 #
 # Architecture:
 #   - One dedicated OS thread spawned via TaskSpawn owns the writer tenant_pool
@@ -31,7 +37,7 @@
 #   [32..40) out_len (i64 LE)
 #   [40..)   binary payload copied from nep.bt_buf[524312..524312+out_len)
 
-cap TASK|NET|FFI|DIVERGE
+cap TASK|NET|FFI|FS_READ|STDIO|DIVERGE
 default fg=1 pol=simd
 
 const WRITER_PKT_CAP = 524288
@@ -52,6 +58,19 @@ const TP_OFF_IN_TID = 13312
 const CHAN_REQ = 0
 const CHAN_RESP = 1
 const CHAN_EXT_WRITER_ACK = 2
+
+const WAL_HARD_BYTES = 536870912
+# How long the TRUNCATE checkpoint waits for short reads to finish
+const WAL_BUSY_MS = 100
+
+# srv.wal_buf: [8..)=database path (NUL) or "<path>-wal", [4200..)=constant strings
+const WAL_BUF_CAP = 8192
+const WAL_PATH_OFF = 8
+const WAL_PATH_MAX = 4000
+const WAL_STR_OFF = 4200
+# srv.wal_state (i64): [1]=refusing, [2..10)=stat, [12]=checkpoint out
+const WAL_STATE_CAP = 16
+const CKPT_TRUNCATE = 3
 const EFD_FLAGS = 526336
 
 const OP_INIT_POOL = 1
@@ -71,6 +90,8 @@ chan 2 cap=256 kind=i64
 # 2 exported regions owned by this module (0 new regions)
 export region srv.writer_pkt 0
 export region srv.resp_pkt 1
+export region srv.wal_buf 14
+export region srv.wal_state 15
 
 # Imported regions (bitemporal.rul + tenant_pool.rul exact frozen ABI, all Plain lo=0)
 import region nep.bt_buf 2
@@ -85,6 +106,18 @@ import region time_iso.out 10
 import region time_iso.meta 11
 import region nep.tp_meta 12
 import region nep.tp_buf 13
+
+ffi 0 lib="libsqlite3.so.0" sym="sqlite3_db_filename" params=i64,ptr_nul ret=i64 worker_safe=true
+ffi 1 lib="libc.so.6" sym="strlen" params=i64 ret=i64 worker_safe=true
+ffi 2 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
+ffi 3 lib="libsqlite3.so.0" sym="sqlite3_wal_checkpoint_v2" params=i64,i64,i64,ptr_mut,i64 ret=i64 worker_safe=true
+ffi 4 lib="libsqlite3.so.0" sym="sqlite3_busy_timeout" params=i64,i64 ret=i64 worker_safe=true
+
+data seg 0 {
+  S_MAIN = "main"
+  S_WAL = "-wal"
+  S_REFUSE = "nepd: WAL exceeds 512 MiB and cannot be checkpointed (a reader is holding it); rejecting writes\n"
+}
 
 # Imported functions from bitemporal.rul (0..5) and tenant_pool.rul (6..10)
 import func nep_bitemp::init 0
@@ -124,6 +157,8 @@ proof auto rule=region_decl target=10 lo=0 hi=64 witness=u8:plain
 proof auto rule=region_decl target=11 lo=0 hi=16 witness=i64:plain
 proof auto rule=region_decl target=12 lo=0 hi=4096 witness=i64:plain
 proof auto rule=region_decl target=13 lo=0 hi=16384 witness=u8:plain
+proof auto rule=region_decl target=14 lo=0 hi=WAL_BUF_CAP witness=u8:plain
+proof auto rule=region_decl target=15 lo=0 hi=WAL_STATE_CAP witness=i64:plain
 
 # Imported function signatures (0..10)
 proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -152,6 +187,8 @@ proof auto rule=func_sig target=20 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=21 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=22 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=32 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=33 lo=3 hi=i64,i64,i64 witness=i64
 
 # Exported function signatures (23..30)
 proof auto rule=func_sig target=writer_worker::init lo=0 hi=0 witness=i64
@@ -186,10 +223,12 @@ func_region_effect func=16 slot=1 pre=owned post=owned
 func_region_effect func=17 slot=2 pre=owned post=owned
 func_region_effect func=18 slots=0,2 pre=owned post=owned
 func_region_effect func=19 slots=1,2 pre=owned post=owned
-func_region_effect func=20 slots=0,2..=7,12,13 pre=owned post=owned
+func_region_effect func=20 slots=0,2..=7,12..=15 pre=owned post=owned
 func_region_effect func=21 slot=2 pre=owned post=owned
-func_region_effect func=22 slots=0..=13 pre=owned post=owned
+func_region_effect func=22 slots=0..=15 pre=owned post=owned
 func_region_effect func=31 slot=2 pre=owned post=owned
+func_region_effect func=32 slots=3,14,15 pre=owned post=owned
+func_region_effect func=33 slot=14 pre=owned post=owned
 
 # Exported function region effects (exact frozen ABI)
 func_region_effect func=writer_worker::init slots=0,1 pre=owned post=owned
@@ -455,8 +494,12 @@ Block
   End
 End
 
-$f20_rc = Call tenant_pool::select_writer(%tlen)
-End $f20_rc
+%i = Call tenant_pool::select_writer(%tlen)
+$f20_sel = CmpEq %i 0
+If $f20_sel
+  %i = Call 32()
+End
+End %i
 
 # Func 21: send_ext_ack_from_bt(req_id) -> 0
 # If req_id != 0, reads status & err_code from nep.bt_buf[BT_OUT_OFF..] and sends
@@ -507,6 +550,8 @@ local %running = 11
 Call nep_bitemp::init()
 Call tenant_pool::init(1, 16)
 RegionNew u8x1 1 RESP_PKT_CAP
+RegionNew u8x1 14 WAL_BUF_CAP
+RegionNew i64x1 15 WAL_STATE_CAP
 %running = 1
 
 Block
@@ -651,6 +696,10 @@ Block
         $f22_s2bad = CmpLt %rc 0
         If $f22_s2bad
           %status = 500
+          $f22_s2_503 = CmpEq %rc -503
+          If $f22_s2_503
+            %status = 503
+          End
           $f22_s2_400 = CmpEq %rc -400
           If $f22_s2_400
             %status = 400
@@ -683,6 +732,10 @@ Block
           $f22_s3bad = CmpLt %rc 0
           If $f22_s3bad
             %status = 500
+            $f22_s3_503 = CmpEq %rc -503
+            If $f22_s3_503
+              %status = 503
+            End
             $f22_s3_400 = CmpEq %rc -400
             If $f22_s3_400
               %status = 400
@@ -715,6 +768,10 @@ Block
             $f22_s4bad = CmpLt %rc 0
             If $f22_s4bad
               %status = 500
+              $f22_s4_503 = CmpEq %rc -503
+              If $f22_s4_503
+                %status = 503
+              End
               $f22_s4_400 = CmpEq %rc -400
               If $f22_s4_400
                 %status = 400
@@ -769,6 +826,10 @@ Block
                   $f22_s7bad = CmpLt %rc 0
                   If $f22_s7bad
                     %status = 500
+                    $f22_s7_503 = CmpEq %rc -503
+                    If $f22_s7_503
+                      %status = 503
+                    End
                     $f22_s7_400 = CmpEq %rc -400
                     If $f22_s7_400
                       %status = 400
@@ -796,6 +857,10 @@ Block
                     $f22_s8bad = CmpLt %rc 0
                     If $f22_s8bad
                       %status = 500
+                      $f22_s8_503 = CmpEq %rc -503
+                      If $f22_s8_503
+                        %status = 503
+                      End
                       $f22_s8_400 = CmpEq %rc -400
                       If $f22_s8_400
                         %status = 400
@@ -1111,3 +1176,117 @@ End
 End 0
 
 output $fn_recv_ack
+
+# Func 32: wal_guard() -> 0 | -503 (enforces WAL_HARD_BYTES on the selected tenant)
+Func 32
+local %db = 0
+local %n = 1
+local %rc = 2
+local %size = 3
+
+%db = RegionLoad i64x1 3 0
+$f32_nodb = CmpEq %db 0
+If $f32_nodb
+  Return 0
+End
+
+Call 33(WAL_STR_OFF, S_MAIN.off, S_MAIN.len)
+RegionLease u8x1 14
+$f32_moff = ConstI64 WAL_STR_OFF
+$f32_mlen = ConstI64 5
+$f32_main = FfiBuf i64x1 a=14 b=ptr_nul c=$f32_moff d=$f32_mlen
+$f32_fn = FfiCall i64x1 a=0 b=%db c=$f32_main d=none
+RegionEndLease u8x1 14
+$f32_nofn = CmpEq $f32_fn 0
+If $f32_nofn
+  Return 0
+End
+%n = FfiCall i64x1 a=1 b=$f32_fn c=none d=none
+$f32_lo = CmpLt %n 1
+$f32_hi = CmpGt %n WAL_PATH_MAX
+$f32_bad = MaskOr $f32_lo $f32_hi
+If $f32_bad
+  Return 0
+End
+$f32_doff = ConstI64 WAL_PATH_OFF
+$f32_dlen = LocalGet 1
+$f32_dst = FfiBuf i64x1 a=14 b=ptr_mut c=$f32_doff d=$f32_dlen
+FfiCall i64x1 a=2 b=$f32_dst c=$f32_fn d=%n
+$f32_wal = Add WAL_PATH_OFF %n
+Call 33($f32_wal, S_WAL.off, S_WAL.len)
+
+$f32_wlen = Add %n 4
+$f32_poff = ConstI64 WAL_PATH_OFF
+$f32_flg = ConstI64 0
+$f32_soff = ConstI64 2
+$f32_atcwd = ConstI64 -100
+CallArg i64x1 a=$f32_poff b=$f32_wlen c=$f32_flg
+%rc = SysStat i64x1 a=$f32_atcwd b=14 c=15 d=$f32_soff
+%size = 0
+$f32_have = CmpEq %rc 0
+If $f32_have
+  %size = RegionLoad i64x1 15 2
+End
+
+$f32_over = CmpGt %size WAL_HARD_BYTES
+If $f32_over
+  $f32_t0 = ConstI64 WAL_BUSY_MS
+  FfiCall i64x1 a=4 b=%db c=$f32_t0 d=none
+  RegionStore i64x1 15 12 0
+  $f32_coff = ConstI64 12
+  $f32_clen = ConstI64 1
+  $f32_nlog = FfiBuf i64x1 a=15 b=ptr_mut c=$f32_coff d=$f32_clen
+  $f32_zdb = ConstI64 0
+  $f32_mode = ConstI64 CKPT_TRUNCATE
+  $f32_nck = ConstI64 0
+  $f32_h = LocalGet 0
+  CallArg i64x1 proof=1 a=$f32_nlog b=$f32_nck c=none
+  %rc = FfiCall i64x1 a=3 b=$f32_h c=$f32_zdb d=$f32_mode
+  # Same value open_db sets
+  $f32_t1 = ConstI64 5000
+  FfiCall i64x1 a=4 b=%db c=$f32_t1 d=none
+  $f32_ok = CmpEq %rc 0
+  $f32_stuck = MaskNot $f32_ok
+  If $f32_stuck
+    $f32_was = RegionLoad i64x1 15 1
+    $f32_first = CmpEq $f32_was 0
+    If $f32_first
+      Call 33(WAL_STR_OFF, S_REFUSE.off, S_REFUSE.len)
+      RegionLease u8x1 14
+      $f32_err = ConstI64 2
+      $f32_eoff = ConstI64 WAL_STR_OFF
+      $f32_elen = ConstI64 S_REFUSE.len
+      SysWrite i64x1 a=$f32_err b=14 c=$f32_eoff d=$f32_elen
+      RegionEndLease u8x1 14
+      RegionStore i64x1 15 1 1
+    End
+    Return -503
+  End
+End
+RegionStore i64x1 15 1 0
+End 0
+
+# Func 33: wal_put(dst_off, src_off, len) -> 0 (constant string + NUL into srv.wal_buf)
+Func 33
+local %dst = 0
+local %src = 1
+local %len = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $f33_lt = CmpLt %i %len
+    $f33_dn = MaskNot $f33_lt
+    BrIf $f33_dn 1
+    $f33_sp = Add %src %i
+    $f33_b = ConstDataLoad u8x1 0 $f33_sp
+    $f33_dp = Add %dst %i
+    RegionStore u8x1 14 $f33_dp $f33_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f33_end = Add %dst %len
+$f33_nul = Cast u8x1 0
+RegionStore u8x1 14 $f33_end $f33_nul
+End 0

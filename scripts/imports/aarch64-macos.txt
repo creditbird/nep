@@ -70,12 +70,14 @@ libsqlite3 _sqlite3_column_double
 libsqlite3 _sqlite3_column_int64
 libsqlite3 _sqlite3_column_text
 libsqlite3 _sqlite3_column_type
+libsqlite3 _sqlite3_db_filename
 libsqlite3 _sqlite3_exec
 libsqlite3 _sqlite3_finalize
 libsqlite3 _sqlite3_open_v2
 libsqlite3 _sqlite3_prepare_v2
 libsqlite3 _sqlite3_reset
 libsqlite3 _sqlite3_step
+libsqlite3 _sqlite3_wal_checkpoint_v2
 libssl _SSL_CTX_free
 libssl _SSL_CTX_load_verify_locations
 libssl _SSL_CTX_new
