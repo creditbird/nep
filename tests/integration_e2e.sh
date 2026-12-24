@@ -4295,6 +4295,118 @@ _, twin_dry = import_report(cross, "--db", dry_db, "--entity", "ent", "--dry-run
 assert twin_dry["counts"]["memories"]["imported"] == 2 and not os.path.exists(dry_db), twin_dry
 print("    PASS: #27 superseded twin never hides the current record (both orders, re-import, repair, --entity, later close)")
 
+# 6e. #39 re-importing an agentmemory export never closes a current record or a session's memory
+M1_OPEN = {"id": "m1", "content": "okapi rule", "concepts": ["ent"],
+           "createdAt": "2026-01-05T08:30:00Z", "updatedAt": "2026-01-05T08:30:00Z", "isLatest": True}
+M1_CLOSED = {"id": "m1", "content": "okapi rule", "concepts": ["ent"],
+             "createdAt": "2026-01-05T08:30:00Z", "updatedAt": "2026-01-09T12:00:00Z", "isLatest": False}
+M2_OPEN = {"id": "m2", "content": "okapi rule", "concepts": ["ent"],
+           "createdAt": "2026-01-09T12:00:00Z", "updatedAt": "2026-01-09T12:00:00Z", "isLatest": True}
+
+# Case 1a: one file, both record orders, plus --dry-run parity and idempotent re-import
+for name, pair in (("new_first", (M2_OPEN, M1_CLOSED)), ("old_first", (M1_CLOSED, M2_OPEN))):
+    doc = mem_file("c39_one_%s.json" % name, *pair)
+    db = os.path.join(w5, "c39_one_%s.db" % name)
+    _, dry1 = import_report(doc, "--db", db, "--dry-run")
+    assert not os.path.exists(db), (name, dry1)
+    _, imp1 = import_report(doc, "--db", db)
+    assert dry1["counts"] == imp1["counts"] and dry1["skipped_records"] == imp1["skipped_records"], (name, dry1, imp1)
+    assert imp1["counts"]["memories"]["imported"] == 2 and imp1["counts"]["memories"]["updated"] == 0, (name, imp1)
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, rows(db))
+    _, dry2 = import_report(doc, "--db", db, "--dry-run")
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, rows(db))
+    _, imp2 = import_report(doc, "--db", db)
+    assert dry2["counts"] == imp2["counts"] and dry2["skipped_records"] == imp2["skipped_records"], (name, dry2, imp2)
+    assert imp2["counts"]["memories"]["duplicate"] == 2 and imp2["counts"]["memories"]["imported"] == 0 and imp2["counts"]["memories"]["updated"] == 0, (name, imp2)
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, rows(db))
+
+# Case 1b: across two imports, both record orders in export 2, plus --dry-run parity and 3rd import
+doc_c1_first = mem_file("c39_two_first.json", M1_OPEN)
+for name, pair in (("new_first", (M2_OPEN, M1_CLOSED)), ("old_first", (M1_CLOSED, M2_OPEN))):
+    doc_c1_second = mem_file("c39_two_second_%s.json" % name, *pair)
+    db = os.path.join(w5, "c39_two_%s.db" % name)
+    _, imp1 = import_report(doc_c1_first, "--db", db)
+    assert imp1["counts"]["memories"]["imported"] == 1 and okapi(db) == 1 and rows(db) == [(1, 0)], (name, imp1, rows(db))
+    _, dry2 = import_report(doc_c1_second, "--db", db, "--dry-run")
+    assert okapi(db) == 1 and rows(db) == [(1, 0)], (name, dry2, rows(db))
+    _, imp2 = import_report(doc_c1_second, "--db", db)
+    assert dry2["counts"] == imp2["counts"] and dry2["skipped_records"] == imp2["skipped_records"], (name, dry2, imp2)
+    assert imp2["counts"]["memories"]["imported"] == 1 and imp2["counts"]["memories"]["updated"] == 1 and imp2["counts"]["memories"]["duplicate"] == 0, (name, imp2)
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, imp2, rows(db))
+    _, dry3 = import_report(doc_c1_second, "--db", db, "--dry-run")
+    _, imp3 = import_report(doc_c1_second, "--db", db)
+    assert dry3["counts"] == imp3["counts"] and dry3["skipped_records"] == imp3["skipped_records"], (name, dry3, imp3)
+    assert imp3["counts"]["memories"]["duplicate"] == 2 and imp3["counts"]["memories"]["imported"] == 0 and imp3["counts"]["memories"]["updated"] == 0, (name, imp3)
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, rows(db))
+
+# Case 1c: cross-kind (closed lesson + current memory across two imports)
+c1_les_first = write_json("c39_les_first.json", {
+    "version": "0.9.16",
+    "lessons": [{"id": "l1", "text": "okapi rule", "project": "ent",
+                 "createdAt": "2026-01-05T08:30:00Z", "updatedAt": "2026-01-05T08:30:00Z", "isLatest": True}],
+})
+c1_les_second = write_json("c39_les_second.json", {
+    "version": "0.9.16",
+    "memories": [M2_OPEN],
+    "lessons": [{"id": "l1", "text": "okapi rule", "project": "ent",
+                 "createdAt": "2026-01-05T08:30:00Z", "updatedAt": "2026-01-09T12:00:00Z", "isLatest": False}],
+})
+db_les = os.path.join(w5, "c39_cross_kind.db")
+import_report(c1_les_first, "--db", db_les)
+_, dry_les = import_report(c1_les_second, "--db", db_les, "--dry-run")
+assert rows(db_les) == [(1, 0)], rows(db_les)
+_, imp_les = import_report(c1_les_second, "--db", db_les)
+assert dry_les["counts"] == imp_les["counts"], (dry_les, imp_les)
+assert imp_les["counts"]["memories"]["imported"] == 1 and imp_les["counts"]["lessons"]["updated"] == 1, imp_les
+assert okapi(db_les) == 1 and rows(db_les) == [(2, 1)], rows(db_les)
+
+# Case 2: superseded memory sharing entity, text and creation second with an imported session (3 imports + --dry-run)
+C2_TS = "2026-01-05T08:30:00Z"
+C2_SESS = {"id": "s-okapi", "summary": "okapi rule", "project": "ent", "startedAt": C2_TS}
+C2_MEM = {"id": "m-sup", "content": "okapi rule", "concepts": ["ent"],
+          "createdAt": C2_TS, "updatedAt": "2026-01-06T00:00:00Z", "isLatest": False}
+
+def open_sess_rows(db):
+    return sql(db, "select count(*) from memories where source_episode_id is not null and valid_until is null")
+
+# Case 2a: same file with both records imported 3 times
+c2_both = write_json("c39_sess_both.json", {"version": "0.9.16", "memories": [C2_MEM], "sessions": [C2_SESS]})
+db_c2a = os.path.join(w5, "c39_sess_samefile.db")
+_, dry_c2a1 = import_report(c2_both, "--db", db_c2a, "--dry-run")
+assert not os.path.exists(db_c2a), dry_c2a1
+_, imp_c2a1 = import_report(c2_both, "--db", db_c2a)
+assert dry_c2a1["counts"] == imp_c2a1["counts"], (dry_c2a1, imp_c2a1)
+assert imp_c2a1["counts"]["memories"]["imported"] == 1 and imp_c2a1["counts"]["sessions"]["imported"] == 1, imp_c2a1
+assert okapi(db_c2a) == 1 and rows(db_c2a) == [(2, 1)] and open_sess_rows(db_c2a) == [(1,)], rows(db_c2a)
+for step in (2, 3):
+    _, dry_n = import_report(c2_both, "--db", db_c2a, "--dry-run")
+    assert okapi(db_c2a) == 1 and rows(db_c2a) == [(2, 1)] and open_sess_rows(db_c2a) == [(1,)], (step, rows(db_c2a))
+    _, imp_n = import_report(c2_both, "--db", db_c2a)
+    assert dry_n["counts"] == imp_n["counts"] and dry_n["skipped_records"] == imp_n["skipped_records"], (step, dry_n, imp_n)
+    assert imp_n["counts"]["memories"]["duplicate"] == 1 and imp_n["counts"]["memories"]["updated"] == 0 and imp_n["counts"]["memories"]["imported"] == 0, (step, imp_n)
+    assert imp_n["counts"]["sessions"]["duplicate"] == 1 and imp_n["counts"]["sessions"]["updated"] == 0 and imp_n["counts"]["sessions"]["imported"] == 0, (step, imp_n)
+    assert okapi(db_c2a) == 1 and rows(db_c2a) == [(2, 1)] and open_sess_rows(db_c2a) == [(1,)], (step, rows(db_c2a))
+
+# Case 2b: session first, superseded memory second, both third
+c2_s_only = write_json("c39_sess_only.json", {"version": "0.9.16", "sessions": [C2_SESS]})
+c2_m_only = mem_file("c39_mem_only.json", C2_MEM)
+db_c2b = os.path.join(w5, "c39_sess_split.db")
+_, imp_c2b1 = import_report(c2_s_only, "--db", db_c2b)
+assert imp_c2b1["counts"]["sessions"]["imported"] == 1 and okapi(db_c2b) == 1 and rows(db_c2b) == [(1, 0)], imp_c2b1
+_, dry_c2b2 = import_report(c2_m_only, "--db", db_c2b, "--dry-run")
+assert rows(db_c2b) == [(1, 0)] and open_sess_rows(db_c2b) == [(1,)], rows(db_c2b)
+_, imp_c2b2 = import_report(c2_m_only, "--db", db_c2b)
+assert dry_c2b2["counts"] == imp_c2b2["counts"], (dry_c2b2, imp_c2b2)
+assert imp_c2b2["counts"]["memories"]["imported"] == 1 and imp_c2b2["counts"]["memories"]["updated"] == 0, imp_c2b2
+assert okapi(db_c2b) == 1 and rows(db_c2b) == [(2, 1)] and open_sess_rows(db_c2b) == [(1,)], rows(db_c2b)
+_, dry_c2b3 = import_report(c2_both, "--db", db_c2b, "--dry-run")
+_, imp_c2b3 = import_report(c2_both, "--db", db_c2b)
+assert dry_c2b3["counts"] == imp_c2b3["counts"], (dry_c2b3, imp_c2b3)
+assert imp_c2b3["counts"]["memories"]["duplicate"] == 1 and imp_c2b3["counts"]["memories"]["updated"] == 0, imp_c2b3
+assert imp_c2b3["counts"]["sessions"]["duplicate"] == 1 and imp_c2b3["counts"]["sessions"]["updated"] == 0, imp_c2b3
+assert okapi(db_c2b) == 1 and rows(db_c2b) == [(2, 1)] and open_sess_rows(db_c2b) == [(1,)], rows(db_c2b)
+print("    PASS: #39 re-import never closes current record (both orders, 1 & 2 imports, cross-kind) or session memory (3 imports, dry-run)")
+
 print("    PASS: import --pii-allow-ids (exact ids only, pii_allowed count, dry-run, rerun adds 0, bad list writes nothing, \"*\" refused)")
 
 # 7. scripts/install.sh local verification against built binary + SHA256SUMS + tamper rejection
