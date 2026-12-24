@@ -5031,6 +5031,238 @@ for i, txt in enumerate((
 )):
     toml_case(200 + i, txt, False)
 print("    PASS: #22 hand-written hooks upgraded/reported unchanged, trailing shell syntax preserved, unrelated \\u TOML keys allowed")
+
+# --- #52: a quoted nepd path is the same hook as an unquoted one (no duplicate, repeated runs change nothing) ---
+spaced = os.path.join(reg_dir, "n52 bin dir")
+os.makedirs(spaced, exist_ok=True)
+spaced_nepd = os.path.join(spaced, "nepd")
+if not os.path.exists(spaced_nepd):
+    os.symlink(os.path.abspath(nepd), spaced_nepd)
+new_tail = f"hook on-stop --format claude --db '{n22_db}'"
+for name, prefix in (
+    ("plain", "/usr/local/bin/nepd"),
+    ("dq_abs", '"/usr/local/bin/nepd"'),
+    ("sq_abs", "'/usr/local/bin/nepd'"),
+    ("dq_bare", '"nepd"'),
+    ("dq_spaces", f'"{spaced_nepd}"'),
+    ("sq_spaces", f"'{spaced_nepd}'"),
+    ("dq_var", '"$HOME/.local/bin/nepd"'),
+):
+    home = os.path.join(reg_dir, "n52_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": prefix + " hook on-stop"}]}]}}, f)
+    snapshots = []
+    for _ in (1, 2, 3):
+        r = run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+        assert json.loads(r.stdout)["targets"][0]["hooks"]["Stop"] == "written" and r.stderr == "", (name, r.stdout, r.stderr)
+        assert settings_cmds(home)["Stop"] == [prefix + " " + new_tail], (name, settings_cmds(home))
+        snapshots.append(open(sp, "rb").read())
+    assert snapshots[0] == snapshots[1] == snapshots[2], name
+    if "spaces" in name:
+        hr = subprocess.run(["sh", "-c", prefix + " " + new_tail], input="{}", capture_output=True, text=True,
+                            timeout=20, env=dict(os.environ, HOME=home))
+        assert hr.returncode == 0, (name, hr.returncode, hr.stderr)
+
+# #52: quoted forms NEP cannot safely rewrite stay untouched and are not duplicated
+for name, orig in (
+    ("chained", 'echo mine && "/usr/local/bin/nepd" hook on-stop'),
+    ("other_binary", '"my nepd" hook on-stop'),
+    ("unbalanced", "/usr/local/bin/nepd' hook on-stop"),
+    ("mixed_quotes", "\'/usr/local/bin/nepd\" hook on-stop"),
+):
+    home = os.path.join(reg_dir, "n52_unch_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": orig}]}]}}, f)
+    r = run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+    assert json.loads(r.stdout)["targets"][0]["hooks"]["Stop"] == "unchanged", (name, r.stdout)
+    assert settings_cmds(home)["Stop"] == [orig], (name, settings_cmds(home))
+print("    PASS: #52 quoted and unquoted nepd paths are the same hook")
+
+# --- #55: mentions are not hooks, every duplicate hook is updated or reported, more spellings ---
+def n55_case(name, cmds, raw=None, runs=2):
+    """cmds: Stop commands; raw: the same commands as JSON string bodies, for spellings json.dump never writes."""
+    home = os.path.join(reg_dir, "n55_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    bodies = raw if raw is not None else [json.dumps(c)[1:-1] for c in cmds]
+    groups = ",".join('{"hooks":[{"type":"command","command":"%s"}]}' % b for b in bodies)
+    with open(sp, "w", encoding="utf-8") as f:
+        f.write('{"theme":"dark","hooks":{"Stop":[%s]}}' % groups)
+    original = open(sp, "rb").read()
+    dry = run_cli("connect", "claude-code", "--dry-run", "--db", n22_db, env={"HOME": home})
+    assert open(sp, "rb").read() == original, (name, "dry-run wrote")
+    snapshots, results = [], []
+    for _ in range(runs):
+        r = run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+        results.append((json.loads(r.stdout)["targets"][0]["hooks"]["Stop"], r.stderr))
+        snapshots.append(open(sp, "rb").read())
+    assert all(s == snapshots[0] for s in snapshots), (name, "not idempotent", snapshots)
+    assert json.load(open(sp, encoding="utf-8"))["theme"] == "dark", name
+    dry_status = json.loads(dry.stdout)["targets"][0]["hooks"]["Stop"]
+    assert (dry_status == "unchanged") == (results[0][0] == "unchanged"), (name, dry_status, results)
+    return settings_cmds(home)["Stop"], results, snapshots[-1].decode("utf-8")
+
+added = f"nepd hook on-stop --format claude --db '{n22_db}'"
+new_args = f"hook on-stop --format claude --db '{n22_db}'"
+
+# 55-3: text that only mentions the hook is not an installed hook
+for name, orig in (
+    ("m_quoted_in_echo", "echo \"run 'nepd' hook on-stop\""),
+    ("m_echo_dq", 'echo "nepd hook on-stop"'),
+    ("m_echo_bare", "echo nepd hook on-stop"),
+    ("m_printf", "printf '%s\\n' 'nepd hook on-stop'"),
+    ("m_comment", "true # nepd hook on-stop"),
+    ("m_grep", "grep -c 'nepd hook on-stop' /dev/null || true"),
+    ("m_after_chain", "true && echo 'nepd hook on-stop'"),
+    ("m_sh_echo", "sh -c 'echo nepd hook on-stop'"),
+):
+    cmds, results, _ = n55_case(name, [orig])
+    assert cmds == [orig, added] and [r[0] for r in results] == ["written", "written"], (name, cmds, results)
+    # #57: quoted text handed to a program other than echo/printf is reported
+    assert all(("warning" in r[1]) == (name == "m_grep") for r in results), (name, results)
+
+# 55-3: real invocations in custom shapes still count, so no second hook is added
+for name, orig in (
+    ("i_subst", 'echo "$(nepd hook on-stop)"'),
+    ("i_backtick", 'echo "`nepd hook on-stop`"'),
+    ("i_after_echo", "echo a; nepd hook on-stop"),
+    ("i_bash_lc", "bash -lc 'nepd hook on-stop'"),
+    ("i_eval", 'eval "nepd hook on-stop"'),
+    ("i_su_c", "su app -c 'nepd hook on-stop'"),
+    ("i_flock_c", "flock /tmp/nep.lock -c 'nepd hook on-stop'"),
+    ("i_wrapper", "timeout 5 nepd hook on-stop"),
+):
+    cmds, results, _ = n55_case(name, [orig])
+    assert cmds == [orig] and results[0][0] == "unchanged" and "unchanged" in results[0][1], (name, cmds, results)
+
+# 55-1: every managed duplicate gets the new --db; anything else is left and reported
+cmds, results, _ = n55_case("dup_managed", [
+    "nepd hook on-stop --db /old.db", "echo keep-user",
+    "/usr/local/bin/nepd hook on-stop --db '/a much longer older directory/older.db' 2>>/tmp/n.log",
+    '"nepd" hook on-stop --db /x'])
+assert cmds == [added, "echo keep-user", f"/usr/local/bin/{added} 2>>/tmp/n.log", '"nepd" ' + new_args], cmds
+assert [r[0] for r in results] == ["written", "written"], results
+for name, order in (("dup_custom_last", (0, 1)), ("dup_custom_first", (1, 0))):
+    pair = ["nepd hook on-stop --db /old.db", "echo x && nepd hook on-stop --db /old.db"]
+    cmds, results, _ = n55_case(name, [pair[i] for i in order])
+    assert cmds == [[added, pair[1]][i] for i in order], (name, cmds)
+    # #57: the first run rewrites the managed hook ("written"), the second changes nothing
+    assert [r[0] for r in results] == ["written", "unchanged"], (name, results)
+    assert all("unchanged" in r[1] and "warning" not in r[1] for r in results), (name, results)
+
+# 55-2: other spellings of the same hook do not produce a second one
+for name, body, head in (
+    ("s_u0022", "\\u0022/usr/local/bin/nepd\\u0022 hook on-stop", "\\u0022/usr/local/bin/nepd\\u0022 "),
+    ("s_u0027", "\\u0027/usr/local/bin/nepd\\u0027 hook on-stop", "\\u0027/usr/local/bin/nepd\\u0027 "),
+    ("s_u0022_bare", "\\u0022nepd\\u0022 hook on-stop", "\\u0022nepd\\u0022 "),
+    ("s_tab", "/usr/local/bin/nepd\\thook on-stop", "/usr/local/bin/nepd "),
+    ("s_tab_quoted", "\\\"/usr/local/bin/nepd\\\"\\thook\\ton-stop", "\\\"/usr/local/bin/nepd\\\" "),
+    ("s_quoted_args", "\\\"/usr/local/bin/nepd\\\" \\\"hook\\\" \\\"on-stop\\\"", "\\\"/usr/local/bin/nepd\\\" "),
+    ("s_quoted_flags", "nepd 'hook' 'on-stop' '--db' '/o.db' \\\"--format\\\" agy", "nepd "),
+    ("s_u_args", "nepd \\u0022hook\\u0022 \\u0027on-stop\\u0027", "nepd "),
+    ("s_mixed_spelling", "\\u0022/usr/local/bin/nepd\\\" hook on-stop", "\\u0022/usr/local/bin/nepd\\\" "),
+):
+    cmds, results, text = n55_case(name, None, raw=[body])
+    assert len(cmds) == 1 and results == [("written", ""), ("written", "")], (name, cmds, results)
+    assert '"command":"%s%s"' % (head, json.dumps(new_args)[1:-1]) in text, (name, text)
+
+# 55-2: spellings that cannot be rewritten safely stay byte for byte and are reported
+for name, body in (
+    ("k_escaped_quotes", "\\\\\\\"/usr/local/bin/nepd\\\\\\\" hook on-stop"),
+    ("k_escaped_closing", "/usr/local/bin/nepd\\\\' hook on-stop"),
+    ("k_u_quoted_tail", "nepd hook on-stop \\u0022--db\\u0022 /o.db"),
+):
+    cmds, results, text = n55_case(name, None, raw=[body])
+    assert len(cmds) == 1 and '"command":"%s"' % body in text, (name, cmds, text)
+    assert results[0][0] == "unchanged" and "unchanged" in results[0][1], (name, results)
+print("    PASS: #55 mentions ignored, duplicate hooks updated or reported, extra spellings handled")
+
+# --- #57: duplicate and hidden hooks are reported; status says written when the file changed ---
+def n57_run(name, groups, *extra):
+    home = os.path.join(reg_dir, "n57_" + name)
+    sp = os.path.join(home, ".claude", "settings.json")
+    if groups is not None:
+        os.makedirs(os.path.dirname(sp))
+        with open(sp, "w", encoding="utf-8") as f:
+            json.dump({"hooks": {"Stop": groups}}, f)
+    r = run_cli("connect", "claude-code", *extra, "--db", n22_db, env={"HOME": home})
+    out = json.loads(r.stdout)["targets"][0]["hooks"]["Stop"]
+    warnings = [l for l in r.stderr.splitlines() if l.startswith("nepd connect: warning: ")]
+    return out, warnings, r.stderr, open(sp, "rb").read(), sp
+
+def grp(*cmds):
+    return {"hooks": [{"type": "command", "command": c} for c in cmds]}
+
+def n57_case(name, groups, positions):
+    """positions: hook positions every run (dry, first, second) must name, in order."""
+    home = os.path.join(reg_dir, "n57_" + name)
+    sp = os.path.join(home, ".claude", "settings.json")
+    os.makedirs(os.path.dirname(sp))
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"hooks": {"Stop": groups}}, f)
+    original = open(sp, "rb").read()
+    dry = n57_run(name, None, "--dry-run")
+    assert dry[3] == original, (name, "dry-run wrote")
+    first = n57_run(name, None)
+    second = n57_run(name, None)
+    assert first[3] == second[3], (name, "not idempotent")
+    for run in (dry, first, second):
+        assert len(run[1]) == len(positions), (name, run[2])
+        for line, where in zip(run[1], positions):
+            assert line.startswith("nepd connect: warning: %s: hooks.Stop%s: " % (sp, where)), (name, line)
+            assert "review" in line, (name, line)
+        assert "s3cr3t" not in run[2], (name, "command leaked", run[2])
+    return dry, first, second
+
+std = "nepd hook on-stop --db /old.db"
+# case 1: several standard hooks, in separate groups and inside one group
+n57_case("dup_groups", [grp(std), grp("echo keep"), grp("/usr/local/bin/" + std)], ["[0].hooks[0]", "[2].hooks[0]"])
+n57_case("dup_inner", [{"matcher": "a,[{\"}", "hooks": [
+    {"type": "command", "command": "echo '},{' s3cr3t"},
+    {"type": "command", "command": std},
+    {"type": "command", "command": std},
+    {"type": "command", "command": std}]}], ["[0].hooks[1]", "[0].hooks[2]", "[0].hooks[3]"])
+# only the first ten are listed
+_, first, _ = n57_case("dup_two", [grp(std, std)], ["[0].hooks[0]", "[0].hooks[1]"])
+many = n57_run("dup_many", [grp(*([std] * 14))])
+assert len(many[1]) == 11 and "not listed" in many[1][-1], many[2]
+
+# case 2: the hook is hidden in quoted text handed to another program
+for name, cmd in (
+    ("h_ssh", 'ssh host "nepd hook on-stop"'),
+    ("h_trap", "trap 'nepd hook on-stop' EXIT"),
+    ("h_watch", "watch -n 60 'nepd hook on-stop'"),
+    ("h_echo_sh", "echo 'nepd hook on-stop' | sh"),
+    ("h_echo_bare_sh", "echo nepd hook on-stop | sh"),
+    ("h_printf_bash", "printf '%s' 'nepd hook on-stop' 2>&1 | bash"),
+    ("h_fish", "fish -c 'nepd hook on-stop'"),
+    ("h_shell_var", "$SHELL -c 'nepd hook on-stop'"),
+    ("h_python", "python3 -c \"import os; os.system('nepd hook on-stop')\""),
+    ("h_nested_sh", "sh -c 'sh -c \"nepd hook on-stop\"'"),
+):
+    dry, first, second = n57_case(name, [grp(cmd + " # s3cr3t")], ["[0].hooks[0]"])
+    assert first[0] == "written" and "twice" in first[1][0], (name, first[2])
+    assert settings_cmds(os.path.join(reg_dir, "n57_" + name))["Stop"] == [cmd + " # s3cr3t", added], name
+for name, cmd in (
+    ("q_echo", "echo 'nepd hook on-stop'"),
+    ("q_echo_or", "echo 'nepd hook on-stop' || true"),
+    ("q_echo_quoted_pipe", "echo 'nepd hook on-stop' 'a | sh'"),
+    ("q_echo_then_pipe", "echo 'nepd hook on-stop'; true | cat"),
+    ("q_comment", "true # 'nepd hook on-stop' | sh"),
+):
+    n57_case(name, [grp(cmd)], [])
+
+# case 3: custom + standard hook: "written" when the file changed, "unchanged" when it did not
+custom = "echo x && nepd hook on-stop"
+dry, first, second = n57_case("mixed", [grp(custom), grp(std)], [])
+assert (first[0], second[0]) == ("written", "unchanged") and dry[0] != "unchanged", (dry[0], first[0], second[0])
+for run in (dry, first, second):
+    assert "left custom" in run[2], run[2]
+print("    PASS: #57 duplicate and hidden hooks reported by position, changed files say written")
 PYEOF
 
 echo "==> [NEP#28] Cross-entity recall (entity_id \"*\"): HTTP, MCP, CLI, hybrid, tenant isolation, recall-only guard"
