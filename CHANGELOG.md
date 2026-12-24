@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/install.sh` names the detected platform instead of reporting every unsupported one as Windows (#26).
 - `benchmarks/longmemeval/prepare.ts` checks the dataset sha256 before parsing it (#26).
 - READMEs list all 8 MCP tools, `install.sh` and the CLI subcommands, and state that the macOS and Windows build targets are compile checks only (#26).
+- `nepd recall --limit N` was ignored and always returned up to 8 results (#34). The MCP schema, `--help` and READMEs now state the real cap: 30 results without an embedder, 60 with one.
 
 ## [0.2.0] - 2026-12-24
 

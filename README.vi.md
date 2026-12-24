@@ -171,6 +171,8 @@ Mặc định hook in JSON kiểu Antigravity (`agy`). Claude Code cần `--form
 
 **Tìm xuyên entity**: truyền `entity_id` `"*"` cho `POST /v1/recall`, MCP `memory_recall` hoặc `nepd recall` (hoặc `--all-entities`) để tìm trong mọi entity của tenant hiện tại. Mỗi kết quả mang `entity_id` thật (trong JSON và nhãn XML), cạnh đồ thị lấy theo đúng entity đó, không bao giờ vượt ranh giới tenant. `"*"` chỉ dùng để tìm; các thao tác ghi từ chối với lỗi `entity_id_star_is_recall_only`. Số đo độ trễ: [`benchmarks/RECALL_ALL_ENTITIES.md`](benchmarks/RECALL_ALL_ENTITIES.md).
 
+**Số kết quả**: `top_k` (HTTP), `limit` (MCP) và `--limit` (CLI) nhận 1–100, mặc định 8. Không có embedder thì trả tối đa **30** kết quả (số ứng viên full-text), có embedder thì tối đa **60** (thêm 30 ứng viên chỉ khớp vector). `nepd recall` chỉ tìm full-text nên tối đa là 30.
+
 Chạy `nepd --help` để xem toàn bộ cờ dòng lệnh và biến môi trường.
 
 <details>

@@ -5037,4 +5037,149 @@ finally:
 print("    PASS: content-only saves are recallable on all four paths; long content split into %d parts" % split_count)
 PYEOF
 
+echo "==> [NEP#34] recall honors --limit; top_k cap is 30 full-text, 60 with an embedder"
+python3 - "${NEPD_BIN}" "${TMP_DIR}" <<'PYEOF'
+import http.client, http.server, json, os, socket, sqlite3, subprocess, sys, threading, time
+
+nepd, tmp = sys.argv[1], sys.argv[2]
+work = os.path.join(tmp, "nep34")
+os.makedirs(work)
+env = {k: v for k, v in os.environ.items() if not k.startswith("NEP_")}
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+def cli(*args, stdin=None):
+    return subprocess.run([nepd] + list(args), capture_output=True, text=True, timeout=30, env=env, input=stdin)
+
+def tag(i):
+    # letters only: digit runs in generated text would trip the PII guardrails
+    return "".join("abcdefghij"[int(d)] for d in "%04d" % i)
+
+def serve(db, *args):
+    port = free_port()
+    p = subprocess.Popen([nepd, "serve", "--listen", "127.0.0.1:%d" % port, "--db", db] + list(args),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    end = time.time() + 5
+    while True:
+        try:
+            if req(port, "GET", "/health")[0] == 200:
+                return p, port
+        except OSError:
+            pass
+        assert time.time() < end and p.poll() is None, "server did not start"
+        time.sleep(0.05)
+
+def stop(p):
+    p.terminate(); p.wait(timeout=10)
+
+def req(port, method, path, body=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request(method, path, None if body is None else json.dumps(body, ensure_ascii=False).encode(),
+              {"Content-Type": "application/json"})
+    r = c.getresponse(); raw = r.read().decode(); c.close()
+    return r.status, raw
+
+def ingest(port, ent, content, **kw):
+    st, raw = req(port, "POST", "/v1/ingest", dict({"entity_id": ent, "session_id": "s", "raw_content": content}, **kw))
+    return st, raw
+
+def saved(port, ent, content, **kw):
+    st, raw = ingest(port, ent, content, **kw)
+    assert st == 202, (st, raw)
+    return json.loads(raw)
+
+def rpc(ent, content):
+    return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "memory_save", "arguments": {"entity_id": ent, "content": content}}}
+
+def payload(resp):
+    res = resp["result"]
+    assert not res.get("isError", False), resp
+    return json.loads(res["content"][0]["text"])
+
+def rows(db, ent, col="fact_text"):
+    c = sqlite3.connect(db)
+    out = [r[0] for r in c.execute(
+        "SELECT " + col + " FROM memories WHERE entity_id=? AND valid_until IS NULL ORDER BY id", (ent,))]
+    c.close()
+    return out
+
+def count(db, table, ent):
+    c = sqlite3.connect(db)
+    n = c.execute("SELECT COUNT(*) FROM %s WHERE entity_id=?" % table, (ent,)).fetchone()[0]
+    c.close()
+    return n
+
+def recalled(db, ent, query):
+    # a separate process, as the next agent session would be
+    r = cli("recall", ent, query, "--db", db)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    return r.stdout
+
+def hits(db, *args):
+    r = cli("recall", *args, "--db", db, "--json")
+    assert r.returncode == 0, (args, r.returncode, r.stderr)
+    return len(json.loads(r.stdout)["hits"])
+
+def http_hits(port, ent, k):
+    st, raw = req(port, "POST", "/v1/recall", {"entity_id": ent, "query": "zebra", "top_k": k})
+    assert st == 200, (st, raw)
+    return len(json.loads(raw)["hits"])
+
+def facts(a, b):
+    return [{"fact_text": "zebra item %s" % tag(i), "tier": "episodic"} for i in range(a, b)]
+
+def seed(port):
+    for a in (0, 40):
+        saved(port, "u", "seed", facts=facts(a, a + 40))
+
+db = os.path.join(work, "limit.db")
+p, port = serve(db)
+try:
+    seed(port)
+    assert len(rows(db, "u")) == 80
+    for k, want in ((1, 1), (12, 12), (30, 30), (50, 30), (100, 30)):
+        assert http_hits(port, "u", k) == want, (k, http_hits(port, "u", k))
+finally:
+    stop(p)
+for scope in (("u", "zebra"), ("--all-entities", "zebra"), ("*", "zebra")):
+    assert hits(db, *scope) == 8, (scope, hits(db, *scope))
+    for k, want in ((1, 1), (3, 3), (12, 12), (50, 30), (100, 30)):
+        got = hits(db, *scope, "--limit", str(k))
+        assert got == want, (scope, k, got)
+r = cli("recall", "u", "zebra", "--limit", "12", "--db", db)
+assert r.stdout.count("zebra item") == 12, r.stdout
+
+# with an embedder up to 30 vector-only candidates join the 30 full-text ones
+class Emb(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        b = json.dumps({"embeddings": [[0.0, 0.0, 0.0, 1.0]]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+emb = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Emb)
+threading.Thread(target=emb.serve_forever, daemon=True).start()
+edb = os.path.join(work, "emb.db")
+p, port = serve(edb, "--embed-provider", "ollama", "--embed-url", "http://127.0.0.1:%d/api/embed" % emb.server_address[1])
+try:
+    seed(port)
+    end = time.time() + 20
+    while None in rows(edb, "u", "embedding") and time.time() < end:
+        time.sleep(0.1)
+    assert None not in rows(edb, "u", "embedding"), "facts were not embedded"
+    for k, want in ((50, 50), (100, 60)):
+        assert http_hits(port, "u", k) == want, (k, http_hits(port, "u", k))
+finally:
+    stop(p)
+    emb.shutdown()
+print("    PASS: recall result counts follow --limit / top_k (default 8, cap 30, 60 with an embedder)")
+PYEOF
+
 echo "==> [11/11] All NEP Waves 1–5B E2E integration, concurrency stress, security, TLS, multi-tenant LRU, MCP server (8 tools), CLI (8 subcommands), install.sh, and benchmark checks PASSED!"
