@@ -175,6 +175,7 @@ import func nep_ext::apply_deadline 23
 import func nep_ext::qd_mirror_mem 52
 import func nep_fstats::add 53
 import func nep_fstats::take 54
+import func nep_ext::load_mem_text 55
 
 # Exported debounce pipeline API (36..40, exact frozen ABI)
 export func debounce::init 44
@@ -271,6 +272,7 @@ proof auto rule=func_sig target=debounce::try_recv_resp lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=debounce::shutdown lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=49 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=50 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=55 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=51 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep_fstats::add lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_fstats::take lo=1 hi=i64 witness=i64
@@ -301,6 +303,7 @@ func_region_effect func=nep_codec::brk_allow slot=none pre=owned post=owned
 func_region_effect func=nep_codec::brk_open_until slot=none pre=owned post=owned
 func_region_effect func=nep_ext::apply_deadline slot=4 pre=owned post=owned
 func_region_effect func=nep_ext::qd_mirror_mem slots=4,7..=9,11..=27 pre=owned post=owned
+func_region_effect func=55 slots=4,7,11..=14 pre=owned post=owned
 func_region_effect func=nep_fstats::add slot=1 pre=owned post=owned
 func_region_effect func=nep_fstats::take slot=1 pre=owned post=owned
 
@@ -1831,94 +1834,97 @@ Block
           ChanSend CHAN_DEB_RESP 0
           RegionNew u8x1 0 DEB_PKT_CAP
         Else
-          # OP 12: EXT_OP_EMBED_MEM (embed_and_pack_update + send OP_UPDATE_EMBEDDING)
+          # OP 12: EXT_OP_EMBED_MEM (load the memory text, embed, send OP_UPDATE_EMBEDDING)
+          # Packet: mem_id(i64)@8, tid_len(u16)@26, tid@28. Every job is answered with DEB_OP_EMBED_MEM
+          # (mem_id@8, status@16; tid_len/tid untouched) so the main loop can send the next one.
           $f35_is12 = CmpEq %op EXT_OP_EMBED_MEM
           If $f35_is12
+            %st = -10
+            %mem_id = Call 26(8)
+            %tid_len = Call 24(26)
             $f35_inited2 = RegionLoad i64x1 1 3
             $f35_ok_i2 = CmpEq $f35_inited2 1
-            $f35_sh12 = CmpLt %pkt_cap EMBED_HDR_LEN
-            $f35_ge12 = MaskNot $f35_sh12
-            $f35_can12 = MaskAnd $f35_ok_i2 $f35_ge12
+            $f35_tok2 = CmpGt %tid_len MAX_TID_LEN
+            $f35_tok3 = MaskNot $f35_tok2
+            $f35_can12 = MaskAnd $f35_ok_i2 $f35_tok3
             If $f35_can12
-              %mem_id = Call 26(8)
-              %tid_len = Call 24(26)
-              %ent_len = Call 24(92)
-              %txt_len = Call 25(350)
-              $f35_tbad2 = CmpGt %tid_len MAX_TID_LEN
-              $f35_ebad2 = CmpGt %ent_len MAX_ENT_LEN
-              $f35_xbad2 = CmpGt %txt_len MAX_EMBED_TEXT
-              $f35_eend = Add EMBED_HDR_LEN %txt_len
-              $f35_cbad12 = CmpGt $f35_eend %pkt_cap
-              $f35_b12a = MaskOr $f35_tbad2 $f35_ebad2
-              $f35_b12b = MaskOr $f35_xbad2 $f35_cbad12
-              $f35_b12 = MaskOr $f35_b12a $f35_b12b
-              $f35_v12 = MaskNot $f35_b12
-              If $f35_v12
-                # Copy entity_id into ext.buf[8192..8192+ent_len)
-                %i = 0
-                Block
-                  Loop
-                    $f35_elt = CmpLt %i %ent_len
-                    $f35_edn = MaskNot $f35_elt
-                    BrIf $f35_edn 1
-                    $f35_esp = Add 94 %i
-                    $f35_eb = RegionLoad u8x1 0 $f35_esp
-                    $f35_edp = Add EXT_UPD_ENT_OFF %i
-                    RegionStore u8x1 4 $f35_edp $f35_eb
-                    %i = Add %i 1
-                    Br 0
-                  End
+              %i = 0
+              Block
+                Loop
+                  $f35_etl = CmpLt %i %tid_len
+                  $f35_etd = MaskNot $f35_etl
+                  BrIf $f35_etd 1
+                  $f35_esp = Add 28 %i
+                  $f35_eb = RegionLoad u8x1 0 $f35_esp
+                  $f35_edp = Add TP_TID_OFF %i
+                  RegionStore u8x1 6 $f35_edp $f35_eb
+                  %i = Add %i 1
+                  Br 0
                 End
-                # Copy fact_text into nep.scratch_a[0..txt_len)
-                %i = 0
-                Block
-                  Loop
-                    $f35_flt = CmpLt %i %txt_len
-                    $f35_fdn = MaskNot $f35_flt
-                    BrIf $f35_fdn 1
-                    $f35_fsp = Add EMBED_HDR_LEN %i
-                    $f35_fb = RegionLoad u8x1 0 $f35_fsp
-                    RegionStore u8x1 7 %i $f35_fb
-                    %i = Add %i 1
-                    Br 0
+              End
+              %st = Call tenant_pool::select_reader(%tid_len)
+              $f35_srok12 = CmpEq %st 0
+              If $f35_srok12
+                # status 0 when the memory is gone or already embedded
+                %st = Call 55(%mem_id)
+                $f35_have = CmpGt %st 0
+                If $f35_have
+                  %ent_len = Div %st 100000
+                  %txt_len = Rem %st 100000
+                  %plen = Call nep_ext::embed_and_pack_update(%mem_id, %ent_len, %txt_len)
+                  %st = -11
+                  $f35_neg = CmpLt %plen 0
+                  If $f35_neg
+                    %st = Add %plen 0
                   End
-                End
-
-                %plen = Call nep_ext::embed_and_pack_update(%mem_id, %ent_len, %txt_len)
-                $f35_has_pl2 = CmpGt %plen 0
-                If $f35_has_pl2
-                  Call 41(OP_UPDATE_EMBEDDING, %tid_len, %plen)
-                  %tot_wp = Add WRITER_HDR_LEN %plen
-                  %rc = Call writer_worker::send_blocking(%tot_wp)
-                  $f35_w2 = CmpEq %rc 0
-                  If $f35_w2
-                    Call writer_worker::recv_ext_ack()
-                  End
-                  # --- WAVE4: best-effort Qdrant mirror (after the writer ack; breaker-gated, never fails ingest) ---
-                  $f35_qen = Call 29(CFG_QD_EN)
-                  $f35_qen1 = CmpEq $f35_qen 1
-                  If $f35_qen1
-                    %i = 0
-                    Block
-                      Loop
-                        $f35_qtl = CmpLt %i %tid_len
-                        $f35_qtd = MaskNot $f35_qtl
-                        BrIf $f35_qtd 1
-                        $f35_qsp = Add 28 %i
-                        $f35_qtb = RegionLoad u8x1 0 $f35_qsp
-                        $f35_qdp = Add OFF_QD_TEN %i
-                        RegionStore u8x1 4 $f35_qdp $f35_qtb
-                        %i = Add %i 1
-                        Br 0
+                  $f35_has_pl2 = CmpGt %plen 0
+                  If $f35_has_pl2
+                    Call 41(OP_UPDATE_EMBEDDING, %tid_len, %plen)
+                    %tot_wp = Add WRITER_HDR_LEN %plen
+                    %rc = Call writer_worker::send_blocking(%tot_wp)
+                    %st = Add %rc 0
+                    $f35_w2 = CmpEq %rc 0
+                    If $f35_w2
+                      $f35_emack = Call writer_worker::recv_ext_ack()
+                      $f35_emst = ShrU $f35_emack 32
+                      $f35_acked = CmpEq $f35_emst 200
+                      $f35_nack = MaskNot $f35_acked
+                      If $f35_nack
+                        %st = -12
                       End
                     End
-                    %qd_dim = Call 29(OFF_QD_DIM)
-                    Call nep_ext::qd_upsert(%mem_id, %qd_dim, %ent_len, %tid_len)
+                    # --- WAVE4: best-effort Qdrant mirror (after the writer ack; breaker-gated, never fails ingest) ---
+                    $f35_qen = Call 29(CFG_QD_EN)
+                    $f35_qen1 = CmpEq $f35_qen 1
+                    If $f35_qen1
+                      %i = 0
+                      Block
+                        Loop
+                          $f35_qtl = CmpLt %i %tid_len
+                          $f35_qtd = MaskNot $f35_qtl
+                          BrIf $f35_qtd 1
+                          $f35_qsp = Add 28 %i
+                          $f35_qtb = RegionLoad u8x1 0 $f35_qsp
+                          $f35_qdp = Add OFF_QD_TEN %i
+                          RegionStore u8x1 4 $f35_qdp $f35_qtb
+                          %i = Add %i 1
+                          Br 0
+                        End
+                      End
+                      %qd_dim = Call 29(OFF_QD_DIM)
+                      Call nep_ext::qd_upsert(%mem_id, %qd_dim, %ent_len, %tid_len)
+                    End
+                    # --- end WAVE4 ---
                   End
-                  # --- end WAVE4 ---
                 End
               End
             End
+            Call 27(8, %mem_id)
+            Call 27(16, %st)
+            $f35_opd = Cast u8x1 DEB_OP_EMBED_MEM
+            RegionStore u8x1 0 0 $f35_opd
+            ChanSend CHAN_DEB_RESP 0
+            RegionNew u8x1 0 DEB_PKT_CAP
           End
         End
       End

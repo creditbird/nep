@@ -26,7 +26,19 @@ default fg=1 pol=simd
 const EPOLL_EV_CAP = 512
 const ADDR_CAP = 64
 const CONN_RX_CAP = 33554432
-const CONN_META_CAP = 512
+# 64 slots x 8 words, then the embed queue counters
+const CONN_META_CAP = 520
+const META_EMBQ_HEAD = 512
+const META_EMBQ_COUNT = 513
+const META_EMBQ_INFLIGHT = 514
+# Pending auto-embeds: ids only (the embedder reads the text back). At most EMBQ_WINDOW jobs are in the
+# debounce pipeline at once, which leaves channel room for debounce/flush/recall requests.
+const EMBQ_CAP = 16384
+const EMBQ_STRIDE = 96
+const EMBQ_BYTES = 1572864
+const EMBQ_WINDOW = 768
+const EMBQ_EXIT_STALL_NS = 30000000000
+const EMBQ_LOG_OFF = 4193792
 const MAX_CONNS = 64
 const CONN_RX_STRIDE = 524288
 const MAX_CONN_DATA = 523264
@@ -167,6 +179,7 @@ export region srv.epoll_ev 0
 export region srv.addr 1
 export region srv.conn_rx 2
 export region srv.conn_meta 3
+export region srv.embq 47
 
 # Imported regions (exact frozen ABI, 0 new regions)
 import region srv.rx 4
@@ -330,6 +343,11 @@ data seg 0 {
   V_IMPLICIT = "implicit"
   LOG_LISTEN = "nepd: listening\n"
   LOG_MCP = "nepd: mcp stdio ready\n"
+  LOG_EMB_FAIL = "nepd: embed failed, tenant="
+  LOG_EMB_DROP = "nepd: embed queue full, not embedded, tenant="
+  LOG_EMB_ID = " memory_id="
+  LOG_EMB_CODE = " code="
+  LOG_EMB_EXIT = "nepd: exiting with unfinished embeds="
   MCP_REQ_PRE = "POST /mcp HTTP/1.1\r\nHost: stdio\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: "
   MCP_REQ_END = "\r\n\r\n"
   S_HEX = "0123456789abcdef"
@@ -412,6 +430,7 @@ proof auto rule=region_decl target=43 lo=0 hi=67108864 witness=u8:plain
 proof auto rule=region_decl target=44 lo=0 hi=65536 witness=u8:plain
 proof auto rule=region_decl target=45 lo=0 hi=4096 witness=u8:plain
 proof auto rule=region_decl target=46 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=47 lo=0 hi=EMBQ_BYTES witness=u8:plain
 
 # Imported function signatures (0..32)
 proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -507,7 +526,10 @@ proof auto rule=func_sig target=86 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=87 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=88 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=89 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=90 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=90 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=92 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=93 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=94 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=91 lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match)
@@ -577,8 +599,8 @@ func_region_effect func=53 slots=2..=25,27..=30 pre=owned post=owned
 func_region_effect func=54 slots=2..=10,16,19,25,27,29,30 pre=owned post=owned
 func_region_effect func=55 slots=2..=10,16,25,27,29 pre=owned post=owned
 func_region_effect func=56 slots=2..=10,16,25,27,29,30 pre=owned post=owned
-func_region_effect func=57 slots=0..=46 pre=owned post=owned
-func_region_effect func=58 slots=0,2..=46 pre=owned post=owned
+func_region_effect func=57 slots=0..=47 pre=owned post=owned
+func_region_effect func=58 slots=0,2..=47 pre=owned post=owned
 func_region_effect func=59 slot=27 pre=owned post=owned
 func_region_effect func=60 slot=30 pre=owned post=owned
 func_region_effect func=61 slot=30 pre=owned post=owned
@@ -589,21 +611,24 @@ func_region_effect func=65 slot=2 pre=owned post=owned
 func_region_effect func=66 slots=4..=10,16,27,29 pre=owned post=owned
 func_region_effect func=67 slots=25,29 pre=owned post=owned
 func_region_effect func=68 slots=2..=10,16,27,29,30 pre=owned post=owned
-func_region_effect func=69 slots=2..=10,26,30 pre=owned post=owned
-func_region_effect func=70 slots=0,2..=30,32..=46 pre=owned post=owned
+func_region_effect func=69 slots=2..=10,26,30,47 pre=owned post=owned
+func_region_effect func=70 slots=0,2..=30,32..=47 pre=owned post=owned
 func_region_effect func=71 slots=2,3 pre=owned post=owned
-func_region_effect func=72 slots=0..=46 pre=owned post=owned
-func_region_effect func=nep_server::serve slots=0..=46 pre=owned post=owned
+func_region_effect func=72 slots=0..=47 pre=owned post=owned
+func_region_effect func=nep_server::serve slots=0..=47 pre=owned post=owned
 func_region_effect func=78 slots=2..=6 pre=owned post=owned
-func_region_effect func=79 slots=0..=46 pre=owned post=owned
-func_region_effect func=nep_server::serve_stdio slots=0..=46 pre=owned post=owned
+func_region_effect func=79 slots=0..=47 pre=owned post=owned
+func_region_effect func=nep_server::serve_stdio slots=0..=47 pre=owned post=owned
 func_region_effect func=84 slots=4,6,27,41..=46 pre=owned post=owned
 func_region_effect func=85 slots=4..=17,27..=29 pre=owned post=owned
 func_region_effect func=86 slots=4..=17,27..=29,41..=46 pre=owned post=owned
 func_region_effect func=87 slot=10 pre=owned post=owned
 func_region_effect func=88 slot=10 pre=owned post=owned
 func_region_effect func=89 slots=7..=10,25 pre=owned post=owned
-func_region_effect func=90 slots=2,3,10,26,30 pre=owned post=owned
+func_region_effect func=90 slots=2,3,5,30,47 pre=owned post=owned
+func_region_effect func=92 slots=3,30,47 pre=owned post=owned
+func_region_effect func=93 slots=5,30 pre=owned post=owned
+func_region_effect func=94 slots=0..=47 pre=owned post=owned
 func_region_effect func=91 slots=2..=10 pre=owned post=owned
 
 # Func 33: put_json_key(seg_off, seg_len) -> seg_len (copies key into json.out[0..seg_len])
@@ -4868,24 +4893,9 @@ If $f69_raw
         $f69_fi8r = Mul %fi 8
         $f69_moffr = Add 64 $f69_fi8r
         %mid = Call 45($f69_moffr)
-        %olen = Sub %n %i
-        # Move the chunk to the front of json.out (never reaches past its own end)
-        %n_facts = 0
-        Block
-          Loop
-            $f69_clt = CmpLt %n_facts %olen
-            $f69_cdn = MaskNot $f69_clt
-            BrIf $f69_cdn 1
-            $f69_csp = Add %i %n_facts
-            $f69_cbb = RegionLoad u8x1 10 $f69_csp
-            RegionStore u8x1 10 %n_facts $f69_cbb
-            %n_facts = Add %n_facts 1
-            Br 0
-          End
-        End
         $f69_midok = CmpGt %mid 0
         If $f69_midok
-          Call 90(%slot, %mid, %olen)
+          Call 90(%slot, %mid)
         End
         %fi = Add %fi 1
       End
@@ -4951,7 +4961,7 @@ Block
           %mid = Call 45($f69_moff)
           $f69_mok = CmpGt %mid 0
           If $f69_mok
-            Call 90(%slot, %mid, %olen)
+            Call 90(%slot, %mid)
           End
         End
       End
@@ -5443,6 +5453,19 @@ Block
     %ext_facts = Call 60(32)
     %pii_blk = Call 60(40)
 
+    # A finished (or failed) embed job frees one place in the window
+    $f72_emb = CmpEq %op DEB_OP_EMBED_MEM
+    If $f72_emb
+      $f72_fl = RegionLoad i64x1 3 META_EMBQ_INFLIGHT
+      $f72_fl1 = Sub $f72_fl 1
+      RegionStore i64x1 3 META_EMBQ_INFLIGHT $f72_fl1
+      $f72_bad = CmpLt %status 0
+      If $f72_bad
+        Call 93(LOG_EMB_FAIL.off, LOG_EMB_FAIL.len, %status)
+      End
+      Br 1
+    End
+
     # Match req_id to active STATE_WAIT_DEB_INGEST, STATE_WAIT_DEB_FLUSH, or STATE_WAIT_DEB_RECALL slot
     %found = -1
     %s = 0
@@ -5698,6 +5721,7 @@ Block
     Br 0
   End
 End
+Call 92()
 End %next_req_id
 
 # Func 73: nep_server::serve(ipv4_packed, port, writer_evfd, deb_evfd) -> negative errno on setup failure
@@ -5729,6 +5753,7 @@ RegionNew i64x1 0 EPOLL_EV_CAP
 RegionNew u8x1 1 ADDR_CAP
 RegionNew u8x1 2 CONN_RX_CAP
 RegionNew i64x1 3 CONN_META_CAP
+RegionNew u8x1 47 EMBQ_BYTES
 Call http_wire::init()
 Call json::init()
 Call 84()
@@ -5881,6 +5906,7 @@ Block
       End
       Br 2
     End
+    Call 92()
 
     %i = 0
     Block
@@ -6388,6 +6414,7 @@ RegionNew i64x1 0 EPOLL_EV_CAP
 RegionNew u8x1 1 ADDR_CAP
 RegionNew u8x1 2 CONN_RX_CAP
 RegionNew i64x1 3 CONN_META_CAP
+RegionNew u8x1 47 EMBQ_BYTES
 Call http_wire::init()
 Call json::init()
 Call 84()
@@ -6577,6 +6604,7 @@ Block
     Br 0
   End
 End
+%nrid = Call 94(%epfd, %io_ep, %devfd, %nrid)
 SysClose %io_ep
 SysClose %epfd
 End 0
@@ -6939,25 +6967,21 @@ If $f89_cpbad
 End
 End %pos
 
-# Func 90: send_embed_mem(slot, mid, olen) -> 0
-# Best-effort DEB_OP_EMBED_MEM for one memory; the text is json.out[0..olen).
+# Func 90: queue_embed_mem(slot, mid) -> 0
+# Queues one memory for the background embedder. The queue entry is the DEB_OP_EMBED_MEM packet prefix:
+# op, mem_id@8, tid_len@26, tid@28. A full queue is logged, never silently ignored.
 Func 90
 local %slot = 0
 local %mid = 1
-local %olen = 2
-local %cbase = 3
-local %tbase = 4
-local %elen = 5
-local %tid_len = 6
-local %i = 7
+local %tbase = 2
+local %tid_len = 3
+local %i = 4
+local %count = 5
+local %base = 6
 
-%cbase = Mul %slot CONN_RX_STRIDE
-%tbase = Add %cbase TAIL_OFF
-$f90_mb = Mul %slot CONN_META_STRIDE
-$f90_m7 = Add $f90_mb 7
-%elen = RegionLoad i64x1 3 $f90_m7
+$f90_cb = Mul %slot CONN_RX_STRIDE
+%tbase = Add $f90_cb TAIL_OFF
 %tid_len = Call 65(%slot, TAIL_TID_LEN)
-# Zero 354B DEB_OP_EMBED_MEM header
 $f90_z = Cast u8x1 0
 %i = 0
 Block
@@ -6989,37 +7013,34 @@ Block
     Br 0
   End
 End
-Call 62(92, %elen)
+
+%count = RegionLoad i64x1 3 META_EMBQ_COUNT
+$f90_full = CmpLt %count EMBQ_CAP
+$f90_isfull = MaskNot $f90_full
+If $f90_isfull
+  Call 93(LOG_EMB_DROP.off, LOG_EMB_DROP.len, 0)
+  Return 0
+End
+$f90_head = RegionLoad i64x1 3 META_EMBQ_HEAD
+$f90_at = Add $f90_head %count
+$f90_idx = Rem $f90_at EMBQ_CAP
+%base = Mul $f90_idx EMBQ_STRIDE
 %i = 0
 Block
   Loop
-    $f90_elt = CmpLt %i %elen
-    $f90_edn = MaskNot $f90_elt
-    BrIf $f90_edn 1
-    $f90_ep1 = Add %tbase %i
-    $f90_eb = RegionLoad u8x1 2 $f90_ep1
-    $f90_edp = Add 94 %i
-    RegionStore u8x1 30 $f90_edp $f90_eb
+    $f90_clt = CmpLt %i EMBQ_STRIDE
+    $f90_cdn = MaskNot $f90_clt
+    BrIf $f90_cdn 1
+    $f90_by = RegionLoad u8x1 30 %i
+    $f90_dp = Add %base %i
+    RegionStore u8x1 47 $f90_dp $f90_by
     %i = Add %i 1
     Br 0
   End
 End
-Call 63(350, %olen)
-%i = 0
-Block
-  Loop
-    $f90_xlt = CmpLt %i %olen
-    $f90_xdn = MaskNot $f90_xlt
-    BrIf $f90_xdn 1
-    $f90_xb = RegionLoad u8x1 10 %i
-    $f90_xdp = Add EMBED_HDR_LEN %i
-    RegionStore u8x1 30 $f90_xdp $f90_xb
-    %i = Add %i 1
-    Br 0
-  End
-End
-$f90_pktl = Add EMBED_HDR_LEN %olen
-Call debounce::try_enqueue($f90_pktl)
+$f90_nc = Add %count 1
+RegionStore i64x1 3 META_EMBQ_COUNT $f90_nc
+Call 92()
 End 0
 
 # Func 91: reload_request(slot) -> 1 if parsed, 0 otherwise
@@ -7069,3 +7090,164 @@ If $f91_mcp
   Call 75()
 End
 End 1
+
+# Func 92: pump_embeds() -> 0
+# Moves queued embeds into the debounce pipeline while fewer than EMBQ_WINDOW are in flight. A full
+# channel leaves the entry queued for the next call. Overwrites srv.deb_pkt.
+Func 92
+local %count = 0
+local %flight = 1
+local %head = 2
+local %base = 3
+local %i = 4
+local %rc = 5
+
+Block
+  Loop
+    %count = RegionLoad i64x1 3 META_EMBQ_COUNT
+    $f92_some = CmpGt %count 0
+    $f92_none = MaskNot $f92_some
+    BrIf $f92_none 1
+    %flight = RegionLoad i64x1 3 META_EMBQ_INFLIGHT
+    $f92_room = CmpLt %flight EMBQ_WINDOW
+    $f92_noroom = MaskNot $f92_room
+    BrIf $f92_noroom 1
+    %head = RegionLoad i64x1 3 META_EMBQ_HEAD
+    %base = Mul %head EMBQ_STRIDE
+    $f92_z = Cast u8x1 0
+    %i = 0
+    Block
+      Loop
+        $f92_clt = CmpLt %i EMBED_HDR_LEN
+        $f92_cdn = MaskNot $f92_clt
+        BrIf $f92_cdn 1
+        $f92_in = CmpLt %i EMBQ_STRIDE
+        If $f92_in
+          $f92_sp = Add %base %i
+          $f92_by = RegionLoad u8x1 47 $f92_sp
+          RegionStore u8x1 30 %i $f92_by
+        Else
+          RegionStore u8x1 30 %i $f92_z
+        End
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %rc = Call debounce::try_enqueue(EMBED_HDR_LEN)
+    $f92_ok = CmpEq %rc 0
+    $f92_busy = MaskNot $f92_ok
+    BrIf $f92_busy 1
+    $f92_h1 = Add %head 1
+    $f92_h2 = Rem $f92_h1 EMBQ_CAP
+    RegionStore i64x1 3 META_EMBQ_HEAD $f92_h2
+    $f92_c1 = Sub %count 1
+    RegionStore i64x1 3 META_EMBQ_COUNT $f92_c1
+    $f92_f1 = Add %flight 1
+    RegionStore i64x1 3 META_EMBQ_INFLIGHT $f92_f1
+    Br 0
+  End
+End
+End 0
+
+# Func 93: log_embed(msg_off, msg_len, code) -> 0
+# Writes "<msg><tenant> memory_id=<id>[ code=<code>]" to stderr for the embed packet in srv.deb_pkt.
+# Built at the top of srv.tx, far from any response under construction.
+Func 93
+local %moff = 0
+local %mlen = 1
+local %code = 2
+local %pos = 3
+local %i = 4
+local %tl = 5
+
+%pos = Call 46(%moff, %mlen, EMBQ_LOG_OFF)
+%tl = Call 60(26)
+%tl = BitAnd %tl 127
+%i = 0
+Block
+  Loop
+    $f93_lt = CmpLt %i %tl
+    $f93_dn = MaskNot $f93_lt
+    BrIf $f93_dn 1
+    $f93_sp = Add 28 %i
+    $f93_b = RegionLoad u8x1 30 $f93_sp
+    RegionStore u8x1 5 %pos $f93_b
+    %pos = Add %pos 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+%pos = Call 46(LOG_EMB_ID.off, LOG_EMB_ID.len, %pos)
+$f93_mid = Call 60(8)
+%pos = Call http_wire::tx_append_i64($f93_mid, %pos)
+$f93_hasc = CmpLt %code 0
+If $f93_hasc
+  %pos = Call 46(LOG_EMB_CODE.off, LOG_EMB_CODE.len, %pos)
+  %pos = Call http_wire::tx_append_i64(%code, %pos)
+End
+$f93_nl = Cast u8x1 10
+RegionStore u8x1 5 %pos $f93_nl
+%pos = Add %pos 1
+$f93_n = Sub %pos EMBQ_LOG_OFF
+SysWrite 2 5 EMBQ_LOG_OFF $f93_n
+End 0
+
+# Func 94: drain_embeds(epfd, io_ep, deb_evfd, next_req_id) -> next_req_id
+# Stdio mode ends at stdin EOF, often right after a save: finish the queued embeds before the workers
+# stop. Gives up, and says so, when nothing completes for EMBQ_EXIT_STALL_NS.
+Func 94
+local %epfd = 0
+local %io_ep = 1
+local %devfd = 2
+local %nrid = 3
+local %left = 4
+local %prev = 5
+local %since = 6
+local %now = 7
+
+%prev = -1
+%since = SysClockGettime CLOCK_MONOTONIC
+Block
+  Loop
+    Call 92()
+    $f94_c = RegionLoad i64x1 3 META_EMBQ_COUNT
+    $f94_f = RegionLoad i64x1 3 META_EMBQ_INFLIGHT
+    %left = Add $f94_c $f94_f
+    $f94_some = CmpGt %left 0
+    $f94_done = MaskNot $f94_some
+    BrIf $f94_done 1
+    %now = SysClockGettime CLOCK_MONOTONIC
+    $f94_same = CmpEq %left %prev
+    $f94_moved = MaskNot $f94_same
+    If $f94_moved
+      %prev = Add %left 0
+      %since = Add %now 0
+    End
+    $f94_idle = Sub %now %since
+    $f94_wait = CmpLt $f94_idle EMBQ_EXIT_STALL_NS
+    $f94_stall = MaskNot $f94_wait
+    BrIf $f94_stall 1
+    $f94_max = ConstI64 64
+    $f94_tmo = ConstI64 MAIN_EPOLL_TMO_MS
+    $f94_ep = LocalGet 0
+    $f94_off = ConstI64 0
+    CallArg $f94_max $f94_tmo
+    $f94_nev = SysEpollWait $f94_ep 0 $f94_off
+    %nrid = Call 72(%epfd, %io_ep, %devfd, %nrid)
+    Br 0
+  End
+End
+$f94_c2 = RegionLoad i64x1 3 META_EMBQ_COUNT
+$f94_f2 = RegionLoad i64x1 3 META_EMBQ_INFLIGHT
+%left = Add $f94_c2 $f94_f2
+$f94_leftover = CmpGt %left 0
+If $f94_leftover
+  %now = Call 46(LOG_EMB_EXIT.off, LOG_EMB_EXIT.len, EMBQ_LOG_OFF)
+  %now = Call http_wire::tx_append_i64(%left, %now)
+  $f94_nl = Cast u8x1 10
+  RegionStore u8x1 5 %now $f94_nl
+  %now = Add %now 1
+  $f94_n = Sub %now EMBQ_LOG_OFF
+  SysWrite 2 5 EMBQ_LOG_OFF $f94_n
+End
+End %nrid
