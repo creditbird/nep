@@ -229,7 +229,7 @@ Xuất 9 hàm trả về `rul_abi_result_t` (bắt lỗi biên fail-closed `-1..
 
 ## Hiệu năng thực đo
 
-Đo bằng nhị phân `nepd 0.2.1` `x86_64` do CI dựng (Rul `1.3.1`, `570.2 kB` = 570.224 byte, `54 / 64` region tĩnh của Rul) trên Intel Core i7-1195G7 @ 2.90 GHz (8 luồng, 23 GiB RAM, Linux 7.3.8). Máy không rảnh (tải trung bình 1 phút `7`–`11`). Mỗi giá trị là trung vị của 5 lần chạy trọn bộ E2E (mỗi lượt: 100 request context, 50 recall, 50 ingest, mỗi hook chạy 120 lần). `VmRSS` trung vị của server sau các bài test HTTP là `49.240 kB` (khoảng `48 MiB`).
+Đo bằng nhị phân `nepd 0.2.1` `x86_64` do CI dựng (Rul `1.3.1`, `570.2 kB` = 570.224 byte, `54 / 64` region tĩnh của Rul) trên Intel Core i7-1195G7 @ 2.90 GHz (8 luồng, 23 GiB RAM, Linux 7.3.8). Máy không rảnh (tải trung bình 1 phút `7`–`11`). Mỗi giá trị là trung vị của 5 lần chạy trọn bộ E2E (mỗi lượt: 100 request context, 50 recall, 50 ingest, mỗi hook chạy 120 lần), riêng dòng `on-stop` đo bằng một script riêng chạy 120 lượt. `VmRSS` trung vị của server sau các bài test HTTP là `49.240 kB` (khoảng `48 MiB`); một đợt đo khác gồm 3 lượt cho `54.028`–`55.348 kB`.
 
 | Tác vụ | p50 | p95 | Ghi chú |
 | :--- | ---: | ---: | :--- |
