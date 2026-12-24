@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The PII guard also rejects a backticked `bearer` token wrapped in brackets, quotes or emphasis marks (#60). A git SHA or UUID written that way right after `bearer` is now rejected too, as the plain backticked form already was.
 - Saves made faster than the embedder keeps up are no longer left without an embedding: pending embeddings now wait in an in-memory queue (up to 16384; anything beyond is logged), `nepd mcp` finishes them before exiting, and failed embeddings are logged. The queue is not persisted: stopping `nepd serve` still drops embeddings that are waiting, and those memories stay searchable by text only (#50, #64).
 - Content-only saves no longer slow down as an entity grows: the duplicate lookup uses a partial index on the text of active facts, created on the next open of an existing database. Databases with many such facts grow by about 23-28% (#35).
 
