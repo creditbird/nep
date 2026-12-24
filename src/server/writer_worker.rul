@@ -1,11 +1,15 @@
 # NEP Wave 3: Multi-Tenant Single-Writer SQLite Worker Task & Bounded MPMC Channel IPC
-# Capability: cap TASK|NET|FFI|FS_READ|STDIO|DIVERGE
+# Capability: cap TASK|NET|CLOCK|FFI|FS_READ|STDIO|DIVERGE
 # (4 exported regions: srv.writer_pkt, srv.resp_pkt, srv.wal_buf, srv.wal_state)
 #
 # WAL size limit (#51): SQLite's auto-checkpoint cannot restart the WAL while a long-lived
 # reader holds an old snapshot, so the file grows without bound. Before a write operation the
-# writer checks its size; above WAL_HARD_BYTES it runs a TRUNCATE checkpoint and, while that
-# fails, rejects write operations with 503.
+# writer checks its size; above WAL_SOFT_BYTES it tries a RESTART checkpoint that never waits (all
+# tenants share this thread), and above WAL_HARD_BYTES, while that fails, rejects writes with 503.
+#
+# Never TRUNCATE here: a kill during the truncation can leave a prefix of the old WAL (seen on btrfs),
+# which is replayed over the checkpointed database. After RESTART, SQLite writes a header with new
+# salts first and only then shrinks the file to journal_size_limit, so leftovers are ignored.
 #
 # Architecture:
 #   - One dedicated OS thread spawned via TaskSpawn owns the writer tenant_pool
@@ -37,7 +41,7 @@
 #   [32..40) out_len (i64 LE)
 #   [40..)   binary payload copied from nep.bt_buf[524312..524312+out_len)
 
-cap TASK|NET|FFI|FS_READ|STDIO|DIVERGE
+cap TASK|NET|CLOCK|FFI|FS_READ|STDIO|DIVERGE
 default fg=1 pol=simd
 
 const WRITER_PKT_CAP = 524288
@@ -59,18 +63,24 @@ const CHAN_REQ = 0
 const CHAN_RESP = 1
 const CHAN_EXT_WRITER_ACK = 2
 
+const WAL_SOFT_BYTES = 402653184
 const WAL_HARD_BYTES = 536870912
-# How long the TRUNCATE checkpoint waits for short reads to finish
-const WAL_BUSY_MS = 100
+# Pause between checkpoint attempts of one tenant after a failed one
+const WAL_RETRY_NS = 100000000
 
 # srv.wal_buf: [8..)=database path (NUL) or "<path>-wal", [4200..)=constant strings
 const WAL_BUF_CAP = 8192
 const WAL_PATH_OFF = 8
 const WAL_PATH_MAX = 4000
 const WAL_STR_OFF = 4200
-# srv.wal_state (i64): [1]=refusing, [2..10)=stat, [12]=checkpoint out
-const WAL_STATE_CAP = 16
-const CKPT_TRUNCATE = 3
+# srv.wal_state (i64): [2..10)=stat, [12]=checkpoint out, then one entry per tenant pool slot:
+# [16..32)=db handle, [32..48)=next checkpoint attempt (ns), [48..64)=refusing (logged)
+const WAL_STATE_CAP = 64
+const WAL_DB_BASE = 16
+const WAL_NEXT_BASE = 32
+const WAL_REFUSING_BASE = 48
+const CKPT_RESTART = 2
+const CLOCK_MONOTONIC = 1
 const EFD_FLAGS = 526336
 
 const OP_INIT_POOL = 1
@@ -227,7 +237,7 @@ func_region_effect func=20 slots=0,2..=7,12..=15 pre=owned post=owned
 func_region_effect func=21 slot=2 pre=owned post=owned
 func_region_effect func=22 slots=0..=15 pre=owned post=owned
 func_region_effect func=31 slot=2 pre=owned post=owned
-func_region_effect func=32 slots=3,14,15 pre=owned post=owned
+func_region_effect func=32 slots=3,12,14,15 pre=owned post=owned
 func_region_effect func=33 slot=14 pre=owned post=owned
 
 # Exported function region effects (exact frozen ABI)
@@ -1183,6 +1193,7 @@ local %db = 0
 local %n = 1
 local %rc = 2
 local %size = 3
+local %slot = 4
 
 %db = RegionLoad i64x1 3 0
 $f32_nodb = CmpEq %db 0
@@ -1228,16 +1239,42 @@ If $f32_have
   %size = RegionLoad i64x1 15 2
 End
 
-$f32_over = CmpGt %size WAL_HARD_BYTES
-If $f32_over
-  $f32_t0 = ConstI64 WAL_BUSY_MS
+# Back-off and the log-once flag are kept per tenant pool slot (nep.tp_meta[2] = active slot)
+%slot = RegionLoad i64x1 12 2
+%slot = BitAnd %slot 15
+$f32_kd = Add WAL_DB_BASE %slot
+$f32_kn = Add WAL_NEXT_BASE %slot
+$f32_kr = Add WAL_REFUSING_BASE %slot
+$f32_owner = RegionLoad i64x1 15 $f32_kd
+$f32_same = CmpEq $f32_owner %db
+$f32_other = MaskNot $f32_same
+If $f32_other
+  RegionStore i64x1 15 $f32_kd %db
+  RegionStore i64x1 15 $f32_kn 0
+  RegionStore i64x1 15 $f32_kr 0
+End
+
+$f32_big = CmpGt %size WAL_SOFT_BYTES
+$f32_small = MaskNot $f32_big
+If $f32_small
+  RegionStore i64x1 15 $f32_kr 0
+  Return 0
+End
+
+$f32_now = SysClockGettime CLOCK_MONOTONIC
+$f32_next = RegionLoad i64x1 15 $f32_kn
+$f32_wait = CmpLt $f32_now $f32_next
+$f32_due = MaskNot $f32_wait
+If $f32_due
+  # No busy handler: a reader makes the checkpoint fail at once instead of stalling every tenant
+  $f32_t0 = ConstI64 0
   FfiCall i64x1 a=4 b=%db c=$f32_t0 d=none
   RegionStore i64x1 15 12 0
   $f32_coff = ConstI64 12
   $f32_clen = ConstI64 1
   $f32_nlog = FfiBuf i64x1 a=15 b=ptr_mut c=$f32_coff d=$f32_clen
   $f32_zdb = ConstI64 0
-  $f32_mode = ConstI64 CKPT_TRUNCATE
+  $f32_mode = ConstI64 CKPT_RESTART
   $f32_nck = ConstI64 0
   $f32_h = LocalGet 0
   CallArg i64x1 proof=1 a=$f32_nlog b=$f32_nck c=none
@@ -1246,24 +1283,32 @@ If $f32_over
   $f32_t1 = ConstI64 5000
   FfiCall i64x1 a=4 b=%db c=$f32_t1 d=none
   $f32_ok = CmpEq %rc 0
-  $f32_stuck = MaskNot $f32_ok
-  If $f32_stuck
-    $f32_was = RegionLoad i64x1 15 1
-    $f32_first = CmpEq $f32_was 0
-    If $f32_first
-      Call 33(WAL_STR_OFF, S_REFUSE.off, S_REFUSE.len)
-      RegionLease u8x1 14
-      $f32_err = ConstI64 2
-      $f32_eoff = ConstI64 WAL_STR_OFF
-      $f32_elen = ConstI64 S_REFUSE.len
-      SysWrite i64x1 a=$f32_err b=14 c=$f32_eoff d=$f32_elen
-      RegionEndLease u8x1 14
-      RegionStore i64x1 15 1 1
-    End
-    Return -503
+  If $f32_ok
+    # The file shrinks when the next write commits
+    RegionStore i64x1 15 $f32_kn 0
+    RegionStore i64x1 15 $f32_kr 0
+    Return 0
   End
+  $f32_later = Add $f32_now WAL_RETRY_NS
+  RegionStore i64x1 15 $f32_kn $f32_later
 End
-RegionStore i64x1 15 1 0
+
+$f32_over = CmpGt %size WAL_HARD_BYTES
+If $f32_over
+  $f32_was = RegionLoad i64x1 15 $f32_kr
+  $f32_first = CmpEq $f32_was 0
+  If $f32_first
+    Call 33(WAL_STR_OFF, S_REFUSE.off, S_REFUSE.len)
+    RegionLease u8x1 14
+    $f32_err = ConstI64 2
+    $f32_eoff = ConstI64 WAL_STR_OFF
+    $f32_elen = ConstI64 S_REFUSE.len
+    SysWrite i64x1 a=$f32_err b=14 c=$f32_eoff d=$f32_elen
+    RegionEndLease u8x1 14
+    RegionStore i64x1 15 $f32_kr 1
+  End
+  Return -503
+End
 End 0
 
 # Func 33: wal_put(dst_off, src_off, len) -> 0 (constant string + NUL into srv.wal_buf)
