@@ -239,12 +239,32 @@ link_nepd_darwin() {
   link_nepd build/darwin-src "$1"
 }
 
+# Writes build/linux-aarch64-src and links the Linux aarch64 variant of nepd from it.
+link_nepd_linux_aarch64() {
+  ./scripts/linux_aarch64_overlay.sh build/linux-aarch64-src
+  link_nepd build/linux-aarch64-src "$1"
+}
+
+# The variant this machine runs: aarch64-macos, aarch64 (Linux) or x86_64.
+host_variant() {
+  case "$(uname -s)/$(uname -m)" in
+    Darwin/*) echo "aarch64-macos" ;;
+    */aarch64 | */arm64) echo "aarch64" ;;
+    *) echo "x86_64" ;;
+  esac
+}
+
+# link_nepd_target <target> <output.rl>: link the source variant for a --target value.
+link_nepd_target() {
+  case "$1" in
+    *macos) link_nepd_darwin "$2" ;;
+    aarch64) link_nepd_linux_aarch64 "$2" ;;
+    *) link_nepd src "$2" ;;
+  esac
+}
+
 cmd_build() {
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    link_nepd_darwin build/nepd.rl
-  else
-    link_nepd src build/nepd.rl
-  fi
+  link_nepd_target "$(host_variant)" build/nepd.rl
 
   echo "==> Compiling native binary build/nepd..."
   "$RUL_BIN" build --optimize -o build/nepd build/nepd.rl
@@ -266,7 +286,8 @@ cmd_cross() {
     exit 1
   fi
 
-  local entry target pattern out desc rl
+  local entry target pattern out desc rl host
+  host="$(host_variant)"
   for entry in "${CROSS_TARGETS[@]}"; do
     target="${entry%%:*}"
     pattern="${entry#*:}"
@@ -276,10 +297,13 @@ cmd_cross() {
     fi
     echo "==> Cross-compiling ${out} (--target ${target})..."
     rm -f "$out"
+    # build/nepd.rl is the host variant; reuse it only for targets sharing its sources
+    # (x86_64 and x86_64-windows are both built from src/ unchanged).
     rl="build/nepd.rl"
-    if [[ "$target" == *macos* ]]; then
+    if [[ "$target" == *macos* || "$target" == "aarch64" ||
+      ("$host" != "x86_64" && "$target" != "$host") ]]; then
       rl="build/nepd-${target}.rl"
-      link_nepd_darwin "$rl"
+      link_nepd_target "$target" "$rl"
     fi
     "$RUL_BIN" build --optimize --target "$target" -o "$out" "$rl"
     if [[ ! -s "$out" ]]; then

@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With an embedder configured, memories saved through MCP `memory_save` (`POST /mcp` and `nepd mcp`) are now embedded, like those saved through `/v1/ingest` (#37).
 - A macOS build from source now uses Darwin libc symbols, constants and struct layouts for the paths above; the previous `aarch64-macos` executable imported symbols that `libSystem` does not provide (#25).
 
+- On Linux `aarch64`, `sync-canonical` failed and `serve --data-dir` did not start, because `x86_64` `openat` flags and `struct stat` layout were used (#48).
+
 ### Known limitations
 - macOS support is partial: no binary is published, and outbound connections (LLM extraction, embeddings, Qdrant, the CLI's running-server probe) are not ported (#25).
 
