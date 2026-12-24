@@ -30,7 +30,7 @@
 
 NEP gives AI assistants and customer-facing bots long-term memory that stays fast, accurate, and private on your own machine.
 
-It ships as one `~570 kB` native binary (`nepd`) backed by a single SQLite (`WAL` + `FTS5`) database — no Docker, no graph database, and zero LLM calls on the read path.
+It ships as one `~590 kB` native binary (`nepd`) backed by a single SQLite (`WAL` + `FTS5`) database — no Docker, no graph database, and zero LLM calls on the read path.
 
 ## Why NEP
 
@@ -59,7 +59,7 @@ Grab the latest release from [GitHub Releases](https://github.com/creditbird/nep
 | Platform | Binary | Verification |
 | :--- | :--- | :--- |
 | Linux `x86_64` | `nepd-x86_64` | Full CI + E2E verified |
-| Linux `aarch64` | `nepd-aarch64` | Cross-compiled ELF64 |
+| Linux `aarch64` | `nepd-aarch64` | Full CI + E2E verified (native arm64 runner) |
 | macOS Apple Silicon | — (build from source) | CI build + smoke test only; partial ([#25](https://github.com/creditbird/nep/issues/25)) |
 | Windows `x86_64` | — | Not supported yet ([#21](https://github.com/creditbird/nep/issues/21)) |
 | C-ABI Library (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 83/83 C-ABI checks |
@@ -240,7 +240,7 @@ Measured with the `nepd 0.2.1` `x86_64` binary built by CI (Rul `1.3.1`, `570.2 
 | `nepd hook pre-invocation` (cold start, seeded DB) | `6.76 ms` | `7.95 ms` | Full `fork` + `exec` + hybrid recall (120 runs) |
 | `nepd hook on-stop` (cold start, 2 steps) | `6.19 ms` | `8.88 ms` | Full `fork` + `exec` + PII check + SQLite write |
 
-Verification suite: `24/24` static `O(N)` module checks, `104/104` bit-exact `Tier 0 == Native AOT` differential assertions, `83/83` C-ABI checks, and full HTTP/MCP/Hook E2E tests.
+Verification suite: `24/24` static `O(N)` module checks, `108/108` bit-exact `Tier 0 == Native AOT` differential assertions, `83/83` C-ABI checks, and full HTTP/MCP/Hook E2E tests.
 
 ### LongMemEval-S Retrieval (`n = 470`, `$0` API cost)
 
