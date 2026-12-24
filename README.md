@@ -167,7 +167,7 @@ NEP_LLM_API_KEY="$OPENAI_API_KEY" nepd serve \
 ```
 
 - **Providers**: LLM supports `openai` (OpenAI-compatible) and `gemini`; embeddings support `ollama`, `openai`, and `gemini` with `--embed-codec f32|sq8|f64`.
-- **Sq8 fast-scan is opt-in**: recall uses the scalar scan by default because it is currently faster; enable fast-scan with `--sq8-fast-scan-threshold <n>` or `NEP_SQ8_FAST_SCAN_THRESHOLD` (`0` = off).
+- **Sq8 fast-scan is opt-in**: recall uses the scalar scan by default because fast-scan has not shown a reliable speedup; enable fast-scan with `--sq8-fast-scan-threshold <n>` or `NEP_SQ8_FAST_SCAN_THRESHOLD` (`0` = off).
 - **Multi-tenancy**: Pass `--data-dir <dir>` (`NEP_DATA_DIR`) and route tenants via `X-Tenant-Id` or JSON `tenant_id` (`^[A-Za-z0-9_-]{1,64}$`). Single-file `--db` remains the default.
 - **Linux Btrfs tip**: Run `chattr +C ./data` before creating SQLite WAL files to prevent Copy-on-Write write-amplification spikes.
 
@@ -211,6 +211,22 @@ Measured on Linux `x86_64` (release `build/nepd`, `426.8 KB` native AVX2 binary,
 | `nepd hook on-stop` (cold start, 2 steps) | `2.69 ms` | `3.53 ms` | Full `fork` + `exec` + PII check + SQLite write |
 
 Verification suite: `21/21` static `O(N)` module checks, `102/102` bit-exact `Tier 0 == Native AOT` differential assertions, `83/83` C-ABI checks, and full HTTP/MCP/Hook E2E tests.
+
+### LongMemEval-S Retrieval (`n = 470`, `$0` API cost)
+
+Pure session-level retrieval evaluated locally on [LongMemEval-S](benchmarks/LONGMEMEVAL.md) (470 non-abstention questions, 22,419 sessions, `Xenova/all-MiniLM-L6-v2` local ONNX, identical vectors across engines):
+
+| Config | R@5 | R@10 | R@20 | NDCG@10 | MRR | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nep-fts5` (0 embedder, 0 LLM) | `94.9%` | `98.5%` | `99.4%` | `88.7%` | `89.9%` | `97.7 MB` |
+| `nep-hybrid-f32` (all chunks) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | **`90.7%`** | `123.1 MB` |
+| `nep-hybrid-sq8` (scalar, default) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | `90.6%` | `113.3 MB` |
+| `nep-hybrid-sq8-fast-scan` (fast-scan forced) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | **`90.7%`** | `112.7 MB` |
+| `nep-hybrid-f32-first-chunk` (512-char fair baseline) | `96.6%` | `97.9%` | **`99.6%`** | `88.5%` | `89.7%` | `117.9 MB` |
+| `agentmemory-bm25` (`v0.9.16`, in-process) | `88.3%` | `95.1%` | `98.5%` | `74.1%` | `72.5%` | `244.6 MB` |
+| `agentmemory-hybrid` (`v0.9.16`, in-process) | `95.3%` | `98.5%` | `99.4%` | `88.1%` | `88.2%` | `290.6 MB` |
+
+See [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md) for full methodology, per-question-type breakdown, PII guardrail accounting (`1.24%` chunks rejected), latency/DB telemetry, and reproduction steps. *(Measures retrieval recall only, not end-to-end LLM QA accuracy. All rows are the median of 5 runs. Peak RSS is not like-for-like: NEP rows count only the `nepd` server process, `agentmemory` rows count the whole Bun harness process, including the runtime and question data. Sq8 fast-scan is off by default (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`): QA measured it `~11–25%` slower at p50; this benchmark shows no reliable latency difference. See the benchmark page.)*
 
 ## Build from Source
 

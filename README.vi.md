@@ -167,7 +167,7 @@ NEP_LLM_API_KEY="$OPENAI_API_KEY" nepd serve \
 ```
 
 - **Nhà cung cấp hỗ trợ**: LLM hỗ trợ `openai` (tương thích OpenAI) và `gemini`; Embedding hỗ trợ `ollama`, `openai`, `gemini` với `--embed-codec f32|sq8|f64`.
-- **Sq8 fast-scan phải bật thủ công**: mặc định recall quét thường vì hiện nhanh hơn; bật fast-scan bằng `--sq8-fast-scan-threshold <n>` hoặc `NEP_SQ8_FAST_SCAN_THRESHOLD` (`0` = tắt).
+- **Sq8 fast-scan phải bật thủ công**: mặc định recall quét thường vì fast-scan chưa cho thấy tăng tốc ổn định; bật fast-scan bằng `--sq8-fast-scan-threshold <n>` hoặc `NEP_SQ8_FAST_SCAN_THRESHOLD` (`0` = tắt).
 - **Đa khách hàng (Multi-tenant)**: Truyền `--data-dir <dir>` (`NEP_DATA_DIR`) và định tuyến theo header `X-Tenant-Id` hoặc trường `tenant_id` (`^[A-Za-z0-9_-]{1,64}$`). Chế độ đơn tệp `--db` vẫn là mặc định.
 - **Lưu ý hệ thống tệp Btrfs trên Linux**: Chạy `chattr +C ./data` trước khi tạo DB SQLite WAL để tránh tăng đột biến độ trễ ghi do Copy-on-Write.
 
@@ -211,6 +211,22 @@ Xuất 9 hàm trả về `rul_abi_result_t` (bắt lỗi biên fail-closed `-1..
 | `nepd hook on-stop` (khởi động lạnh, 2 bước) | `2.69 ms` | `3.53 ms` | Gồm toàn bộ `fork` + `exec` + lọc PII + ghi SQLite |
 
 Kiểm chứng tự động: `21/21` kiểm tra tĩnh `O(N)`, `102/102` kiểm thử song song `Tier 0 == Native AOT` khớp từng bit, `83/83` bài kiểm tra C-ABI và bộ E2E HTTP/MCP/Hook đầy đủ.
+
+### Truy xuất LongMemEval-S (`n = 470`, chi phí API `$0`)
+
+Đo chất lượng truy xuất cấp phiên trực tiếp trên máy với [LongMemEval-S](benchmarks/LONGMEMEVAL.md) (470 câu hỏi có đáp án, 22.419 phiên hội thoại, embedding `Xenova/all-MiniLM-L6-v2` chạy ONNX cục bộ, dùng chung bộ vector cho mọi cấu hình):
+
+| Cấu hình | R@5 | R@10 | R@20 | NDCG@10 | MRR | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nep-fts5` (không embedder, 0 LLM) | `94.9%` | `98.5%` | `99.4%` | `88.7%` | `89.9%` | `97.7 MB` |
+| `nep-hybrid-f32` (nhúng mọi chunk) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | **`90.7%`** | `123.1 MB` |
+| `nep-hybrid-sq8` (scalar, mặc định) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | `90.6%` | `113.3 MB` |
+| `nep-hybrid-sq8-fast-scan` (ép bật fast-scan) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | **`90.7%`** | `112.7 MB` |
+| `nep-hybrid-f32-first-chunk` (512 ký tự đầu, so ngang) | `96.6%` | `97.9%` | **`99.6%`** | `88.5%` | `89.7%` | `117.9 MB` |
+| `agentmemory-bm25` (`v0.9.16`, in-process) | `88.3%` | `95.1%` | `98.5%` | `74.1%` | `72.5%` | `244.6 MB` |
+| `agentmemory-hybrid` (`v0.9.16`, in-process) | `95.3%` | `98.5%` | `99.4%` | `88.1%` | `88.2%` | `290.6 MB` |
+
+Xem đầy đủ phương pháp đo, phân tách 6 nhóm câu hỏi, thống kê lọc PII (`1.24%` chunk bị từ chối), độ trễ/dung lượng DB và lệnh chạy lại tại [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md). *(Chỉ đo recall truy xuất, không phải độ chính xác QA đầu-cuối có LLM. Mọi dòng là trung vị của 5 lần chạy. Peak RSS không cùng cách đo: dòng NEP chỉ tính tiến trình server `nepd`, dòng `agentmemory` tính cả tiến trình harness Bun, gồm runtime và dữ liệu câu hỏi. Sq8 fast-scan mặc định tắt (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`): QA đo thấy p50 chậm hơn `~11–25%`; benchmark này không thấy chênh lệch độ trễ ổn định. Xem trang benchmark.)*
 
 ## Tự biên dịch từ mã nguồn
 
