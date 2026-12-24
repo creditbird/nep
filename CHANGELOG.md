@@ -7,10 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- CI builds NEP on a `macos-latest` (Apple Silicon) runner and runs a smoke test: `--version`, save and recall, `sync-canonical`, and `serve --data-dir` (#25).
+
 ### Fixed
 - With an embedder configured, memories saved through MCP `memory_save` (`POST /mcp` and `nepd mcp`) are now embedded, like those saved through `/v1/ingest` (#37).
 - The PII guard no longer misses a single-case hex token after a bare backticked `bearer` when sentence dots follow it inside the backticks (#49).
 - `nepd connect` warns, naming the config file, event and hook position (never the command), when an event has several NEP hooks or when the hook also sits in quoted text handed to another program (`ssh`, `trap`, `echo … | sh`, …). Nothing is removed. A Claude Code hook event is reported as `written`, not `unchanged`, when its managed hook changed next to a custom one (#57).
+- A macOS build from source now uses Darwin libc symbols, constants and struct layouts for the paths above; the previous `aarch64-macos` executable imported symbols that `libSystem` does not provide (#25).
+
+### Known limitations
+- macOS support is partial: no binary is published, and outbound connections (LLM extraction, embeddings, Qdrant, the CLI's running-server probe) are not ported (#25).
 
 ## [0.2.1] - 2026-12-24
 
