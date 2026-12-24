@@ -34,10 +34,11 @@ async function download(url: string, dest: string) {
 
 mkdirSync(PREPARED, { recursive: true });
 if (!existsSync(FILE)) await download(URL_, FILE);
-const raw: any[] = JSON.parse(readFileSync(FILE, "utf8"));
-const digest = sha(readFileSync(FILE, "utf8"));
+const text = readFileSync(FILE, "utf8");
+const digest = sha(text);
 console.log(`dataset sha256 ${digest}`);
 if (digest !== SHA256) throw new Error(`dataset sha256 mismatch, expected ${SHA256}; delete ${FILE} and rerun`);
+const raw: any[] = JSON.parse(text);
 
 const cache = new Map<string, string>();
 if (existsSync(CACHE)) {

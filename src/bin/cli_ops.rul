@@ -2875,6 +2875,23 @@ If $f49_mbad
   Return 2
 End
 
+# an id starting with "--" is a mistyped option (`save --content ...`)
+$f49_dash_long = CmpGt %ent_len 1
+If $f49_dash_long
+  $f49_dash_h0 = RegionLoad u8x1 4 OFF_ENT
+  $f49_dash_h1p = Add OFF_ENT 1
+  $f49_dash_h1 = RegionLoad u8x1 4 $f49_dash_h1p
+  $f49_dash_c0 = Cast $f49_dash_h0
+  $f49_dash_c1 = Cast $f49_dash_h1
+  $f49_dash_d0 = CmpEq $f49_dash_c0 45
+  $f49_dash_d1 = CmpEq $f49_dash_c1 45
+  $f49_dash_opt = MaskAnd $f49_dash_d0 $f49_dash_d1
+  If $f49_dash_opt
+    Call 31(2, ERR_ENT.off, ERR_ENT.len)
+    Return 2
+  End
+End
+
 # PII check before opening DB
 %i = 0
 Block
