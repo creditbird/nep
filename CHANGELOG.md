@@ -7,19 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-24
+
 ### Added
+- CI builds and runs the full E2E suite and a smoke test on a native Linux `aarch64` runner (#48).
 - CI builds NEP on a `macos-latest` (Apple Silicon) runner and runs a smoke test: `--version`, save and recall, `sync-canonical`, and `serve --data-dir` (#25).
+- CI checks the imported symbols of the macOS and Windows cross-builds, not only their file format (#21).
 
 ### Fixed
+- On Linux `aarch64`, `sync-canonical` failed and `serve --data-dir` did not start, because `x86_64` `openat` flags and `struct stat` layout were used. The published 0.2.1 `nepd-aarch64` is affected (#48).
 - With an embedder configured, memories saved through MCP `memory_save` (`POST /mcp` and `nepd mcp`) are now embedded, like those saved through `/v1/ingest` (#37).
+- MCP `memory_recall` returns the top-ranked hits that fit instead of `response_too_large` when stored content is long (#36).
+- `nepd import --format agentmemory` no longer closes a current record, or a memory created from an imported session, when the export is imported again (#39).
+- The PII guard rejects fewer ordinary notes that mention a backticked `bearer`, and now catches bearer tokens in Python f-strings, YAML block scalars, concatenated string literals, after a non-breaking space and in quotes. Some placeholder exemptions are narrower (#23).
 - The PII guard no longer misses a single-case hex token after a bare backticked `bearer` when sentence dots follow it inside the backticks (#49).
+- `nepd connect claude-code` recognises hand-written hooks (extra spaces, a binary path, redirections, chained commands) and keeps shell syntax after `--db` / `--format` when upgrading them; hooks it cannot rewrite safely are reported as `unchanged` (#22).
+- `nepd connect codex` accepts a `config.toml` with escaped keys that do not concern NEP (#22).
+- `nepd connect` treats a quoted `nepd` path as the same hook instead of adding a second one (#52).
+- `nepd connect` updates every managed hook on an event, and a command that only mentions the hook (`echo`, a comment) no longer prevents installing it (#55).
 - `nepd connect` warns, naming the config file, event and hook position (never the command), when an event has several NEP hooks or when the hook also sits in quoted text handed to another program (`ssh`, `trap`, `echo … | sh`, …). Nothing is removed. A Claude Code hook event is reported as `written`, not `unchanged`, when its managed hook changed next to a custom one (#57).
-- A macOS build from source now uses Darwin libc symbols, constants and struct layouts for the paths above; the previous `aarch64-macos` executable imported symbols that `libSystem` does not provide (#25).
-
-- On Linux `aarch64`, `sync-canonical` failed and `serve --data-dir` did not start, because `x86_64` `openat` flags and `struct stat` layout were used (#48).
+- A macOS build from source now uses Darwin libc symbols, constants and struct layouts; the previous `aarch64-macos` executable imported symbols that `libSystem` does not provide (#25).
 
 ### Known limitations
-- macOS support is partial: no binary is published, and outbound connections (LLM extraction, embeddings, Qdrant, the CLI's running-server probe) are not ported (#25).
+- macOS support is partial: no binary is published, only a smoke test runs, and outbound connections (LLM extraction, embeddings, Qdrant, the CLI's running-server probe) are not ported (#25).
+- Windows is not supported and no Windows binary is published: the cross-built executable exits at launch with `0xC0000139` (#21).
+- Content-only saves slow down as one entity grows (#35).
+- When more tenants than `--tenant-pool-size` save concurrently, some records are stored without an embedding and nothing reports it (#50).
+- Under a continuous stream of saves, individual calls occasionally stall for 0.1 to 3 seconds (#51).
+- The PII guard misses a bearer token wrapped in brackets, quotes or emphasis marks around the backticks (#60).
 
 ## [0.2.1] - 2026-12-24
 
@@ -90,7 +105,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Async Extraction & Multi-Tenancy**: Sliding-window debounce queue (`30 s` / `6` messages / `session_end`), 1-call structured LLM extractor (OpenAI-compatible & Gemini), HTTP/TLS embedding client (Ollama / OpenAI / Gemini) with SSRF guards, secret zeroization, circuit breaker & offline FTS5 fallback, and multi-tenant LRU SQLite WAL pool (`--data-dir`, `X-Tenant-Id`).
 - **MCP Server, CLI Hooks, Qdrant & C-ABI**: Dual-transport MCP server (`nepd mcp` over `stdio` and `POST /mcp` Streamable HTTP, 5 tools), CLI lifecycle hooks (`nepd hook session-start|pre-invocation|on-stop`) with ready-made plugin in `plugins/nep/`, optional Qdrant REST adapter, `RLFX v1` C-ABI shared library (`libnep_core.so` + `nep_core.h`, `83/83` boundary checks), and 4-target AOT release binaries (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`).
 
-[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/creditbird/nep/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/creditbird/nep/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/creditbird/nep/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/creditbird/nep/releases/tag/v0.1.0
