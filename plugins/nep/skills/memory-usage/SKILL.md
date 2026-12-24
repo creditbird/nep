@@ -24,7 +24,10 @@ NEP stores bi-temporal long-term memory per entity in a local SQLite WAL databas
    - *MCP-only or deeper lookup*: call `memory_recall` with a focused natural-language query (supports exact IDs like `#DH12345`, Vietnamese diacritics, and temporal history queries such as "previously" / "before").
 3. **Save durable facts and decisions**
    - *Hook-enabled agents*: `Stop` (`nepd hook on-stop`) records completed turns automatically.
-   - *MCP-only or explicit facts*: call `memory_save` with `content` or structured `facts` (`tier`: `core`, `preference`, `episodic`, or `working`). Call `memory_flush` to force-flush pending debounced turns when needed, and `memory_sync_canonical` after updating configured canonical SOP Markdown files.
+   - *MCP-only or explicit facts*: call `memory_save` with `content` or structured `facts` (`tier`: `core`, `preference`, `episodic`, or `working`). What happens to `content` depends on the server:
+     - **LLM configured**: the turn is queued and facts are extracted asynchronously (call `memory_flush` to extract now).
+     - **No LLM**: `content` sent without `facts` is stored as `episodic` fact(s) and is recallable as soon as the call returns. Text over 8192 bytes is split at line or word boundaries into several facts; over 131072 bytes is rejected. Saving identical content again adds nothing.
+   - Call `memory_flush` to force-flush pending debounced turns when needed, and `memory_sync_canonical` after updating configured canonical SOP Markdown files.
 4. **Invalidate outdated facts**
    - When the user corrects a prior preference, address, or architecture decision, call `memory_invalidate_fact` on the stale `memory_id` (and save the replacement fact) instead of letting conflicting `[current]` facts accumulate.
 5. **Record feedback on recall quality**

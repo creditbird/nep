@@ -2198,7 +2198,8 @@ def check_suite(send, label):
     err, pl = tool_payload(r)
     assert not err and pl.get("count", 0) >= 1 and any(e["entity_id"] == ent for e in pl["entities"]), pl
     ent_row = [e for e in pl["entities"] if e["entity_id"] == ent][0]
-    assert ent_row["active_count"] == 1 and ent_row["tiers"]["preference"] == 1 and ent_row["updated_at"] > 0, ent_row
+    # preference fact + the content-only save from id 4 (no LLM -> episodic, #29)
+    assert ent_row["active_count"] == 2 and ent_row["tiers"]["preference"] == 1 and ent_row["tiers"]["episodic"] == 1 and ent_row["updated_at"] > 0, ent_row
     r = send(tool_call(133, "memory_flush", {}))
     err, pl = tool_payload(r)
     assert not err and pl.get("status") == "ok" and "flushed_sessions" in pl, pl
@@ -4829,6 +4830,356 @@ for mode in ("on-stop", "pre-compact"):
 assert not os.path.exists(hdb) or counts(hdb)["star"] == 0, counts(hdb)
 emb.shutdown()
 print("    PASS: CLI recall \"*\" / --all-entities, save, import and hook writes refuse \"*\"")
+PYEOF
+
+echo "==> [NEP#29] No LLM: content-only saves become recallable episodic facts (stdio, /mcp, /v1/ingest, on-stop --server)"
+python3 - "${NEPD_BIN}" "${TMP_DIR}" <<'PYEOF'
+import http.client, http.server, json, os, socket, sqlite3, subprocess, sys, threading, time
+
+nepd, tmp = sys.argv[1], sys.argv[2]
+work = os.path.join(tmp, "nep29")
+os.makedirs(work)
+env = {k: v for k, v in os.environ.items() if not k.startswith("NEP_")}
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+def cli(*args, stdin=None):
+    return subprocess.run([nepd] + list(args), capture_output=True, text=True, timeout=30, env=env, input=stdin)
+
+def tag(i):
+    # letters only: digit runs in generated text would trip the PII guardrails
+    return "".join("abcdefghij"[int(d)] for d in "%04d" % i)
+
+def serve(db, *args):
+    port = free_port()
+    p = subprocess.Popen([nepd, "serve", "--listen", "127.0.0.1:%d" % port, "--db", db] + list(args),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    end = time.time() + 5
+    while True:
+        try:
+            if req(port, "GET", "/health")[0] == 200:
+                return p, port
+        except OSError:
+            pass
+        assert time.time() < end and p.poll() is None, "server did not start"
+        time.sleep(0.05)
+
+def stop(p):
+    p.terminate(); p.wait(timeout=10)
+
+def req(port, method, path, body=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request(method, path, None if body is None else json.dumps(body, ensure_ascii=False).encode(),
+              {"Content-Type": "application/json"})
+    r = c.getresponse(); raw = r.read().decode(); c.close()
+    return r.status, raw
+
+def ingest(port, ent, content, **kw):
+    st, raw = req(port, "POST", "/v1/ingest", dict({"entity_id": ent, "session_id": "s", "raw_content": content}, **kw))
+    return st, raw
+
+def saved(port, ent, content, **kw):
+    st, raw = ingest(port, ent, content, **kw)
+    assert st == 202, (st, raw)
+    return json.loads(raw)
+
+def rpc(ent, content):
+    return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "memory_save", "arguments": {"entity_id": ent, "content": content}}}
+
+def payload(resp):
+    res = resp["result"]
+    assert not res.get("isError", False), resp
+    return json.loads(res["content"][0]["text"])
+
+def rows(db, ent, col="fact_text"):
+    c = sqlite3.connect(db)
+    out = [r[0] for r in c.execute(
+        "SELECT " + col + " FROM memories WHERE entity_id=? AND valid_until IS NULL ORDER BY id", (ent,))]
+    c.close()
+    return out
+
+def count(db, table, ent):
+    c = sqlite3.connect(db)
+    n = c.execute("SELECT COUNT(*) FROM %s WHERE entity_id=?" % table, (ent,)).fetchone()[0]
+    c.close()
+    return n
+
+def recalled(db, ent, query):
+    # a separate process, as the next agent session would be
+    r = cli("recall", ent, query, "--db", db)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    return r.stdout
+
+db = os.path.join(work, "plain.db")
+p, port = serve(db)
+try:
+    # REST, POST /mcp
+    j = saved(port, "rest", "The quokka gateway certificate rotation happens on Mondays.")
+    assert j["added_count"] == 1 and len(j["memory_ids"]) == 1, j
+    assert rows(db, "rest", "id") == j["memory_ids"] and rows(db, "rest", "tier") == ["episodic"], j
+    assert rows(db, "rest", "source_episode_id") == [j["episode_id"]], j
+    assert "quokka" in recalled(db, "rest", "quokka rotation")
+    st, raw = req(port, "POST", "/mcp", rpc("httpmcp", "The axolotl release train leaves on Fridays."))
+    assert st == 200, (st, raw)
+    j = payload(json.loads(raw))
+    assert j["added_count"] == 1 and len(j["memory_ids"]) == 1, j
+    assert "axolotl" in recalled(db, "httpmcp", "axolotl release")
+
+    # identical content again: same memory, nothing added
+    first = rows(db, "rest", "id")
+    j = saved(port, "rest", "The quokka gateway certificate rotation happens on Mondays.")
+    assert j["added_count"] == 0 and j["memory_ids"] == first, j
+    assert rows(db, "rest", "id") == first and count(db, "episodes", "rest") == 2, rows(db, "rest")
+
+    # longer than one fact: split, nothing lost, every part recallable
+    text = "".join("item %s marker%sz holds part of a long note\n" % (tag(i), tag(i)) for i in range(500))
+    j = saved(port, "long", text)
+    parts = rows(db, "long")
+    assert j["added_count"] == len(parts) == len(j["memory_ids"]) >= 3, (j, len(parts))
+    assert all(len(x.encode()) <= 8192 for x in parts) and "".join(parts) == text, [len(x) for x in parts]
+    for x in parts:
+        mark = x.split()[2]
+        assert mark in recalled(db, "long", mark), mark
+    j = saved(port, "long", text)
+    assert j["added_count"] == 0 and rows(db, "long") == parts, j
+    split_count = len(parts)
+
+    # no spaces or newlines, multi-byte: cut between characters
+    text = "a" + "đ" * 10000
+    j = saved(port, "utf8", text)
+    parts = rows(db, "utf8")
+    assert j["added_count"] == len(parts) == 3, (j, len(parts))
+    assert all(len(x.encode()) <= 8192 for x in parts) and "".join(parts) == text, [len(x) for x in parts]
+
+    # exact limit is accepted, one byte more is refused and writes nothing
+    text = "".join("w%s " % tag(i % 10000) for i in range(22000))[:131072]
+    j = saved(port, "max", text)
+    assert "".join(rows(db, "max")) == text and j["added_count"] == len(j["memory_ids"]) <= 32, j["added_count"]
+    st, raw = ingest(port, "over", text + "x")
+    assert st == 413, (st, raw)
+    st, raw = req(port, "POST", "/mcp", rpc("over", text + "x"))
+    assert st == 413 or json.loads(raw).get("error") or json.loads(raw)["result"]["isError"], (st, raw[:300])
+    assert count(db, "memories", "over") == 0 and count(db, "episodes", "over") == 0
+
+    # PII is checked before anything is written, even past the first part
+    st, raw = ingest(port, "pii", "harmless filler words " * 600 + " card 4111 1111 1111 1111")
+    assert st == 422, (st, raw)
+    assert count(db, "memories", "pii") == 0 and count(db, "episodes", "pii") == 0
+
+    # explicit facts: content is not turned into another fact
+    j = saved(port, "facts", "raw turn text", facts=[{"action": "ADD", "fact_text": "Only this fact", "tier": "core"}])
+    assert j["added_count"] == 1 and rows(db, "facts") == ["Only this fact"], j
+    j = saved(port, "emptyfacts", "An empty facts array still keeps the ocelot note.", facts=[])
+    assert j["added_count"] == 1 and "ocelot" in recalled(db, "emptyfacts", "ocelot note"), j
+
+    # nepd hook on-stop --server forwards to a server without an LLM
+    tr = os.path.join(work, "tr")
+    os.makedirs(tr)
+    path = os.path.join(tr, "t.jsonl")
+    with open(path, "w") as f:
+        f.write(json.dumps({"role": "user", "content": "Where does the narwhal cache live?"}) + "\n")
+        f.write(json.dumps({"role": "assistant", "content": "The narwhal cache lives on the second disk."}) + "\n")
+    hook_in = json.dumps({"transcriptPath": path, "terminationReason": "NO_TOOL_CALL", "conversationId": "c29"})
+    r = cli("hook", "on-stop", "--db", os.path.join(work, "unused.db"), "--data-dir", tr, "--entity", "hooked",
+            "--server", "http://127.0.0.1:%d" % port, stdin=hook_in)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    assert len(rows(db, "hooked")) == 1 and "narwhal" in recalled(db, "hooked", "narwhal cache"), (r.stderr, rows(db, "hooked"))
+finally:
+    stop(p)
+
+# MCP stdio: one process saves and exits, another process recalls
+sdb = os.path.join(work, "stdio.db")
+r = cli("mcp", "--db", sdb, stdin=json.dumps(rpc("stdio", "The pangolin backups run nightly.")) + "\n")
+assert r.returncode == 0, (r.returncode, r.stderr)
+j = payload(json.loads(r.stdout.splitlines()[0]))
+assert j["added_count"] == 1 and len(j["memory_ids"]) == 1, j
+assert "pangolin" in recalled(sdb, "stdio", "pangolin backups")
+
+# with an embedder and no LLM the content facts are embedded too
+class Emb(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        b = json.dumps({"embeddings": [[0.0, 0.0, 0.0, 1.0]]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+emb = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Emb)
+threading.Thread(target=emb.serve_forever, daemon=True).start()
+edb = os.path.join(work, "emb.db")
+p, port = serve(edb, "--embed-provider", "ollama", "--embed-url", "http://127.0.0.1:%d/api/embed" % emb.server_address[1])
+try:
+    j = saved(port, "vec", "".join("sentence %s about otters\n" % tag(i) for i in range(700)))
+    assert j["added_count"] >= 3, j
+    end = time.time() + 10
+    while None in rows(edb, "vec", "embedding") and time.time() < end:
+        time.sleep(0.1)
+    assert None not in rows(edb, "vec", "embedding"), "content facts were not embedded"
+finally:
+    stop(p)
+    emb.shutdown()
+
+# with an LLM configured the save is queued for extraction, as before
+ldb = os.path.join(work, "llm.db")
+p, port = serve(ldb, "--llm-provider", "openai", "--llm-url", "http://127.0.0.1:%d/v1/chat/completions" % free_port(),
+                "--llm-model", "m", "--debounce-ms", "60000", "--debounce-max-msgs", "64")
+try:
+    j = saved(port, "llm", "Queued for the extractor, not stored verbatim.")
+    assert not j.get("memory_ids") and rows(ldb, "llm") == [], j
+finally:
+    stop(p)
+print("    PASS: content-only saves are recallable on all four paths; long content split into %d parts" % split_count)
+PYEOF
+
+echo "==> [NEP#34] recall honors --limit; top_k cap is 30 full-text, 60 with an embedder"
+python3 - "${NEPD_BIN}" "${TMP_DIR}" <<'PYEOF'
+import http.client, http.server, json, os, socket, sqlite3, subprocess, sys, threading, time
+
+nepd, tmp = sys.argv[1], sys.argv[2]
+work = os.path.join(tmp, "nep34")
+os.makedirs(work)
+env = {k: v for k, v in os.environ.items() if not k.startswith("NEP_")}
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+def cli(*args, stdin=None):
+    return subprocess.run([nepd] + list(args), capture_output=True, text=True, timeout=30, env=env, input=stdin)
+
+def tag(i):
+    # letters only: digit runs in generated text would trip the PII guardrails
+    return "".join("abcdefghij"[int(d)] for d in "%04d" % i)
+
+def serve(db, *args):
+    port = free_port()
+    p = subprocess.Popen([nepd, "serve", "--listen", "127.0.0.1:%d" % port, "--db", db] + list(args),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    end = time.time() + 5
+    while True:
+        try:
+            if req(port, "GET", "/health")[0] == 200:
+                return p, port
+        except OSError:
+            pass
+        assert time.time() < end and p.poll() is None, "server did not start"
+        time.sleep(0.05)
+
+def stop(p):
+    p.terminate(); p.wait(timeout=10)
+
+def req(port, method, path, body=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request(method, path, None if body is None else json.dumps(body, ensure_ascii=False).encode(),
+              {"Content-Type": "application/json"})
+    r = c.getresponse(); raw = r.read().decode(); c.close()
+    return r.status, raw
+
+def ingest(port, ent, content, **kw):
+    st, raw = req(port, "POST", "/v1/ingest", dict({"entity_id": ent, "session_id": "s", "raw_content": content}, **kw))
+    return st, raw
+
+def saved(port, ent, content, **kw):
+    st, raw = ingest(port, ent, content, **kw)
+    assert st == 202, (st, raw)
+    return json.loads(raw)
+
+def rpc(ent, content):
+    return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "memory_save", "arguments": {"entity_id": ent, "content": content}}}
+
+def payload(resp):
+    res = resp["result"]
+    assert not res.get("isError", False), resp
+    return json.loads(res["content"][0]["text"])
+
+def rows(db, ent, col="fact_text"):
+    c = sqlite3.connect(db)
+    out = [r[0] for r in c.execute(
+        "SELECT " + col + " FROM memories WHERE entity_id=? AND valid_until IS NULL ORDER BY id", (ent,))]
+    c.close()
+    return out
+
+def count(db, table, ent):
+    c = sqlite3.connect(db)
+    n = c.execute("SELECT COUNT(*) FROM %s WHERE entity_id=?" % table, (ent,)).fetchone()[0]
+    c.close()
+    return n
+
+def recalled(db, ent, query):
+    # a separate process, as the next agent session would be
+    r = cli("recall", ent, query, "--db", db)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    return r.stdout
+
+def hits(db, *args):
+    r = cli("recall", *args, "--db", db, "--json")
+    assert r.returncode == 0, (args, r.returncode, r.stderr)
+    return len(json.loads(r.stdout)["hits"])
+
+def http_hits(port, ent, k):
+    st, raw = req(port, "POST", "/v1/recall", {"entity_id": ent, "query": "zebra", "top_k": k})
+    assert st == 200, (st, raw)
+    return len(json.loads(raw)["hits"])
+
+def facts(a, b):
+    return [{"fact_text": "zebra item %s" % tag(i), "tier": "episodic"} for i in range(a, b)]
+
+def seed(port):
+    for a in (0, 40):
+        saved(port, "u", "seed", facts=facts(a, a + 40))
+
+db = os.path.join(work, "limit.db")
+p, port = serve(db)
+try:
+    seed(port)
+    assert len(rows(db, "u")) == 80
+    for k, want in ((1, 1), (12, 12), (30, 30), (50, 30), (100, 30)):
+        assert http_hits(port, "u", k) == want, (k, http_hits(port, "u", k))
+finally:
+    stop(p)
+for scope in (("u", "zebra"), ("--all-entities", "zebra"), ("*", "zebra")):
+    assert hits(db, *scope) == 8, (scope, hits(db, *scope))
+    for k, want in ((1, 1), (3, 3), (12, 12), (50, 30), (100, 30)):
+        got = hits(db, *scope, "--limit", str(k))
+        assert got == want, (scope, k, got)
+r = cli("recall", "u", "zebra", "--limit", "12", "--db", db)
+assert r.stdout.count("zebra item") == 12, r.stdout
+
+# with an embedder up to 30 vector-only candidates join the 30 full-text ones
+class Emb(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        b = json.dumps({"embeddings": [[0.0, 0.0, 0.0, 1.0]]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+emb = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Emb)
+threading.Thread(target=emb.serve_forever, daemon=True).start()
+edb = os.path.join(work, "emb.db")
+p, port = serve(edb, "--embed-provider", "ollama", "--embed-url", "http://127.0.0.1:%d/api/embed" % emb.server_address[1])
+try:
+    seed(port)
+    end = time.time() + 20
+    while None in rows(edb, "u", "embedding") and time.time() < end:
+        time.sleep(0.1)
+    assert None not in rows(edb, "u", "embedding"), "facts were not embedded"
+    for k, want in ((50, 50), (100, 60)):
+        assert http_hits(port, "u", k) == want, (k, http_hits(port, "u", k))
+finally:
+    stop(p)
+    emb.shutdown()
+print("    PASS: recall result counts follow --limit / top_k (default 8, cap 30, 60 with an embedder)")
 PYEOF
 
 echo "==> [11/11] All NEP Waves 1–5B E2E integration, concurrency stress, security, TLS, multi-tenant LRU, MCP server (8 tools), CLI (8 subcommands), install.sh, and benchmark checks PASSED!"

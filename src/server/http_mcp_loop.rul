@@ -107,6 +107,8 @@ const MAX_TIME_LEN = 64
 const MAX_RAW_LEN = 131072
 const MAX_SUMMARY_LEN = 32768
 const MAX_FACT_LEN = 8192
+# Content without facts is cut into facts of at most MAX_FACT_LEN bytes, at least half full
+const CHUNK_MIN = 4096
 const MAX_MODEL_LEN = 128
 const MAX_EDGE_STR = 256
 const MAX_QUERY_LEN = 4096
@@ -503,6 +505,10 @@ proof auto rule=func_sig target=83 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=84 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=85 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=86 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=87 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=88 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=89 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=90 lo=3 hi=i64,i64,i64 witness=i64
 
 # Imported function region effects (exact match)
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -594,6 +600,10 @@ func_region_effect func=nep_server::serve_stdio slots=0..=46 pre=owned post=owne
 func_region_effect func=84 slots=4,6,27,41..=46 pre=owned post=owned
 func_region_effect func=85 slots=4..=17,27..=29 pre=owned post=owned
 func_region_effect func=86 slots=4..=17,27..=29,41..=46 pre=owned post=owned
+func_region_effect func=87 slot=10 pre=owned post=owned
+func_region_effect func=88 slot=10 pre=owned post=owned
+func_region_effect func=89 slots=7..=10,25 pre=owned post=owned
+func_region_effect func=90 slots=2,3,10,26,30 pre=owned post=owned
 
 # Func 33: put_json_key(seg_off, seg_len) -> seg_len (copies key into json.out[0..seg_len])
 Func 33
@@ -2275,7 +2285,27 @@ End
 
 %emb_prov = Call 59(CFG_EMB_PROV)
 %need_emb = 0
-%wp = Call 38(%wp, %n_facts)
+# No LLM extractor and no facts: the content itself becomes episodic fact(s)
+%llm_prov = Call 59(CFG_LLM_PROV)
+$f47_cf0 = CmpEq %llm_prov 0
+$f47_cf1 = CmpEq %n_facts 0
+$f47_cf2 = CmpGt %has_raw 0
+$f47_cf01 = MaskAnd $f47_cf0 $f47_cf1
+$f47_cf = MaskAnd $f47_cf01 $f47_cf2
+If $f47_cf
+  %wp = Call 89(%wp)
+  $f47_cfbad = CmpLt %wp 0
+  If $f47_cfbad
+    Call http_wire::write_error(413, 0)
+    Return 0
+  End
+  $f47_cfae = CmpGt %emb_prov 0
+  If $f47_cfae
+    %need_emb = 1
+  End
+Else
+  %wp = Call 38(%wp, %n_facts)
+End
 %fi = 0
 Block
   Loop
@@ -3825,11 +3855,9 @@ Block
           $f50_ep_id = Call 45(40)
           $f50_added = Call 45(48)
           $f50_sup = Call 45(56)
-          %cnt = Add $f50_added $f50_sup
-          $f50_cneg = CmpLt %cnt 0
-          If $f50_cneg
-            %cnt = 0
-          End
+          # one id per fact; a reused identical fact has an id but is not counted as added
+          $f50_idb = Sub %out_len 24
+          %cnt = Div $f50_idb 8
           # Dispatch background auto-embedding for facts without explicit embeddings
           %tflags = Call 65(%found, TAIL_FLAGS)
           $f50_ne_bit = BitAnd %tflags 1
@@ -4725,8 +4753,77 @@ If $f69_pbad
 End
 Call 33(K_FACTS.off, K_FACTS.len)
 %knode = Call json::obj_find_key(0, 0, K_FACTS.len)
+# Facts built from raw_content: no facts array (or an empty one) in the request
+%skip = 0
 $f69_nof = CmpLt %knode 0
 If $f69_nof
+  %skip = 1
+Else
+  $f69_nk = Call json::node_kind(%knode)
+  $f69_nn = CmpEq $f69_nk KIND_NULL
+  If $f69_nn
+    %skip = 1
+  End
+  $f69_na = CmpEq $f69_nk KIND_ARRAY
+  If $f69_na
+    $f69_nsz = Call json::node_size(%knode)
+    $f69_nz = CmpEq $f69_nsz 0
+    If $f69_nz
+      %skip = 1
+    End
+  End
+End
+$f69_raw = CmpEq %skip 1
+If $f69_raw
+  Call 33(K_RAW_CONTENT.off, K_RAW_CONTENT.len)
+  %enode = Call json::obj_find_key(0, 0, K_RAW_CONTENT.len)
+  $f69_nr = CmpLt %enode 0
+  If $f69_nr
+    Return 0
+  End
+  %blen = Call json::unescape_str(%enode, 0)
+  # %i = chunk start, %n = chunk end, %fi = index into the writer's memory_ids
+  %i = 0
+  %fi = 0
+  Block
+    Loop
+      $f69_rlt = CmpLt %i %blen
+      $f69_rlt2 = CmpLt %fi %cnt
+      $f69_rgo = MaskAnd $f69_rlt $f69_rlt2
+      $f69_rdn = MaskNot $f69_rgo
+      BrIf $f69_rdn 1
+      %n = Call 87(%i, %blen)
+      %skip = Call 88(%i, %n)
+      $f69_keep = CmpEq %skip 0
+      If $f69_keep
+        $f69_fi8r = Mul %fi 8
+        $f69_moffr = Add 64 $f69_fi8r
+        %mid = Call 45($f69_moffr)
+        %olen = Sub %n %i
+        # Move the chunk to the front of json.out (never reaches past its own end)
+        %n_facts = 0
+        Block
+          Loop
+            $f69_clt = CmpLt %n_facts %olen
+            $f69_cdn = MaskNot $f69_clt
+            BrIf $f69_cdn 1
+            $f69_csp = Add %i %n_facts
+            $f69_cbb = RegionLoad u8x1 10 $f69_csp
+            RegionStore u8x1 10 %n_facts $f69_cbb
+            %n_facts = Add %n_facts 1
+            Br 0
+          End
+        End
+        $f69_midok = CmpGt %mid 0
+        If $f69_midok
+          Call 90(%slot, %mid, %olen)
+        End
+        %fi = Add %fi 1
+      End
+      %i = %n
+      Br 0
+    End
+  End
   Return 0
 End
 $f69_fk = Call json::node_kind(%knode)
@@ -4785,69 +4882,7 @@ Block
           %mid = Call 45($f69_moff)
           $f69_mok = CmpGt %mid 0
           If $f69_mok
-            # Zero 354B DEB_OP_EMBED_MEM header
-            $f69_z = Cast u8x1 0
-            %i = 0
-            Block
-              Loop
-                $f69_zlt = CmpLt %i EMBED_HDR_LEN
-                $f69_zdn = MaskNot $f69_zlt
-                BrIf $f69_zdn 1
-                RegionStore u8x1 30 %i $f69_z
-                %i = Add %i 1
-                Br 0
-              End
-            End
-            $f69_op4 = Cast u8x1 DEB_OP_EMBED_MEM
-            RegionStore u8x1 30 0 $f69_op4
-            Call 61(8, %mid)
-            Call 62(26, %tid_len)
-            %i = 0
-            Block
-              Loop
-                $f69_tlt = CmpLt %i %tid_len
-                $f69_tdn = MaskNot $f69_tlt
-                BrIf $f69_tdn 1
-                $f69_tp0 = Add %tbase TAIL_TID
-                $f69_tp1 = Add $f69_tp0 %i
-                $f69_tb = RegionLoad u8x1 2 $f69_tp1
-                $f69_tdp = Add 28 %i
-                RegionStore u8x1 30 $f69_tdp $f69_tb
-                %i = Add %i 1
-                Br 0
-              End
-            End
-            Call 62(92, %elen)
-            %i = 0
-            Block
-              Loop
-                $f69_elt = CmpLt %i %elen
-                $f69_edn = MaskNot $f69_elt
-                BrIf $f69_edn 1
-                $f69_ep1 = Add %tbase %i
-                $f69_eb = RegionLoad u8x1 2 $f69_ep1
-                $f69_edp = Add 94 %i
-                RegionStore u8x1 30 $f69_edp $f69_eb
-                %i = Add %i 1
-                Br 0
-              End
-            End
-            Call 63(350, %olen)
-            %i = 0
-            Block
-              Loop
-                $f69_xlt = CmpLt %i %olen
-                $f69_xdn = MaskNot $f69_xlt
-                BrIf $f69_xdn 1
-                $f69_xb = RegionLoad u8x1 10 %i
-                $f69_xdp = Add EMBED_HDR_LEN %i
-                RegionStore u8x1 30 $f69_xdp $f69_xb
-                %i = Add %i 1
-                Br 0
-              End
-            End
-            $f69_pktl = Add EMBED_HDR_LEN %olen
-            Call debounce::try_enqueue($f69_pktl)
+            Call 90(%slot, %mid, %olen)
           End
         End
       End
@@ -6727,4 +6762,249 @@ $f86_fbad = CmpLt $f86_fin 0
 If $f86_fbad
   Call http_wire::write_error(500, 6)
 End
+End 0
+
+# Func 87: chunk_end(start, len) -> end offset of the fact starting at `start` in json.out.
+# Prefers a newline, then a space, in the second half of the window; else a UTF-8 boundary.
+Func 87
+local %start = 0
+local %len = 1
+local %hi = 2
+local %lo = 3
+local %end = 4
+local %sp = 5
+
+%hi = Add %start MAX_FACT_LEN
+$f87_over = CmpGt %len %hi
+$f87_fit = MaskNot $f87_over
+If $f87_fit
+  Return %len
+End
+%lo = Add %start CHUNK_MIN
+%sp = 0
+%end = %hi
+Block
+  Loop
+    $f87_more = CmpGt %end %lo
+    $f87_dn = MaskNot $f87_more
+    BrIf $f87_dn 1
+    $f87_prev = Sub %end 1
+    $f87_b = RegionLoad u8x1 10 $f87_prev
+    $f87_c = Cast $f87_b
+    $f87_nl = CmpEq $f87_c 10
+    If $f87_nl
+      Return %end
+    End
+    $f87_isp = CmpEq $f87_c 32
+    $f87_first = CmpEq %sp 0
+    $f87_take = MaskAnd $f87_isp $f87_first
+    If $f87_take
+      %sp = %end
+    End
+    %end = Sub %end 1
+    Br 0
+  End
+End
+$f87_has_sp = CmpGt %sp 0
+If $f87_has_sp
+  Return %sp
+End
+%end = %hi
+Block
+  Loop
+    $f87_nb = RegionLoad u8x1 10 %end
+    $f87_nc = Cast $f87_nb
+    $f87_top = BitAnd $f87_nc 192
+    $f87_cont = CmpEq $f87_top 128
+    $f87_in = CmpGt %end %lo
+    $f87_back = MaskAnd $f87_cont $f87_in
+    $f87_stop = MaskNot $f87_back
+    BrIf $f87_stop 1
+    %end = Sub %end 1
+    Br 0
+  End
+End
+End %end
+
+# Func 88: chunk_blank(start, end) -> 1 if json.out[start..end) holds only whitespace
+Func 88
+local %start = 0
+local %end = 1
+local %i = 2
+
+%i = %start
+Block
+  Loop
+    $f88_lt = CmpLt %i %end
+    $f88_dn = MaskNot $f88_lt
+    BrIf $f88_dn 1
+    $f88_b = RegionLoad u8x1 10 %i
+    $f88_c = Cast $f88_b
+    $f88_ink = CmpGt $f88_c 32
+    If $f88_ink
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 89: put_content_facts(pos) -> new_pos | -1
+# Writes the u16 fact count and one episodic fact per non-blank chunk of raw_content.
+# action=2 makes the writer reuse an identical active fact instead of adding it twice.
+Func 89
+local %pos = 0
+local %cnt_pos = 1
+local %knode = 2
+local %len = 3
+local %start = 4
+local %end = 5
+local %count = 6
+local %i = 7
+
+Call 33(K_RAW_CONTENT.off, K_RAW_CONTENT.len)
+%knode = Call json::obj_find_key(0, 0, K_RAW_CONTENT.len)
+$f89_no = CmpLt %knode 0
+If $f89_no
+  Return -1
+End
+%len = Call json::unescape_str(%knode, 0)
+%cnt_pos = %pos
+%pos = Call 38(%pos, 0)
+%count = 0
+%start = 0
+Block
+  Loop
+    $f89_lt = CmpLt %start %len
+    $f89_dn = MaskNot $f89_lt
+    BrIf $f89_dn 1
+    %end = Call 87(%start, %len)
+    $f89_blank = Call 88(%start, %end)
+    $f89_keep = CmpEq $f89_blank 0
+    If $f89_keep
+      %pos = Call 37(%pos, 2)
+      %pos = Call 37(%pos, 2)
+      %pos = Call 40(%pos, 0)
+      $f89_n = Sub %end %start
+      %pos = Call 39(%pos, $f89_n)
+      $f89_neg = CmpLt %pos 0
+      $f89_pend = Add %pos $f89_n
+      $f89_ov = CmpGt $f89_pend WRITER_PKT_CAP
+      $f89_bad = MaskOr $f89_neg $f89_ov
+      If $f89_bad
+        Return -1
+      End
+      %i = %start
+      Block
+        Loop
+          $f89_clt = CmpLt %i %end
+          $f89_cdn = MaskNot $f89_clt
+          BrIf $f89_cdn 1
+          $f89_b = RegionLoad u8x1 10 %i
+          RegionStore u8x1 25 %pos $f89_b
+          %pos = Add %pos 1
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      # valid_from, embedding, embedding_model, edges: all empty
+      %pos = Call 38(%pos, 0)
+      %pos = Call 39(%pos, 0)
+      %pos = Call 38(%pos, 0)
+      %pos = Call 38(%pos, 0)
+      %count = Add %count 1
+    End
+    %start = %end
+    Br 0
+  End
+End
+$f89_cp = Call 38(%cnt_pos, %count)
+$f89_cpbad = CmpLt $f89_cp 0
+If $f89_cpbad
+  Return -1
+End
+End %pos
+
+# Func 90: send_embed_mem(slot, mid, olen) -> 0
+# Best-effort DEB_OP_EMBED_MEM for one memory; the text is json.out[0..olen).
+Func 90
+local %slot = 0
+local %mid = 1
+local %olen = 2
+local %cbase = 3
+local %tbase = 4
+local %elen = 5
+local %tid_len = 6
+local %i = 7
+
+%cbase = Mul %slot CONN_RX_STRIDE
+%tbase = Add %cbase TAIL_OFF
+$f90_mb = Mul %slot CONN_META_STRIDE
+$f90_m7 = Add $f90_mb 7
+%elen = RegionLoad i64x1 3 $f90_m7
+%tid_len = Call 65(%slot, TAIL_TID_LEN)
+# Zero 354B DEB_OP_EMBED_MEM header
+$f90_z = Cast u8x1 0
+%i = 0
+Block
+  Loop
+    $f90_zlt = CmpLt %i EMBED_HDR_LEN
+    $f90_zdn = MaskNot $f90_zlt
+    BrIf $f90_zdn 1
+    RegionStore u8x1 30 %i $f90_z
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f90_op4 = Cast u8x1 DEB_OP_EMBED_MEM
+RegionStore u8x1 30 0 $f90_op4
+Call 61(8, %mid)
+Call 62(26, %tid_len)
+%i = 0
+Block
+  Loop
+    $f90_tlt = CmpLt %i %tid_len
+    $f90_tdn = MaskNot $f90_tlt
+    BrIf $f90_tdn 1
+    $f90_tp0 = Add %tbase TAIL_TID
+    $f90_tp1 = Add $f90_tp0 %i
+    $f90_tb = RegionLoad u8x1 2 $f90_tp1
+    $f90_tdp = Add 28 %i
+    RegionStore u8x1 30 $f90_tdp $f90_tb
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call 62(92, %elen)
+%i = 0
+Block
+  Loop
+    $f90_elt = CmpLt %i %elen
+    $f90_edn = MaskNot $f90_elt
+    BrIf $f90_edn 1
+    $f90_ep1 = Add %tbase %i
+    $f90_eb = RegionLoad u8x1 2 $f90_ep1
+    $f90_edp = Add 94 %i
+    RegionStore u8x1 30 $f90_edp $f90_eb
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call 63(350, %olen)
+%i = 0
+Block
+  Loop
+    $f90_xlt = CmpLt %i %olen
+    $f90_xdn = MaskNot $f90_xlt
+    BrIf $f90_xdn 1
+    $f90_xb = RegionLoad u8x1 10 %i
+    $f90_xdp = Add EMBED_HDR_LEN %i
+    RegionStore u8x1 30 $f90_xdp $f90_xb
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f90_pktl = Add EMBED_HDR_LEN %olen
+Call debounce::try_enqueue($f90_pktl)
 End 0
