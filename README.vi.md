@@ -60,7 +60,7 @@ Tải từ [GitHub Releases](https://github.com/creditbird/nep/releases/latest) 
 | :--- | :--- | :--- |
 | Linux `x86_64` | `nepd-x86_64` | Kiểm thử CI + E2E đầy đủ |
 | Linux `aarch64` | `nepd-aarch64` | Biên dịch chéo ELF64 |
-| macOS Apple Silicon | — | Chưa hỗ trợ ([#25](https://github.com/creditbird/nep/issues/25)) |
+| macOS Apple Silicon | — (tự build từ mã nguồn) | CI chỉ build + smoke test; hỗ trợ một phần ([#25](https://github.com/creditbird/nep/issues/25)) |
 | Windows `x86_64` | — | Chưa hỗ trợ ([#21](https://github.com/creditbird/nep/issues/21)) |
 | Thư viện C-ABI (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 83/83 bài kiểm tra C-ABI |
 
@@ -271,7 +271,9 @@ export RUL_EXT=/path/to/rul-ext
 ./scripts/build.sh all      # kiểm tra, build 4 nền tảng & thư viện chia sẻ C-ABI
 ```
 
-Các đích macOS và Windows của `build.sh all` chỉ để kiểm tra biên dịch; tệp tạo ra chưa chạy được ([#25](https://github.com/creditbird/nep/issues/25), [#21](https://github.com/creditbird/nep/issues/21)).
+**macOS (Apple Silicon)**: chạy `./scripts/build.sh build` trên máy Mac sẽ build biến thể macOS của `src/` (do `scripts/darwin_overlay.sh` sinh ra), dùng OpenSSL 3 từ Homebrew (`openssl@3`). Chưa phát hành binary macOS. Trên runner `macos-latest`, CI chỉ kiểm việc build và `tests/smoke_portable.sh`: `--version`, lưu và gọi lại, `sync-canonical` với 400 tệp và một symlink trỏ ra ngoài, và `serve --data-dir` ghi, đọc cơ sở dữ liệu của một tenant. Các kết nối đi ra ngoài (trích xuất bằng LLM, embedding, Qdrant và bước CLI dò server đang chạy) chưa được chuyển sang macOS ([#25](https://github.com/creditbird/nep/issues/25)).
+
+Các đích macOS và Windows của `build.sh all` chỉ để kiểm tra biên dịch: CI không chạy các tệp biên dịch chéo này, và Windows chưa được hỗ trợ ([#21](https://github.com/creditbird/nep/issues/21)).
 
 ## Đóng góp & Bảo mật
 

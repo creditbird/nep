@@ -60,7 +60,7 @@ Grab the latest release from [GitHub Releases](https://github.com/creditbird/nep
 | :--- | :--- | :--- |
 | Linux `x86_64` | `nepd-x86_64` | Full CI + E2E verified |
 | Linux `aarch64` | `nepd-aarch64` | Cross-compiled ELF64 |
-| macOS Apple Silicon | — | Not supported yet ([#25](https://github.com/creditbird/nep/issues/25)) |
+| macOS Apple Silicon | — (build from source) | CI build + smoke test only; partial ([#25](https://github.com/creditbird/nep/issues/25)) |
 | Windows `x86_64` | — | Not supported yet ([#21](https://github.com/creditbird/nep/issues/21)) |
 | C-ABI Library (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 83/83 C-ABI checks |
 
@@ -271,7 +271,9 @@ export RUL_EXT=/path/to/rul-ext
 ./scripts/build.sh all      # check, test-core, build, 4-target cross-compile & C-ABI shared lib
 ```
 
-The macOS and Windows targets of `build.sh all` are compile checks only; the resulting executables do not run yet ([#25](https://github.com/creditbird/nep/issues/25), [#21](https://github.com/creditbird/nep/issues/21)).
+**macOS (Apple Silicon)**: `./scripts/build.sh build` on a Mac builds a macOS variant of `src/` (written by `scripts/darwin_overlay.sh`), with OpenSSL 3 from Homebrew (`openssl@3`). No macOS binary is published. On a `macos-latest` runner, CI checks only the build and `tests/smoke_portable.sh`: `--version`, save and recall, `sync-canonical` over 400 files and a symlink escape, and `serve --data-dir` writing and reading a tenant database. Outbound connections (LLM extraction, embeddings, Qdrant and the CLI's running-server probe) have not been ported ([#25](https://github.com/creditbird/nep/issues/25)).
+
+The macOS and Windows targets of `build.sh all` are compile checks only: CI does not run those cross-built executables, and Windows is not supported yet ([#21](https://github.com/creditbird/nep/issues/21)).
 
 ## Contributing & Security
 
