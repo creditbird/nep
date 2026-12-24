@@ -1,0 +1,121 @@
+api-ms-win-core-synch-l1-2-0.dll WaitOnAddress
+api-ms-win-core-synch-l1-2-0.dll WakeByAddressAll
+kernel32.dll CloseHandle
+kernel32.dll CreateFileW
+kernel32.dll CreateThread
+kernel32.dll ExitProcess
+kernel32.dll GetCommandLineW
+kernel32.dll GetFileAttributesExW
+kernel32.dll GetFileInformationByHandle
+kernel32.dll GetFinalPathNameByHandleW
+kernel32.dll GetLastError
+kernel32.dll GetStdHandle
+kernel32.dll GetSystemTimePreciseAsFileTime
+kernel32.dll GetTickCount64
+kernel32.dll LocalFree
+kernel32.dll MultiByteToWideChar
+kernel32.dll QueryPerformanceCounter
+kernel32.dll QueryPerformanceFrequency
+kernel32.dll ReadFile
+kernel32.dll Sleep
+kernel32.dll VirtualAlloc
+kernel32.dll VirtualFree
+kernel32.dll VirtualProtect
+kernel32.dll WideCharToMultiByte
+kernel32.dll WriteFile
+libcrypto-3-x64.dll BIO_ctrl_pending
+libcrypto-3-x64.dll BIO_free
+libcrypto-3-x64.dll BIO_new
+libcrypto-3-x64.dll BIO_read_ex
+libcrypto-3-x64.dll BIO_s_mem
+libcrypto-3-x64.dll BIO_write_ex
+libcrypto-3-x64.dll ERR_get_error
+libssl-3-x64.dll SSL_CTX_free
+libssl-3-x64.dll SSL_CTX_load_verify_locations
+libssl-3-x64.dll SSL_CTX_new
+libssl-3-x64.dll SSL_CTX_set_default_verify_paths
+libssl-3-x64.dll SSL_CTX_set_verify
+libssl-3-x64.dll SSL_CTX_use_PrivateKey_ASN1
+libssl-3-x64.dll SSL_CTX_use_PrivateKey_file
+libssl-3-x64.dll SSL_CTX_use_certificate_ASN1
+libssl-3-x64.dll SSL_CTX_use_certificate_chain_file
+libssl-3-x64.dll SSL_ctrl
+libssl-3-x64.dll SSL_do_handshake
+libssl-3-x64.dll SSL_free
+libssl-3-x64.dll SSL_get_error
+libssl-3-x64.dll SSL_get_verify_result
+libssl-3-x64.dll SSL_new
+libssl-3-x64.dll SSL_read_ex
+libssl-3-x64.dll SSL_set1_host
+libssl-3-x64.dll SSL_set_accept_state
+libssl-3-x64.dll SSL_set_bio
+libssl-3-x64.dll SSL_set_connect_state
+libssl-3-x64.dll SSL_shutdown
+libssl-3-x64.dll SSL_write_ex
+libssl-3-x64.dll TLS_client_method
+libssl-3-x64.dll TLS_server_method
+shell32.dll CommandLineToArgvW
+sqlite3.dll sqlite3_bind_blob
+sqlite3.dll sqlite3_bind_double
+sqlite3.dll sqlite3_bind_int64
+sqlite3.dll sqlite3_bind_null
+sqlite3.dll sqlite3_bind_text
+sqlite3.dll sqlite3_busy_timeout
+sqlite3.dll sqlite3_changes
+sqlite3.dll sqlite3_clear_bindings
+sqlite3.dll sqlite3_close_v2
+sqlite3.dll sqlite3_column_blob
+sqlite3.dll sqlite3_column_bytes
+sqlite3.dll sqlite3_column_double
+sqlite3.dll sqlite3_column_int64
+sqlite3.dll sqlite3_column_text
+sqlite3.dll sqlite3_column_type
+sqlite3.dll sqlite3_exec
+sqlite3.dll sqlite3_finalize
+sqlite3.dll sqlite3_initialize
+sqlite3.dll sqlite3_open_v2
+sqlite3.dll sqlite3_prepare_v2
+sqlite3.dll sqlite3_reset
+sqlite3.dll sqlite3_step
+ucrtbase.dll __errno_location unresolved
+ucrtbase.dll access unresolved
+ucrtbase.dll chmod unresolved
+ucrtbase.dll close unresolved
+ucrtbase.dll connect unresolved
+ucrtbase.dll dlclose unresolved
+ucrtbase.dll dlopen unresolved
+ucrtbase.dll freeaddrinfo unresolved
+ucrtbase.dll fstatat unresolved
+ucrtbase.dll getaddrinfo unresolved
+ucrtbase.dll getcwd unresolved
+ucrtbase.dll getdents64 unresolved
+ucrtbase.dll getenv
+ucrtbase.dll getsockopt unresolved
+ucrtbase.dll lseek unresolved
+ucrtbase.dll memcpy
+ucrtbase.dll mkdir unresolved
+ucrtbase.dll open unresolved
+ucrtbase.dll openat unresolved
+ucrtbase.dll poll unresolved
+ucrtbase.dll realpath unresolved
+ucrtbase.dll recv unresolved
+ucrtbase.dll rename
+ucrtbase.dll send unresolved
+ucrtbase.dll socket unresolved
+ucrtbase.dll strlen
+ucrtbase.dll unlink unresolved
+ucrtbase.dll usleep unresolved
+ws2_32.dll WSAGetLastError
+ws2_32.dll WSAPoll
+ws2_32.dll WSAStartup
+ws2_32.dll accept
+ws2_32.dll bind
+ws2_32.dll closesocket
+ws2_32.dll connect
+ws2_32.dll getsockname
+ws2_32.dll ioctlsocket
+ws2_32.dll listen
+ws2_32.dll recv
+ws2_32.dll send
+ws2_32.dll setsockopt
+ws2_32.dll socket
