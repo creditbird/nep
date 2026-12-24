@@ -26,6 +26,8 @@ const DEF_ENT_OFF = 788608
 const ENT_DST = 786432
 const TEN_DST = 787456
 const WRAP_OFF = 2097152
+const WRAP_MAX_OUT = 999000
+const WRAP_LIMIT = 3096152
 const MAX_WRAP_BODY = 340000
 
 const META_ROUTE = 2
@@ -337,7 +339,7 @@ Block
     $f11_t2 = MaskNot $f11_t1
     BrIf $f11_t2 1
     $f11_t3 = Add %pos 8
-    $f11_t4 = CmpGt $f11_t3 TX_CAP
+    $f11_t4 = CmpGt $f11_t3 WRAP_LIMIT
     If $f11_t4
       Return -1
     End
@@ -1731,7 +1733,7 @@ If $f40_t19
 End
 %pos = Call 16(WRAP_OFF)
 %pos = Call 9(S_WRAP_A.off, S_WRAP_A.len, %pos)
-$f40_t20 = CmpGt %blen 160000
+$f40_t20 = CmpGt %blen WRAP_MAX_OUT
 If $f40_t20
   %pos = -1
 Else

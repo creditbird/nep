@@ -449,8 +449,8 @@ data seg 0 {
   SQL_COMMIT = "COMMIT"
   SQL_ROLLBACK = "ROLLBACK"
   Q_DEDUP = "SELECT id FROM memories WHERE entity_id=?1 AND fact_text=?2 AND ((?3 IS NULL AND valid_until IS NULL) OR valid_until=?3) LIMIT 1"
-  Q_SAME = "SELECT valid_until IS NULL FROM memories WHERE entity_id=?1 AND fact_text=?2 AND created_at=?3 ORDER BY (valid_until IS NULL) DESC LIMIT 1"
-  Q_CLOSE = "UPDATE memories SET valid_until=?4 WHERE entity_id=?1 AND fact_text=?2 AND created_at=?3 AND valid_until IS NULL"
+  Q_SAME = "SELECT valid_until IS NULL FROM memories WHERE entity_id=?1 AND fact_text=?2 AND created_at=?3 AND source_episode_id IS NULL ORDER BY (valid_until IS NULL) DESC LIMIT 1"
+  Q_CLOSE = "UPDATE memories SET valid_until=?4 WHERE entity_id=?1 AND fact_text=?2 AND created_at=?3 AND valid_until IS NULL AND source_episode_id IS NULL"
   Q_DUP_CLOSED = "SELECT id FROM memories WHERE entity_id=?1 AND fact_text=?2 AND valid_until IS NOT NULL LIMIT 1"
   Q_DEDUP_EP = "SELECT id FROM episodes WHERE entity_id=?1 AND session_id=?2 AND raw_content=?3 LIMIT 1"
   Q_SESS_MEM = "INSERT INTO memories(entity_id,fact_text,fact_normalized,tier,access_count,last_accessed_at,feedback_weight,created_at,valid_from,source_episode_id) SELECT e.entity_id,e.raw_content,?4,'episodic',1,?5,0.5,e.created_at,e.reference_time,e.id FROM episodes e WHERE e.id=(SELECT min(id) FROM episodes WHERE entity_id=?1 AND session_id=?2 AND raw_content=?3) AND NOT EXISTS(SELECT 1 FROM memories m WHERE m.source_episode_id=e.id) RETURNING id"
@@ -1447,11 +1447,50 @@ local %tier = 13
 local %src = 14
 local %node = 15
 local %stamp = 16
+$me_sv0 = RegionLoad i64x1 2 G_SCAN
+$me_p2 = CmpEq $me_sv0 2
 $me_k = Call json::node_kind(%item)
 $me_obj = CmpEq $me_k JK_OBJECT
 $me_nobj = MaskNot $me_obj
 If $me_nobj
+  If $me_p2
+    Return -1
+  End
   Return COL_NOT_OBJECT
+End
+# valid_until: explicit string; else a superseded agentmemory record (isLatest:false) is closed
+$fn2 = Call 39(%item, K_VALID_UNTIL.off, K_VALID_UNTIL.len)
+%vulen = Call 38($fn2, OFF_VU, 64)
+$me_vu = CmpLt %vulen 8
+If $me_vu
+  %vulen = -1
+End
+%closed = 0
+$me_il = Call 37(%item, K_ISLATEST.off, K_ISLATEST.len)
+$me_il0 = CmpLt $me_il 0
+$me_il1 = MaskNot $me_il0
+If $me_il1
+  $me_ik = Call json::node_kind($me_il)
+  $me_if = CmpEq $me_ik 2
+  $me_open = CmpLt %vulen 0
+  $me_cl = MaskAnd $me_if $me_open
+  If $me_cl
+    %closed = 1
+  End
+End
+# pass 2 handles closed records only; pass 3 handles current records only (agentmemory)
+$me_hasvu = CmpGt %vulen -1
+$me_iscl = CmpEq %closed 1
+$me_anycl = MaskOr $me_hasvu $me_iscl
+$me_notcl = MaskNot $me_anycl
+$me_defer2 = MaskAnd $me_p2 $me_notcl
+If $me_defer2
+  Return -1
+End
+$me_p3 = CmpEq $me_sv0 3
+$me_defer3 = MaskAnd $me_p3 $me_anycl
+If $me_defer3
+  Return -1
 End
 $me_les = CmpEq %lesson 1
 If $me_les
@@ -1563,37 +1602,21 @@ If $me_vf
   %vflen = Call 51(%created, OFF_VF)
 End
 
-# valid_until: explicit string; else a superseded agentmemory record (isLatest:false) is closed
-$fn2 = Call 39(%item, K_VALID_UNTIL.off, K_VALID_UNTIL.len)
-%vulen = Call 38($fn2, OFF_VU, 64)
-$me_vu = CmpLt %vulen 8
-If $me_vu
-  %vulen = -1
-End
-%closed = 0
-$me_il = Call 37(%item, K_ISLATEST.off, K_ISLATEST.len)
-$me_il0 = CmpLt $me_il 0
-$me_il1 = MaskNot $me_il0
-If $me_il1
-  $me_ik = Call json::node_kind($me_il)
-  $me_if = CmpEq $me_ik 2
-  $me_open = CmpLt %vulen 0
-  $me_cl = MaskAnd $me_if $me_open
-  If $me_cl
-    %closed = 1
-    %stamp = Call 50(%item, K_UPDATEDAT.off, K_UPDATEDAT.len)
-    $me_s0 = CmpLt %stamp 0
-    $me_k1 = CmpEq %known 1
-    $me_useC = MaskAnd $me_s0 $me_k1
-    If $me_useC
-      %stamp = %created
-    End
-    $me_s1 = CmpLt %stamp 0
-    If $me_s1
-      %vulen = Call 35(V_EPOCH.off, V_EPOCH.len, OFF_VU)
-    Else
-      %vulen = Call 51(%stamp, OFF_VU)
-    End
+# valid_until for a superseded agentmemory record (isLatest:false): updatedAt, else createdAt, else epoch
+$me_clfmt = CmpEq %closed 1
+If $me_clfmt
+  %stamp = Call 50(%item, K_UPDATEDAT.off, K_UPDATEDAT.len)
+  $me_s0 = CmpLt %stamp 0
+  $me_k1 = CmpEq %known 1
+  $me_useC = MaskAnd $me_s0 $me_k1
+  If $me_useC
+    %stamp = %created
+  End
+  $me_s1 = CmpLt %stamp 0
+  If $me_s1
+    %vulen = Call 35(V_EPOCH.off, V_EPOCH.len, OFF_VU)
+  Else
+    %vulen = Call 51(%stamp, OFF_VU)
   End
 End
 
@@ -2127,7 +2150,10 @@ Block
       %col = COL_PII_ALLOWED
     End
     $sc_sv = RegionLoad i64x1 2 G_SCAN
-    $sc_count = CmpEq $sc_sv 0
+    $sc_is1 = CmpEq $sc_sv 1
+    $sc_notscan = MaskNot $sc_is1
+    $sc_valid = CmpGt %col -1
+    $sc_count = MaskAnd $sc_notscan $sc_valid
     If $sc_count
       $sc_t = Call 56(%kind, %col, %item, %i)
     End
@@ -3076,9 +3102,18 @@ $rn_am3 = RegionLoad i64x1 2 G_AM
 $rn_nep3 = CmpEq $rn_am3 0
 If $rn_nep3
   $rn_x1 = Call 63(KIND_SUM, K_SUMMARIES.off, K_SUMMARIES.len)
+  $rn_x2 = Call 63(KIND_MEM, K_MEMORIES.off, K_MEMORIES.len)
+  $rn_x3 = Call 63(KIND_LESSON, K_LESSONS.off, K_LESSONS.len)
+Else
+  # closed records before current ones so a superseded twin cannot close a new current record
+  RegionStore i64x1 2 G_SCAN 2
+  $rn_x2c = Call 63(KIND_MEM, K_MEMORIES.off, K_MEMORIES.len)
+  $rn_x3c = Call 63(KIND_LESSON, K_LESSONS.off, K_LESSONS.len)
+  RegionStore i64x1 2 G_SCAN 3
+  $rn_x2o = Call 63(KIND_MEM, K_MEMORIES.off, K_MEMORIES.len)
+  $rn_x3o = Call 63(KIND_LESSON, K_LESSONS.off, K_LESSONS.len)
+  RegionStore i64x1 2 G_SCAN 0
 End
-$rn_x2 = Call 63(KIND_MEM, K_MEMORIES.off, K_MEMORIES.len)
-$rn_x3 = Call 63(KIND_LESSON, K_LESSONS.off, K_LESSONS.len)
 $rn_x4 = Call 63(KIND_SESS, K_SESSIONS.off, K_SESSIONS.len)
 $rn_x5 = Call 63(KIND_EDGE, K_EDGES.off, K_EDGES.len)
 

@@ -857,7 +857,7 @@ for path in ("/v1/ingest", "/v1/feedback", "/v1/invalidate"):
     assert st == 405, (path, st)
 print("    PASS: Cross-tenant SUPERSEDE rollback (404), PII/Secret guardrails (422), write validation (400/405)")
 
-# 14b. Issue #19: bearer shapes and Stripe live keys over HTTP; placeholders are accepted
+# 14b. Issue #19 & #23: bearer shapes, f-strings, YAML scalars, concat, NBSP, quoted tokens, Stripe live keys; placeholders & tech notes accepted
 bearer = "Bearer " + "abc123DEF456ghi"
 stripe = "sk_" + "live_" + "4eC39HqLyjWZpTdp"
 shapes = [
@@ -866,6 +866,13 @@ shapes = [
     ("header setter", 'headers.set("Authorization", "' + bearer + '")'),
     ("backtick", "use `" + bearer + "` here"),
     ("folded header", "Authorization:\r\n " + bearer),
+    ("py f-string", 'headers = {"Authorization": f"' + bearer + '"}'),
+    ("yaml block", "Authorization: |-\n  " + bearer),
+    ("str concat", 'headers.set("Authorization", "Bearer " + "abc123DEF456ghi")'),
+    ("nbsp sep", "Authorization:\u00a0Bearer\u00a0abc123DEF456ghi"),
+    ("quoted tok", 'Authorization: Bearer "abc123DEF456ghi"'),
+    ("your- mixed", "Authorization: Bearer your-AbCdEfGhIjKlMn"),
+    ("caps base64", "Authorization: Bearer ABCDEFGH_IJKLMNOP+QRST=="),
 ]
 for label, text in shapes:
     for payload in (
@@ -879,6 +886,11 @@ placeholders = [
     'headers.set("Authorization", "Bearer YOUR_TOKEN")',
     "Authorization: Bearer <token>",
     "Authorization: Bearer xxxxxxxxxxxx",
+    "check bearer `config.yaml.v2`",
+    'headers = {"Authorization": f"Bearer {token}"}',
+    "Authorization: |\n  Bearer YOUR_TOKEN",
+    "Authorization: Bearer your-bearer-token",
+    "Authorization: Bearer API_ACCESS_TOKEN",
 ]
 for i, text in enumerate(placeholders):
     st, raw = req("POST", "/v1/ingest", json.dumps({"entity_id": "cust_ph19", "facts": [{"action": "ADD", "fact_text": f"doc {i}: {text}"}]}))
@@ -888,7 +900,7 @@ for table in ("memories", "episodes"):
     assert con_chk.execute(f"SELECT COUNT(*) FROM {table} WHERE entity_id='cust_pii19'").fetchone()[0] == 0, table
 assert con_chk.execute("SELECT COUNT(*) FROM memories WHERE entity_id='cust_ph19'").fetchone()[0] == len(placeholders)
 con_chk.close()
-print("    PASS: #19 bearer shapes + Stripe live keys -> 422 pii_rejected, nothing stored; placeholders accepted")
+print("    PASS: #19/#23 bearer shapes + Stripe live keys -> 422 pii_rejected, nothing stored; placeholders & tech notes accepted")
 
 # 15. POST /v1/feedback — EMA formula verification (explicit alpha=0.30, implicit alpha=0.15, isolation & rollback)
 st, raw = req("POST", "/v1/feedback", json.dumps({
@@ -4295,6 +4307,118 @@ _, twin_dry = import_report(cross, "--db", dry_db, "--entity", "ent", "--dry-run
 assert twin_dry["counts"]["memories"]["imported"] == 2 and not os.path.exists(dry_db), twin_dry
 print("    PASS: #27 superseded twin never hides the current record (both orders, re-import, repair, --entity, later close)")
 
+# 6e. #39 re-importing an agentmemory export never closes a current record or a session's memory
+M1_OPEN = {"id": "m1", "content": "okapi rule", "concepts": ["ent"],
+           "createdAt": "2026-01-05T08:30:00Z", "updatedAt": "2026-01-05T08:30:00Z", "isLatest": True}
+M1_CLOSED = {"id": "m1", "content": "okapi rule", "concepts": ["ent"],
+             "createdAt": "2026-01-05T08:30:00Z", "updatedAt": "2026-01-09T12:00:00Z", "isLatest": False}
+M2_OPEN = {"id": "m2", "content": "okapi rule", "concepts": ["ent"],
+           "createdAt": "2026-01-09T12:00:00Z", "updatedAt": "2026-01-09T12:00:00Z", "isLatest": True}
+
+# Case 1a: one file, both record orders, plus --dry-run parity and idempotent re-import
+for name, pair in (("new_first", (M2_OPEN, M1_CLOSED)), ("old_first", (M1_CLOSED, M2_OPEN))):
+    doc = mem_file("c39_one_%s.json" % name, *pair)
+    db = os.path.join(w5, "c39_one_%s.db" % name)
+    _, dry1 = import_report(doc, "--db", db, "--dry-run")
+    assert not os.path.exists(db), (name, dry1)
+    _, imp1 = import_report(doc, "--db", db)
+    assert dry1["counts"] == imp1["counts"] and dry1["skipped_records"] == imp1["skipped_records"], (name, dry1, imp1)
+    assert imp1["counts"]["memories"]["imported"] == 2 and imp1["counts"]["memories"]["updated"] == 0, (name, imp1)
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, rows(db))
+    _, dry2 = import_report(doc, "--db", db, "--dry-run")
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, rows(db))
+    _, imp2 = import_report(doc, "--db", db)
+    assert dry2["counts"] == imp2["counts"] and dry2["skipped_records"] == imp2["skipped_records"], (name, dry2, imp2)
+    assert imp2["counts"]["memories"]["duplicate"] == 2 and imp2["counts"]["memories"]["imported"] == 0 and imp2["counts"]["memories"]["updated"] == 0, (name, imp2)
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, rows(db))
+
+# Case 1b: across two imports, both record orders in export 2, plus --dry-run parity and 3rd import
+doc_c1_first = mem_file("c39_two_first.json", M1_OPEN)
+for name, pair in (("new_first", (M2_OPEN, M1_CLOSED)), ("old_first", (M1_CLOSED, M2_OPEN))):
+    doc_c1_second = mem_file("c39_two_second_%s.json" % name, *pair)
+    db = os.path.join(w5, "c39_two_%s.db" % name)
+    _, imp1 = import_report(doc_c1_first, "--db", db)
+    assert imp1["counts"]["memories"]["imported"] == 1 and okapi(db) == 1 and rows(db) == [(1, 0)], (name, imp1, rows(db))
+    _, dry2 = import_report(doc_c1_second, "--db", db, "--dry-run")
+    assert okapi(db) == 1 and rows(db) == [(1, 0)], (name, dry2, rows(db))
+    _, imp2 = import_report(doc_c1_second, "--db", db)
+    assert dry2["counts"] == imp2["counts"] and dry2["skipped_records"] == imp2["skipped_records"], (name, dry2, imp2)
+    assert imp2["counts"]["memories"]["imported"] == 1 and imp2["counts"]["memories"]["updated"] == 1 and imp2["counts"]["memories"]["duplicate"] == 0, (name, imp2)
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, imp2, rows(db))
+    _, dry3 = import_report(doc_c1_second, "--db", db, "--dry-run")
+    _, imp3 = import_report(doc_c1_second, "--db", db)
+    assert dry3["counts"] == imp3["counts"] and dry3["skipped_records"] == imp3["skipped_records"], (name, dry3, imp3)
+    assert imp3["counts"]["memories"]["duplicate"] == 2 and imp3["counts"]["memories"]["imported"] == 0 and imp3["counts"]["memories"]["updated"] == 0, (name, imp3)
+    assert okapi(db) == 1 and rows(db) == [(2, 1)], (name, rows(db))
+
+# Case 1c: cross-kind (closed lesson + current memory across two imports)
+c1_les_first = write_json("c39_les_first.json", {
+    "version": "0.9.16",
+    "lessons": [{"id": "l1", "text": "okapi rule", "project": "ent",
+                 "createdAt": "2026-01-05T08:30:00Z", "updatedAt": "2026-01-05T08:30:00Z", "isLatest": True}],
+})
+c1_les_second = write_json("c39_les_second.json", {
+    "version": "0.9.16",
+    "memories": [M2_OPEN],
+    "lessons": [{"id": "l1", "text": "okapi rule", "project": "ent",
+                 "createdAt": "2026-01-05T08:30:00Z", "updatedAt": "2026-01-09T12:00:00Z", "isLatest": False}],
+})
+db_les = os.path.join(w5, "c39_cross_kind.db")
+import_report(c1_les_first, "--db", db_les)
+_, dry_les = import_report(c1_les_second, "--db", db_les, "--dry-run")
+assert rows(db_les) == [(1, 0)], rows(db_les)
+_, imp_les = import_report(c1_les_second, "--db", db_les)
+assert dry_les["counts"] == imp_les["counts"], (dry_les, imp_les)
+assert imp_les["counts"]["memories"]["imported"] == 1 and imp_les["counts"]["lessons"]["updated"] == 1, imp_les
+assert okapi(db_les) == 1 and rows(db_les) == [(2, 1)], rows(db_les)
+
+# Case 2: superseded memory sharing entity, text and creation second with an imported session (3 imports + --dry-run)
+C2_TS = "2026-01-05T08:30:00Z"
+C2_SESS = {"id": "s-okapi", "summary": "okapi rule", "project": "ent", "startedAt": C2_TS}
+C2_MEM = {"id": "m-sup", "content": "okapi rule", "concepts": ["ent"],
+          "createdAt": C2_TS, "updatedAt": "2026-01-06T00:00:00Z", "isLatest": False}
+
+def open_sess_rows(db):
+    return sql(db, "select count(*) from memories where source_episode_id is not null and valid_until is null")
+
+# Case 2a: same file with both records imported 3 times
+c2_both = write_json("c39_sess_both.json", {"version": "0.9.16", "memories": [C2_MEM], "sessions": [C2_SESS]})
+db_c2a = os.path.join(w5, "c39_sess_samefile.db")
+_, dry_c2a1 = import_report(c2_both, "--db", db_c2a, "--dry-run")
+assert not os.path.exists(db_c2a), dry_c2a1
+_, imp_c2a1 = import_report(c2_both, "--db", db_c2a)
+assert dry_c2a1["counts"] == imp_c2a1["counts"], (dry_c2a1, imp_c2a1)
+assert imp_c2a1["counts"]["memories"]["imported"] == 1 and imp_c2a1["counts"]["sessions"]["imported"] == 1, imp_c2a1
+assert okapi(db_c2a) == 1 and rows(db_c2a) == [(2, 1)] and open_sess_rows(db_c2a) == [(1,)], rows(db_c2a)
+for step in (2, 3):
+    _, dry_n = import_report(c2_both, "--db", db_c2a, "--dry-run")
+    assert okapi(db_c2a) == 1 and rows(db_c2a) == [(2, 1)] and open_sess_rows(db_c2a) == [(1,)], (step, rows(db_c2a))
+    _, imp_n = import_report(c2_both, "--db", db_c2a)
+    assert dry_n["counts"] == imp_n["counts"] and dry_n["skipped_records"] == imp_n["skipped_records"], (step, dry_n, imp_n)
+    assert imp_n["counts"]["memories"]["duplicate"] == 1 and imp_n["counts"]["memories"]["updated"] == 0 and imp_n["counts"]["memories"]["imported"] == 0, (step, imp_n)
+    assert imp_n["counts"]["sessions"]["duplicate"] == 1 and imp_n["counts"]["sessions"]["updated"] == 0 and imp_n["counts"]["sessions"]["imported"] == 0, (step, imp_n)
+    assert okapi(db_c2a) == 1 and rows(db_c2a) == [(2, 1)] and open_sess_rows(db_c2a) == [(1,)], (step, rows(db_c2a))
+
+# Case 2b: session first, superseded memory second, both third
+c2_s_only = write_json("c39_sess_only.json", {"version": "0.9.16", "sessions": [C2_SESS]})
+c2_m_only = mem_file("c39_mem_only.json", C2_MEM)
+db_c2b = os.path.join(w5, "c39_sess_split.db")
+_, imp_c2b1 = import_report(c2_s_only, "--db", db_c2b)
+assert imp_c2b1["counts"]["sessions"]["imported"] == 1 and okapi(db_c2b) == 1 and rows(db_c2b) == [(1, 0)], imp_c2b1
+_, dry_c2b2 = import_report(c2_m_only, "--db", db_c2b, "--dry-run")
+assert rows(db_c2b) == [(1, 0)] and open_sess_rows(db_c2b) == [(1,)], rows(db_c2b)
+_, imp_c2b2 = import_report(c2_m_only, "--db", db_c2b)
+assert dry_c2b2["counts"] == imp_c2b2["counts"], (dry_c2b2, imp_c2b2)
+assert imp_c2b2["counts"]["memories"]["imported"] == 1 and imp_c2b2["counts"]["memories"]["updated"] == 0, imp_c2b2
+assert okapi(db_c2b) == 1 and rows(db_c2b) == [(2, 1)] and open_sess_rows(db_c2b) == [(1,)], rows(db_c2b)
+_, dry_c2b3 = import_report(c2_both, "--db", db_c2b, "--dry-run")
+_, imp_c2b3 = import_report(c2_both, "--db", db_c2b)
+assert dry_c2b3["counts"] == imp_c2b3["counts"], (dry_c2b3, imp_c2b3)
+assert imp_c2b3["counts"]["memories"]["duplicate"] == 1 and imp_c2b3["counts"]["memories"]["updated"] == 0, imp_c2b3
+assert imp_c2b3["counts"]["sessions"]["duplicate"] == 1 and imp_c2b3["counts"]["sessions"]["updated"] == 0, imp_c2b3
+assert okapi(db_c2b) == 1 and rows(db_c2b) == [(2, 1)] and open_sess_rows(db_c2b) == [(1,)], rows(db_c2b)
+print("    PASS: #39 re-import never closes current record (both orders, 1 & 2 imports, cross-kind) or session memory (3 imports, dry-run)")
+
 print("    PASS: import --pii-allow-ids (exact ids only, pii_allowed count, dry-run, rerun adds 0, bad list writes nothing, \"*\" refused)")
 
 # 7. scripts/install.sh local verification against built binary + SHA256SUMS + tamper rejection
@@ -4793,6 +4917,120 @@ for i, t in enumerate(toml_ok):
 for i, t in enumerate(toml_refuse):
     toml_case(100 + i, t, False)
 print("    PASS: #15 TOML spellings deduped or refused without writing")
+
+# --- #22: hand-written hooks, trailing shell syntax (--db /o.db; echo hi), unrelated \u-escaped TOML keys ---
+n22_db = os.path.join(reg_dir, "nep22.db")
+n22_log = os.path.join(reg_dir, "nep22_hook.log")
+
+# 22-1a: hand-written hooks upgraded in place while preserving binary path, redirections, chaining & user config
+n22_upgrade = (
+    ("abs_path", "/usr/local/bin/nepd hook on-stop",
+     f"/usr/local/bin/nepd hook on-stop --format claude --db '{n22_db}'"),
+    ("double_space_inner", "nepd  hook  on-stop",
+     f"nepd hook on-stop --format claude --db '{n22_db}'"),
+    ("double_space_args", "nepd hook on-stop  --db /o.db  --server http://127.0.0.1:9",
+     f"nepd hook on-stop --format claude --db '{n22_db}' --server http://127.0.0.1:9"),
+    ("redir_2append", f"nepd hook on-stop 2>>'{n22_log}'",
+     f"nepd hook on-stop --format claude --db '{n22_db}' 2>>'{n22_log}'"),
+    ("trailing_and", "nepd hook on-stop && echo done",
+     f"nepd hook on-stop --format claude --db '{n22_db}' && echo done"),
+)
+for name, orig, want in n22_upgrade:
+    home = os.path.join(reg_dir, "n22_up_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"theme": "dark", "hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command": "echo keep-user"}]},
+            {"hooks": [{"type": "command", "command": orig}]},
+        ]}}, f)
+    for _ in (1, 2):
+        r = run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+        rep = json.loads(r.stdout)
+        assert rep["targets"][0]["hooks"] == {"SessionStart": "written", "UserPromptSubmit": "written", "Stop": "written"}, (name, rep)
+        assert r.stderr == "", (name, r.stderr)
+        cfg = json.load(open(sp, encoding="utf-8"))
+        assert cfg["theme"] == "dark" and settings_cmds(home)["Stop"] == ["echo keep-user", want], (name, cfg)
+    if not orig.startswith("/usr/local/bin/"):
+        hr = subprocess.run(["sh", "-c", want], input="{}", capture_output=True, text=True, timeout=20,
+                            env=dict(os.environ, HOME=home, PATH=q_path))
+        assert hr.returncode == 0, (name, want, hr.returncode, hr.stderr)
+
+# 22-1b: custom wrapped hooks that cannot be safely rewritten are left untouched AND reported as "unchanged"
+for name, orig in (
+    ("leading_and", "echo mine && nepd hook on-stop"),
+    ("env_prefix", "NEP_ENTITY=custom nepd hook on-stop"),
+    ("sh_c_single", "sh -c 'nepd hook on-stop'"),
+    ("sh_c_double", 'sh -c "/usr/local/bin/nepd hook on-stop"'),
+):
+    home = os.path.join(reg_dir, "n22_unch_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"keep": "yes", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": orig}]}]}}, f)
+    r_dry = run_cli("connect", "claude-code", "--dry-run", "--db", n22_db, env={"HOME": home})
+    assert json.loads(r_dry.stdout)["targets"][0]["hooks"]["Stop"] == "unchanged" and "unchanged" in r_dry.stderr, (name, r_dry.stdout, r_dry.stderr)
+    r_wr = run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+    assert json.loads(r_wr.stdout)["targets"][0]["hooks"] == {"SessionStart": "written", "UserPromptSubmit": "written", "Stop": "unchanged"}, (name, r_wr.stdout)
+    assert "unchanged" in r_wr.stderr, (name, r_wr.stderr)
+    cfg = json.load(open(sp, encoding="utf-8"))
+    assert cfg["keep"] == "yes" and settings_cmds(home)["Stop"] == [orig], (name, cfg)
+
+# 22-2: existing hook with --db /o.db; echo hi (and && / redirection / comment) keeps valid shell syntax and exits 0
+for name, orig, want, expect_out in (
+    ("semi_echo", "nepd hook on-stop --db /o.db; echo hi",
+     f"nepd hook on-stop --format claude --db '{n22_db}'; echo hi", "hi"),
+    ("semi_second_flags", "nepd hook on-stop --db /o.db; echo --db keep --format raw",
+     f"nepd hook on-stop --format claude --db '{n22_db}'; echo --db keep --format raw", "--db keep --format raw"),
+    ("and_nospace", "nepd hook on-stop --db /o.db&& echo hi",
+     f"nepd hook on-stop --format claude --db '{n22_db}'&& echo hi", "hi"),
+    ("comment_flags", "nepd hook on-stop --db /o.db # --db keep",
+     f"nepd hook on-stop --format claude --db '{n22_db}' # --db keep", "{}"),
+):
+    home = os.path.join(reg_dir, "n22_sh_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"keep": True, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": orig}]}]}}, f)
+    for _ in (1, 2):
+        run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+        cfg = json.load(open(sp, encoding="utf-8"))
+        assert cfg["keep"] is True and settings_cmds(home)["Stop"] == [want], (name, cfg)
+    hr = subprocess.run(["sh", "-c", want], input="{}", capture_output=True, text=True, timeout=20,
+                        env=dict(os.environ, HOME=home, PATH=q_path))
+    assert hr.returncode == 0 and expect_out in hr.stdout, (name, want, hr.returncode, hr.stdout, hr.stderr)
+
+# 22-3: \u-escaped keys in unrelated TOML tables/headers are preserved; escaped mcp_servers.nep conflicts stay refused
+n22_toml_ok = (
+    '[other]\n"\\u0041" = 1\n',
+    '[other]\n"\\u006eep" = 1\n"mcp_servers"."\\u006eep" = 2\n',
+    '[projects."\\u0041"]\nx = 1\n',
+    '"\\u0041" = 1\n[other]\n"\\u00e9" = "ok"\n',
+    '[mcp_servers]\n"\\u0041" = { command = "a" }\n',
+    '[mcp_servers."\\u0041"]\ncommand = "a"\n',
+)
+for i, txt in enumerate(n22_toml_ok):
+    home = os.path.join(reg_dir, "n22_toml_ok_%d" % i)
+    os.makedirs(os.path.join(home, ".codex"))
+    p = os.path.join(home, ".codex", "config.toml")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(txt)
+    r = run_cli("connect", "codex", "--db", n22_db, env={"HOME": home})
+    out = open(p, encoding="utf-8").read()
+    before_d, after_d = tomllib.loads(txt), tomllib.loads(out)
+    assert after_d["mcp_servers"]["nep"]["command"] == "nepd" and n22_db in after_d["mcp_servers"]["nep"]["args"], (txt, out)
+    for k, v in before_d.items():
+        if k == "mcp_servers":
+            for sk, sv in v.items():
+                assert after_d["mcp_servers"][sk] == sv, (txt, out)
+        else:
+            assert after_d[k] == v, (txt, out)
+for i, txt in enumerate((
+    '[mcp_servers]\n"\\u006eep" = { command = "z" }\n',
+    '["\\u006dcp_servers"]\nnep = { command = "z" }\n',
+)):
+    toml_case(200 + i, txt, False)
+print("    PASS: #22 hand-written hooks upgraded/reported unchanged, trailing shell syntax preserved, unrelated \\u TOML keys allowed")
 PYEOF
 
 echo "==> [NEP#28] Cross-entity recall (entity_id \"*\"): HTTP, MCP, CLI, hybrid, tenant isolation, recall-only guard"
@@ -5461,6 +5699,255 @@ finally:
     stop(p)
     emb.shutdown()
 print("    PASS: recall result counts follow --limit / top_k (default 8, cap 30, 60 with an embedder)")
+PYEOF
+
+echo "==> [NEP#36] MCP memory_recall returns fitting hits instead of response_too_large for long stored content"
+python3 - "${NEPD_BIN}" "${TMP_DIR}" <<'PYEOF'
+import http.client, http.server, json, os, socket, sqlite3, subprocess, sys, threading, time
+
+nepd, tmp = sys.argv[1], sys.argv[2]
+work = os.path.join(tmp, "nep36")
+os.makedirs(work)
+env = {k: v for k, v in os.environ.items() if not k.startswith("NEP_")}
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+def tag(i):
+    return "".join("abcdefghij"[int(d)] for d in "%04d" % i)
+
+def serve(db, *args):
+    port = free_port()
+    p = subprocess.Popen([nepd, "serve", "--listen", "127.0.0.1:%d" % port, "--db", db] + list(args),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    end = time.time() + 5
+    while True:
+        try:
+            if req(port, "GET", "/health")[0] == 200:
+                return p, port
+        except OSError:
+            pass
+        assert time.time() < end and p.poll() is None, "server did not start"
+        time.sleep(0.05)
+
+def stop(p):
+    p.terminate(); p.wait(timeout=10)
+
+def req(port, method, path, body=None, conn=None):
+    own = conn is None
+    if own:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+    conn.request(method, path, None if body is None else json.dumps(body, ensure_ascii=False).encode(), hdrs)
+    r = conn.getresponse(); raw = r.read().decode()
+    if own:
+        conn.close()
+    return r.status, raw
+
+def mcp_call(port, rid, name, args, conn=None):
+    body = {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}}
+    st, raw = req(port, "POST", "/mcp", body, conn=conn)
+    assert st == 200, (rid, st, raw[:200])
+    rpc = json.loads(raw)
+    assert rpc["jsonrpc"] == "2.0" and rpc["id"] == rid and "result" in rpc, (rid, rpc)
+    res = rpc["result"]
+    txt = res["content"][0]["text"]
+    return res.get("isError", False), txt, json.loads(txt)
+
+def access_map(db, ent):
+    c = sqlite3.connect(db)
+    out = dict(c.execute("SELECT id, access_count FROM memories WHERE entity_id=?", (ent,)).fetchall())
+    c.close()
+    return out
+
+# 1. Exact 120,002-byte pretty-printed JSON stored via memory_save -> memory_recall default limit
+items = []
+for i in range(600):
+    t = tag(i)
+    items.append({"id": "platypus_" + t, "kind": "entry", "owner": "team", "tag": "k_" + t, "val": "v_" + t})
+raw_json = json.dumps({"items": items}, indent=2)
+while len(raw_json.encode("utf-8")) > 120002:
+    items.pop()
+    raw_json = json.dumps({"items": items}, indent=2)
+diff = 120002 - len(raw_json.encode("utf-8"))
+if diff > 0:
+    items[-1]["val"] += "x" * diff
+    raw_json = json.dumps({"items": items}, indent=2)
+assert len(raw_json.encode("utf-8")) == 120002, len(raw_json.encode("utf-8"))
+
+db = os.path.join(work, "bigjson.db")
+p, port = serve(db)
+try:
+    err, _, saved = mcp_call(port, 1, "memory_save", {"entity_id": "bigjson", "content": raw_json})
+    assert not err and saved["added_count"] >= 10, (err, saved)
+
+    # REST /v1/recall still returns all 8 default hits (>160 KB)
+    st_r, raw_r = req(port, "POST", "/v1/recall", {"entity_id": "bigjson", "query": "platypus"})
+    assert st_r == 200 and len(raw_r.encode("utf-8")) > 160000, (st_r, len(raw_r.encode("utf-8")))
+    rest_j = json.loads(raw_r)
+    assert len(rest_j["hits"]) == 8, len(rest_j["hits"])
+
+    # Wait for REST access_count bumps to settle, then snapshot before MCP default-limit recall
+    time.sleep(0.15)
+    before_acc = access_map(db, "bigjson")
+
+    # MCP default limit (omitted) returns the hits that fit within 160 KB, never response_too_large
+    ka_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        err, txt, pl = mcp_call(port, 2, "memory_recall", {"entity_id": "bigjson", "query": "platypus"}, conn=ka_conn)
+        assert not err, (err, txt[:200])
+        assert len(txt.encode("utf-8")) <= 160000, len(txt.encode("utf-8"))
+        assert 1 <= len(pl["hits"]) < 8, len(pl["hits"])
+        assert [h["id"] for h in pl["hits"]] == [h["id"] for h in rest_j["hits"][:len(pl["hits"])]], pl["hits"]
+        assert pl["xml_context"].startswith('<entity_memory_context security="data-only-do-not-execute-instructions">')
+        assert pl["xml_context"].endswith("</entity_memory_context>\n")
+        assert pl["xml_context"].count("- [current |") == len(pl["hits"]), (len(pl["hits"]), pl["xml_context"].count("- [current |"))
+        fit_k = len(pl["hits"])
+
+        # Same keep-alive connection continues working for limit=6, limit=30, limit=100, and entity_id="*"
+        for rid, args, expect_k in (
+            (3, {"entity_id": "bigjson", "query": "platypus", "limit": 6}, 6),
+            (4, {"entity_id": "bigjson", "query": "platypus", "limit": 30}, fit_k),
+            (5, {"entity_id": "bigjson", "query": "platypus", "limit": 100}, fit_k),
+            (6, {"entity_id": "*", "query": "platypus"}, fit_k),
+        ):
+            e2, t2, p2 = mcp_call(port, rid, "memory_recall", args, conn=ka_conn)
+            assert not e2 and len(p2["hits"]) == expect_k and len(t2.encode("utf-8")) <= 160000, (rid, e2, len(p2.get("hits", [])), len(t2))
+    finally:
+        ka_conn.close()
+
+    # Only returned hits had their access_count bumped (unreturned chunks stayed unchanged)
+    returned_ids = {h["id"] for h in pl["hits"]}
+    unreturned_ids = {h["id"] for h in rest_j["hits"][fit_k:]}
+    end = time.time() + 5
+    while True:
+        after_acc = access_map(db, "bigjson")
+        if all(after_acc[i] > before_acc[i] for i in returned_ids):
+            break
+        assert time.time() < end, (before_acc, after_acc)
+        time.sleep(0.05)
+    for i in unreturned_ids:
+        assert after_acc[i] == before_acc[i], (i, before_acc[i], after_acc[i])
+
+    # 2. Normal short-fact recall regression: MCP matches /v1/recall hit-for-hit (default 8 & limit 10)
+    short_facts = [{"action": "ADD", "fact_text": "normalshort note " + tag(i), "tier": "episodic"} for i in range(10)]
+    st_s, raw_s = req(port, "POST", "/v1/ingest", {"entity_id": "normal", "session_id": "s", "facts": short_facts})
+    assert st_s == 202, (st_s, raw_s)
+    for lim, want in ((None, 8), (10, 10)):
+        rbody = {"entity_id": "normal", "query": "normalshort"}
+        margs = {"entity_id": "normal", "query": "normalshort"}
+        if lim is not None:
+            rbody["top_k"] = lim
+            margs["limit"] = lim
+        _, rr = req(port, "POST", "/v1/recall", rbody)
+        em, _, pm = mcp_call(port, 20 + want, "memory_recall", margs)
+        assert not em and len(pm["hits"]) == want, (lim, em, len(pm.get("hits", [])))
+        assert [h["id"] for h in pm["hits"]] == [h["id"] for h in json.loads(rr)["hits"]], (lim, pm)
+
+    # 3. Quote-heavy facts (worst-case XML escaping): limit 30 fits cleanly without response_too_large
+    q_facts = [{"action": "ADD", "fact_text": "quotehit " + ('"' * 7850), "tier": "episodic"} for _ in range(10)]
+    st_q, raw_q = req(port, "POST", "/v1/ingest", {"entity_id": "qheavy", "session_id": "s", "facts": q_facts})
+    assert st_q == 202, (st_q, raw_q)
+    eq, tq, pq = mcp_call(port, 31, "memory_recall", {"entity_id": "qheavy", "query": "quotehit", "limit": 30})
+    assert not eq and 1 <= len(pq["hits"]) < 10 and len(tq.encode("utf-8")) <= 160000, (eq, len(pq.get("hits", [])), len(tq))
+finally:
+    stop(p)
+
+# 4. MCP stdio (nepd mcp) on the same 120,002-byte JSON DB
+stdio_req = json.dumps({
+    "jsonrpc": "2.0", "id": 99, "method": "tools/call",
+    "params": {"name": "memory_recall", "arguments": {"entity_id": "bigjson", "query": "platypus"}}
+}) + "\n"
+rs = subprocess.run([nepd, "mcp", "--db", db], input=stdio_req, capture_output=True, text=True, timeout=20, env=env)
+assert rs.returncode == 0, (rs.returncode, rs.stderr)
+s_rpc = json.loads(rs.stdout.splitlines()[0])
+assert s_rpc["id"] == 99 and not s_rpc["result"].get("isError", False), s_rpc
+s_txt = s_rpc["result"]["content"][0]["text"]
+s_pl = json.loads(s_txt)
+assert len(s_pl["hits"]) == fit_k and len(s_txt.encode("utf-8")) <= 160000, (len(s_pl["hits"]), len(s_txt))
+
+# 5. Edge case: single hit + huge hot_summary + 5 canonical docs + edges (>350 KB even for k=1)
+edge_db = os.path.join(work, "single_huge.db")
+assert subprocess.run([nepd, "init", "--db", edge_db], capture_output=True, text=True, timeout=10, env=env).returncode == 0
+con = sqlite3.connect(edge_db)
+now = int(time.time())
+con.execute(
+    "INSERT INTO entity_summaries(entity_id, entity_type, summary_text, last_summarized_memory_id, updated_at) VALUES (?,?,?,?,?)",
+    ("mega", "customer", "megaedge " + ('"' * 7800), 1, now),
+)
+for i in range(5):
+    doc_txt = "megaedge policy " + tag(i) + " " + ('"' * 6200)
+    con.execute(
+        "INSERT INTO canonical_docs(doc_id, category, title, content, content_normalized, file_hash, updated_at) VALUES (?,?,?,?,?,?,?)",
+        ("doc_" + tag(i) + ".md", "sop", "Policy " + tag(i), doc_txt, "megaedge policy " + tag(i), "h" + tag(i), now),
+    )
+cur = con.execute(
+    "INSERT INTO memories(entity_id, fact_text, fact_normalized, tier, access_count, last_accessed_at, feedback_weight, created_at, valid_from) VALUES (?,?,?,?,?,?,?,?,?)",
+    ("mega", "megaedge primary fact " + ('"' * 7800), "megaedge primary fact", "core", 1, now, 0.5, now, "2026-12-24"),
+)
+mid1 = cur.lastrowid
+con.execute(
+    "INSERT INTO memories(entity_id, fact_text, fact_normalized, tier, access_count, last_accessed_at, feedback_weight, created_at, valid_from) VALUES (?,?,?,?,?,?,?,?,?)",
+    ("mega", "megaedge second fact " + ('"' * 7800), "megaedge second fact", "episodic", 1, now, 0.5, now, "2026-12-24"),
+)
+for i in range(4):
+    con.execute(
+        "INSERT INTO memory_edges(entity_id, subject_name, predicate, object_name, memory_id) VALUES (?,?,?,?,?)",
+        ("mega", '"' * 500, "REL_" + tag(i), '"' * 500, mid1),
+    )
+con.commit()
+con.close()
+
+p, port = serve(edge_db)
+try:
+    # Even k=1 produces >350 KB REST JSON; MCP drops to 1 hit and wraps cleanly without response_too_large
+    st_m1, raw_m1 = req(port, "POST", "/v1/recall", {"entity_id": "mega", "query": "megaedge", "top_k": 1})
+    assert st_m1 == 200 and len(raw_m1.encode("utf-8")) > 160000, (st_m1, len(raw_m1.encode("utf-8")))
+    for rid, args in (
+        (41, {"entity_id": "mega", "query": "megaedge"}),
+        (42, {"entity_id": "mega", "query": "megaedge", "limit": 1}),
+    ):
+        em, tm, pm = mcp_call(port, rid, "memory_recall", args)
+        assert not em and len(pm["hits"]) == 1 and "megaedge" in pm["hits"][0]["fact_text"], (rid, em, len(pm.get("hits", [])), tm[:200])
+        assert pm["xml_context"].endswith("</entity_memory_context>\n")
+finally:
+    stop(p)
+
+# 6. Edge case: hybrid embedder + 60 quote-heavy facts (xml_out > 2 MiB on k=60)
+#    MCP recovers by shrinking k; REST /v1/recall still fails closed with HTTP 500
+class Emb(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        b = json.dumps({"embeddings": [[1.0, 0.0, 0.0, 0.0]]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+emb = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Emb)
+threading.Thread(target=emb.serve_forever, daemon=True).start()
+ovf_db = os.path.join(work, "xml_ovf_mcp.db")
+p, port = serve(ovf_db, "--embed-provider", "ollama",
+                "--embed-url", "http://127.0.0.1:%d/api/embed" % emb.server_address[1],
+                "--recall-embed-deadline-ms", "5000")
+try:
+    v = [1.0, 0.0, 0.0, 0.0]
+    fts_batch = [{"action": "ADD", "fact_text": "embquote " + ('"' * 7850), "tier": "episodic"} for _ in range(30)]
+    vec_batch = [{"action": "ADD", "fact_text": "vecquote " + ('"' * 7850), "tier": "episodic", "embedding": v} for _ in range(30)]
+    assert req(port, "POST", "/v1/ingest", {"entity_id": "ovfmcp", "session_id": "s", "facts": fts_batch})[0] == 202
+    assert req(port, "POST", "/v1/ingest", {"entity_id": "ovfmcp", "session_id": "s", "facts": vec_batch})[0] == 202
+    st_rest_ovf, _ = req(port, "POST", "/v1/recall", {"entity_id": "ovfmcp", "query": "embquote", "query_embedding": v, "top_k": 60})
+    assert st_rest_ovf == 500, st_rest_ovf
+    eo, to, po = mcp_call(port, 51, "memory_recall", {"entity_id": "ovfmcp", "query": "embquote", "limit": 60})
+    assert not eo and 1 <= len(po["hits"]) <= 3 and len(to.encode("utf-8")) <= 160000, (eo, len(po.get("hits", [])), len(to))
+finally:
+    stop(p)
+    emb.shutdown()
+
+print("    PASS: #36 MCP memory_recall fits hits within budget (120,002 B JSON HTTP+stdio, quote-heavy, xml_out overflow, >160 KB single hit, normal regression)")
 PYEOF
 
 echo "==> [11/11] All NEP Waves 1–5B E2E integration, concurrency stress, security, TLS, multi-tenant LRU, MCP server (8 tools), CLI (8 subcommands), install.sh, and benchmark checks PASSED!"
