@@ -4865,7 +4865,7 @@ Block
           $f80_o1 = CmpEq %ch 39
           $f80_open = MaskOr $f80_o0 $f80_o1
           If $f80_open
-            # the string given to sh -c / eval is itself a command line
+            # the string given to sh -c / su -c / flock -c / eval is itself a command line
             $f80_w0 = CmpEq %wl 0
             $f80_s0 = CmpEq %scr 0
             $f80_shc0 = CmpEq %sh 1
@@ -4961,7 +4961,12 @@ Block
         $f80_n3 = CmpEq %h 3075986
         $f80_n01 = MaskOr $f80_n0 $f80_n1
         $f80_n23 = MaskOr $f80_n2 $f80_n3
-        $f80_isn = MaskOr $f80_n01 $f80_n23
+        # su and flock also hand a "-c" string to a shell
+        $f80_n4 = CmpEq %h 3682
+        $f80_n5 = CmpEq %h 13640337
+        $f80_n45 = MaskOr $f80_n4 $f80_n5
+        $f80_n0123 = MaskOr $f80_n01 $f80_n23
+        $f80_isn = MaskOr $f80_n0123 $f80_n45
         If $f80_isn
           %sh = 1
         End

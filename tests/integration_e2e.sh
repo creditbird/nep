@@ -5130,6 +5130,8 @@ for name, orig in (
     ("i_after_echo", "echo a; nepd hook on-stop"),
     ("i_bash_lc", "bash -lc 'nepd hook on-stop'"),
     ("i_eval", 'eval "nepd hook on-stop"'),
+    ("i_su_c", "su app -c 'nepd hook on-stop'"),
+    ("i_flock_c", "flock /tmp/nep.lock -c 'nepd hook on-stop'"),
     ("i_wrapper", "timeout 5 nepd hook on-stop"),
 ):
     cmds, results, _ = n55_case(name, [orig])
