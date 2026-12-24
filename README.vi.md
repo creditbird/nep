@@ -168,6 +168,8 @@ Mặc định hook in JSON kiểu Antigravity (`agy`). Claude Code cần `--form
 
 Chạy `nepd --help` để xem toàn bộ cờ dòng lệnh và biến môi trường.
 
+`nepd import` đọc mỗi tệp tối đa 512 KiB; tệp xuất lớn hơn cần chia thành nhiều tệp. Session của `agentmemory` được lưu thành một episode kèm một ký ức `episodic`, nên `recall` tìm lại được.
+
 <details>
 <summary><strong>Trích xuất LLM tự động, nhúng vector cục bộ &amp; chế độ đa khách hàng (Multi-Tenant)</strong></summary>
 

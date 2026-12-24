@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `benchmarks/longmemeval/prepare.ts` checks the dataset sha256 before parsing it (#26).
 - READMEs list all 8 MCP tools, `install.sh` and the CLI subcommands, and state that the macOS and Windows build targets are compile checks only (#26).
 - `nepd import` of agentmemory 0.9.16 exports keeps `createdAt`; records with `isLatest: false` are stored as closed (`valid_until`) instead of coming back as current; every session is imported, falling back to `firstPrompt` (#27).
+- Imported sessions are stored as an episode plus a linked `episodic` memory, so `recall` and `export` return them; each is counted once, under `sessions` (#27).
 - A second import of the same file creates no duplicates, and closes records that were superseded since the first run (#27).
 - `nepd import` exits 1 with `"status":"error"` when the database refuses a write (#27).
 

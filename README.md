@@ -168,6 +168,8 @@ Hooks print Antigravity (`agy`) JSON by default. Claude Code needs `--format cla
 
 Run `nepd --help` for the complete list of CLI flags and environment variables.
 
+`nepd import` reads files up to 512 KiB each; split larger exports into several files. Imported `agentmemory` sessions are stored as an episode plus an `episodic` memory, so `recall` finds them.
+
 <details>
 <summary><strong>LLM extraction, local embeddings &amp; multi-tenant pool</strong></summary>
 

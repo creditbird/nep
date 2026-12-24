@@ -80,6 +80,7 @@ const ST_DEDUP_EDGE = 46
 const ST_SAME = 47
 const ST_CLOSE = 48
 const ST_DUP_CLOSED = 49
+const ST_SESS_MEM = 50
 
 import region json.src 0
 import region json.tape 1
@@ -397,7 +398,7 @@ data seg 0 {
   R_SECRET = "password_or_otp"
   R_SCAN = "scan_error"
 
-  J_OPEN = "{\"skipped_records\":["
+  J_OPEN = "{\"sessions_stored_as\":\"episode + episodic memory\",\"skipped_records\":["
   J_REC_TYPE = "{\"type\":\""
   J_REC_ID = "\",\"id\":\""
   J_REC_REASON = "\",\"reason\":\""
@@ -432,6 +433,7 @@ data seg 0 {
   Q_CLOSE = "UPDATE memories SET valid_until=?4 WHERE entity_id=?1 AND fact_text=?2 AND created_at=?3 AND valid_until IS NULL"
   Q_DUP_CLOSED = "SELECT id FROM memories WHERE entity_id=?1 AND fact_text=?2 AND valid_until IS NOT NULL LIMIT 1"
   Q_DEDUP_EP = "SELECT id FROM episodes WHERE entity_id=?1 AND session_id=?2 AND raw_content=?3 LIMIT 1"
+  Q_SESS_MEM = "INSERT INTO memories(entity_id,fact_text,fact_normalized,tier,access_count,last_accessed_at,feedback_weight,created_at,valid_from,source_episode_id) SELECT e.entity_id,e.raw_content,?4,'episodic',1,?5,0.5,e.created_at,e.reference_time,e.id FROM episodes e WHERE e.id=(SELECT min(id) FROM episodes WHERE entity_id=?1 AND session_id=?2 AND raw_content=?3) AND NOT EXISTS(SELECT 1 FROM memories m WHERE m.source_episode_id=e.id) RETURNING id"
   Q_DEDUP_EDGE = "SELECT id FROM memory_edges WHERE entity_id=?1 AND subject_name=?2 AND predicate=?3 AND object_name=?4 AND ((?5 IS NULL AND valid_until IS NULL) OR valid_until=?5) LIMIT 1"
   Q_IMP_MEM = "INSERT INTO memories(entity_id,fact_text,fact_normalized,tier,access_count,last_accessed_at,feedback_weight,created_at,valid_from,valid_until) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
   Q_IMP_SUM = "INSERT INTO entity_summaries(entity_id,entity_type,summary_text,last_summarized_memory_id,updated_at) VALUES(?1,?2,?3,0,?4) ON CONFLICT(entity_id) DO UPDATE SET entity_type=excluded.entity_type,summary_text=excluded.summary_text,updated_at=excluded.updated_at"
@@ -1649,6 +1651,9 @@ local %slen = 3
 local %when = 4
 local %rc = 5
 local %reflen = 6
+local %nlen = 7
+local %i = 8
+local %isnew = 9
 $se_k = Call json::node_kind(%item)
 $se_obj = CmpEq $se_k JK_OBJECT
 $se_nobj = MaskNot $se_obj
@@ -1716,6 +1721,14 @@ $se_w3 = CmpLt %when 0
 If $se_w3
   %when = RegionLoad i64x1 2 G_NOW
 End
+# normalize() reads nep.scratch_a (filled by pii()) and writes nep.scratch_b
+%nlen = Call nep_vn::normalize(0, %tlen, 0)
+$se_nb = CmpLt %nlen 0
+If $se_nb
+  %nlen = 0
+End
+
+# one episode per session, plus one episodic memory linked to it so recall and export see it
 $se_d0 = Call 44(ST_DEDUP_EP)
 $se_d1 = Call 40(ST_DEDUP_EP, 1, OFF_ENT, %elen)
 $se_d2 = Call 40(ST_DEDUP_EP, 2, OFF_SESS, %slen)
@@ -1723,20 +1736,59 @@ $se_d3 = Call 40(ST_DEDUP_EP, 3, OFF_TEXT, %tlen)
 %rc = Call sqlitx::step(ST_DEDUP_EP)
 $se_dup = CmpEq %rc SQLITE_ROW
 $se_d4 = Call sqlitx::reset(ST_DEDUP_EP)
-If $se_dup
-  Return COL_DUPLICATE
+%isnew = 0
+$se_new = MaskNot $se_dup
+If $se_new
+  %isnew = 1
+  %reflen = Call 51(%when, OFF_VF)
+  $se_i0 = Call 44(ST_INS_EP)
+  $se_a1 = Call 40(ST_INS_EP, 1, OFF_ENT, %elen)
+  $se_a2 = Call 40(ST_INS_EP, 2, OFF_SESS, %slen)
+  $se_a3 = Call 40(ST_INS_EP, 3, OFF_TEXT, %tlen)
+  $se_a4 = Call 40(ST_INS_EP, 4, OFF_VF, %reflen)
+  $se_a5 = Call sqlitx::bind_int64(ST_INS_EP, 5, %when)
+  %rc = Call sqlitx::step(ST_INS_EP)
+  $se_ok = CmpEq %rc SQLITE_DONE
+  $se_bad = MaskNot $se_ok
+  If $se_bad
+    Return COL_DB_ERROR
+  End
 End
-%reflen = Call 51(%when, OFF_VF)
-$se_i0 = Call 44(ST_INS_EP)
-$se_a1 = Call 40(ST_INS_EP, 1, OFF_ENT, %elen)
-$se_a2 = Call 40(ST_INS_EP, 2, OFF_SESS, %slen)
-$se_a3 = Call 40(ST_INS_EP, 3, OFF_TEXT, %tlen)
-$se_a4 = Call 40(ST_INS_EP, 4, OFF_VF, %reflen)
-$se_a5 = Call sqlitx::bind_int64(ST_INS_EP, 5, %when)
-%rc = Call sqlitx::step(ST_INS_EP)
-$se_ok = CmpEq %rc SQLITE_DONE
-If $se_ok
-  Return COL_IMPORTED
+%i = 0
+Block
+  Loop
+    $se_lt = CmpLt %i %nlen
+    $se_dn = MaskNot $se_lt
+    BrIf $se_dn 1
+    $se_nbyte = RegionLoad u8x1 13 %i
+    RegionStore u8x1 10 %i $se_nbyte
+    %i = Add %i 1
+    Br 0
+  End
+End
+$se_m0 = Call 44(ST_SESS_MEM)
+$se_m4 = Call sqlitx::bind_text(ST_SESS_MEM, 4, %nlen)
+$se_m1 = Call 40(ST_SESS_MEM, 1, OFF_ENT, %elen)
+$se_m2 = Call 40(ST_SESS_MEM, 2, OFF_SESS, %slen)
+$se_m3 = Call 40(ST_SESS_MEM, 3, OFF_TEXT, %tlen)
+$se_now = RegionLoad i64x1 2 G_NOW
+$se_m5 = Call sqlitx::bind_int64(ST_SESS_MEM, 5, $se_now)
+%rc = Call sqlitx::step(ST_SESS_MEM)
+$se_row = CmpEq %rc SQLITE_ROW
+$se_none = CmpEq %rc SQLITE_DONE
+$se_m6 = Call sqlitx::reset(ST_SESS_MEM)
+If $se_row
+  $se_fresh = CmpEq %isnew 1
+  If $se_fresh
+    Return COL_IMPORTED
+  End
+  # episode left by an earlier import without its memory
+  Return COL_UPDATED
+End
+$se_kept = CmpEq %isnew 0
+$se_same = MaskAnd $se_kept $se_none
+If $se_same
+  Return COL_DUPLICATE
 End
 End COL_DB_ERROR
 
@@ -2831,6 +2883,7 @@ $rn_p7 = Call 43(Q_DEDUP_EDGE.off, Q_DEDUP_EDGE.len, ST_DEDUP_EDGE)
 $rn_p8 = Call 43(Q_SAME.off, Q_SAME.len, ST_SAME)
 $rn_p9 = Call 43(Q_CLOSE.off, Q_CLOSE.len, ST_CLOSE)
 $rn_p10 = Call 43(Q_DUP_CLOSED.off, Q_DUP_CLOSED.len, ST_DUP_CLOSED)
+$rn_p11 = Call 43(Q_SESS_MEM.off, Q_SESS_MEM.len, ST_SESS_MEM)
 
 $rn_o = Call 31(J_OPEN.off, J_OPEN.len)
 $rn_am3 = RegionLoad i64x1 2 G_AM
@@ -2846,7 +2899,7 @@ $rn_x5 = Call 63(KIND_EDGE, K_EDGES.off, K_EDGES.len)
 %i = ST_DEDUP
 Block
   Loop
-    $rn_ff = CmpGt %i ST_DUP_CLOSED
+    $rn_ff = CmpGt %i ST_SESS_MEM
     BrIf $rn_ff 1
     $rn_fz = Call sqlitx::finalize(%i)
     %i = Add %i 1

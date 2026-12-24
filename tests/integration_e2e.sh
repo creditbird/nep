@@ -4084,10 +4084,31 @@ assert rows["Harbor pickup window closes at 2pm"] == "1761955200|2026-01-05T08:3
 hits = json.loads(run_cli("recall", "globex_ops", "harbor pickup window", "--json", "--db", am16_db).stdout)["hits"]
 assert [h["fact_text"] for h in hits] == ["Harbor pickup window closes at 4pm"], hits
 assert sql(am16_db, "select count(*) from episodes") == [(2,)]
+assert real["sessions_stored_as"] == "episode + episodic memory", real
+
+# every imported session is recallable and exported, with or without --entity
+def check_sessions(db, entity, *extra):
+    q = ("select m.fact_text, m.tier, m.created_at, e.created_at, m.entity_id = e.entity_id from memories m "
+         "join episodes e on e.id = m.source_episode_id order by m.fact_text")
+    assert sql(db, q) == [("Investigate the slow report job", "episodic", 1772442000, 1772442000, 1),
+                          ("Wired the billing callback", "episodic", 1772355600, 1772355600, 1)], sql(db, q)
+    for query, text in (("billing callback", "Wired the billing callback"), ("slow report job", "Investigate the slow report job")):
+        found = json.loads(run_cli("recall", entity, query, "--json", "--db", db).stdout)["hits"]
+        assert text in [h["fact_text"] for h in found], (entity, query, found)
+    exported = run_cli("export", "--db", db).stdout
+    assert "Wired the billing callback" in exported and "Investigate the slow report job" in exported, exported
+
+check_sessions(am16_db, "globex")
 
 _, again = import_report(am_new, "--db", am16_db)
 assert all(c["imported"] == 0 and c["updated"] == 0 for c in again["counts"].values()), again
-assert sql(am16_db, "select (select count(*) from memories), (select count(*) from episodes)") == [(3, 2)]
+assert sql(am16_db, "select (select count(*) from memories), (select count(*) from episodes)") == [(5, 2)]
+
+# an episode left without its memory (older importer) is completed on the next run, once
+con = sqlite3.connect(am16_db); con.execute("delete from memories where source_episode_id is not null"); con.commit(); con.close()
+_, fill = import_report(am_new, "--db", am16_db)
+assert fill["counts"]["sessions"]["updated"] == 2 and fill["counts"]["sessions"]["imported"] == 0, fill
+check_sessions(am16_db, "globex")
 
 # catch-up import: a record superseded since the first run gets closed, not duplicated
 catch_db = os.path.join(w5, "am_catchup.db")
@@ -4103,6 +4124,10 @@ assert sql(one_db, "select distinct entity_id from memories union select distinc
 for bad in ("--dry", "a/b", ""):
     r = run_cli("import", am_new, "--db", os.path.join(w5, "am_bad.db"), "--entity", bad, check=False)
     assert r.returncode == 2, (bad, r.returncode, r.stdout, r.stderr)
+
+check_sessions(one_db, "globex_all")
+_, one_again = import_report(am_new, "--db", one_db, "--entity", "globex_all")
+assert all(c["imported"] == 0 and c["updated"] == 0 for c in one_again["counts"].values()), one_again
 
 # a write the database refuses makes the whole run fail loudly
 sql(one_db, "create trigger deny before insert on episodes begin select raise(abort,'denied'); end")
