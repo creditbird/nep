@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Recall across entities: `entity_id` `"*"` on `POST /v1/recall`, MCP `memory_recall` and `nepd recall` (also `--all-entities`); every hit reports its real `entity_id` (#28).
+
+### Changed
+- Writes (ingest, save, feedback, invalidate, flush, import, hooks) now reject `entity_id` `"*"`; JSON recall hits include `entity_id` (#28).
+
 ### Fixed
 - `nepd save` rejects an entity id that starts with `--`, so a mistyped option is no longer stored as an entity (#26).
 - `scripts/install.sh` names the detected platform instead of reporting every unsupported one as Windows (#26).

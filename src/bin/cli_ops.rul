@@ -128,6 +128,7 @@ data seg 0 {
   F_DB = "--db"
   F_SERVER = "--server"
   F_LIMIT = "--limit"
+  F_ALL_ENT = "--all-entities"
   F_JSON = "--json"
   F_TIER = "--tier"
   F_SESSION = "--session"
@@ -192,6 +193,7 @@ data seg 0 {
   K_HITS = "hits"
   K_CANON_HITS = "canonical_hits"
   K_ID = "id"
+  K_ENT_ID = "entity_id"
   K_TIER = "tier"
   K_FACT = "fact_text"
   K_TITLE = "title"
@@ -249,6 +251,7 @@ data seg 0 {
   ERR_DB = "nepd: failed to open SQLite database\n"
   ERR_PII = "nepd save: rejected: PII detected\n"
   ERR_ENT = "nepd: invalid entity_id\n"
+  ERR_ENT_STAR = "nepd: entity_id \"*\" is recall-only; choose a real entity_id\n"
   ERR_TIER = "nepd save: invalid --tier (expected core|preference|episodic|working)\n"
   ERR_MKDIR = "nepd: failed to create database directory\n"
   ERR_RECALL = "nepd recall: recall failed\n"
@@ -2280,12 +2283,14 @@ local %item = 16
 local %kn = 17
 local %ul = 18
 local %j = 19
+local %all = 20
 
 %db_len = Call 34()
 %ent_len = 0
 %qry_len = 0
 %limit = 8
 %as_json = 0
+%all = 0
 %idx = 1
 Block
   Loop
@@ -2315,6 +2320,12 @@ Block
         Return 2
       End
       %db_len = Call 51(OFF_DB, %alen, 3900)
+      %idx = Add %idx 1
+    Else
+    $f48_iall = Call 32(%alen, F_ALL_ENT.off, F_ALL_ENT.len)
+    $f48_eall = CmpEq $f48_iall 1
+    If $f48_eall
+      %all = 1
       %idx = Add %idx 1
     Else
       $f48_ilm = Call 32(%alen, F_LIMIT.off, F_LIMIT.len)
@@ -2421,7 +2432,45 @@ Block
         End
       End
     End
+    End
     Br 0
+  End
+End
+
+# --all-entities is shorthand for entity_id "*": the only positional is then the query
+$f48_hasall = CmpEq %all 1
+If $f48_hasall
+  $f48_twop = CmpGt %qry_len 0
+  If $f48_twop
+    Call 31(2, ERR_ARGS.off, ERR_ARGS.len)
+    Return 2
+  End
+  %i = 0
+  Block
+    Loop
+      $f48_lmv = CmpLt %i %ent_len
+      $f48_dmv = MaskNot $f48_lmv
+      BrIf $f48_dmv 1
+      $f48_mvs = Add OFF_ENT %i
+      $f48_mvb = RegionLoad u8x1 4 $f48_mvs
+      $f48_mvd = Add OFF_TEXT %i
+      RegionStore u8x1 4 $f48_mvd $f48_mvb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %qry_len = %ent_len
+  $f48_starb = Cast u8x1 42
+  RegionStore u8x1 4 OFF_ENT $f48_starb
+  %ent_len = 1
+End
+$f48_one = CmpEq %ent_len 1
+If $f48_one
+  $f48_e0b = RegionLoad u8x1 4 OFF_ENT
+  $f48_e0 = Cast $f48_e0b
+  $f48_est = CmpEq $f48_e0 42
+  If $f48_est
+    %all = 1
   End
 End
 
@@ -2625,6 +2674,45 @@ Block
       If $f48_nhi
         %val = Call json::read_i64(%kn)
         %pos = Call http_wire::tx_append_i64(%val, %pos)
+      End
+      # cross-entity results name the entity each hit belongs to
+      $f48_wall = CmpEq %all 1
+      If $f48_wall
+        %j = 0
+        Block
+          Loop
+            $f48_lk1 = CmpLt %j K_ENT_ID.len
+            $f48_dk1 = MaskNot $f48_lk1
+            BrIf $f48_dk1 1
+            $f48_sk1 = Add K_ENT_ID.off %j
+            $f48_bk1 = ConstDataLoad u8x1 0 $f48_sk1
+            RegionStore u8x1 3 %j $f48_bk1
+            %j = Add %j 1
+            Br 0
+          End
+        End
+        %kn = Call json::obj_find_key(%item, 0, K_ENT_ID.len)
+        $f48_hen = CmpLt %kn 0
+        $f48_nhen = MaskNot $f48_hen
+        If $f48_nhen
+          $f48_spc = Cast u8x1 32
+          RegionStore u8x1 5 %pos $f48_spc
+          %pos = Add %pos 1
+          %ul = Call json::unescape_str(%kn, 0)
+          %j = 0
+          Block
+            Loop
+              $f48_lu3 = CmpLt %j %ul
+              $f48_du3 = MaskNot $f48_lu3
+              BrIf $f48_du3 1
+              $f48_bu3 = RegionLoad u8x1 3 %j
+              RegionStore u8x1 5 %pos $f48_bu3
+              %pos = Add %pos 1
+              %j = Add %j 1
+              Br 0
+            End
+          End
+        End
       End
       %pos = Call 28(H_REC_RBR.off, H_REC_RBR.len, %pos)
       # fact_text
@@ -2863,6 +2951,17 @@ Block
       End
     End
     Br 0
+  End
+End
+
+$f49_w1 = CmpEq %ent_len 1
+If $f49_w1
+  $f49_w2 = RegionLoad u8x1 4 OFF_ENT
+  $f49_w3 = Cast $f49_w2
+  $f49_w4 = CmpEq $f49_w3 42
+  If $f49_w4
+    Call 31(2, ERR_ENT_STAR.off, ERR_ENT_STAR.len)
+    Return 2
   End
 End
 

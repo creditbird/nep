@@ -104,6 +104,14 @@ const SQ8_MAX_BATCH = 512
 const SQ8_RERANK_K = 60
 const SQ8_BATCH_IDS_OFF = 512
 const STMT_LIST_ENTITIES = 15
+# entity_id "*" (recall across all entities): each star statement is its single-entity id + STMT_STAR_OFFSET.
+# Star SQL keeps the same parameter numbers (the entity parameter must equal '*') and returns entity_id as column 9.
+const STMT_STAR_OFFSET = 16
+const STAR_COL_ENT = 9
+# Per-candidate owning entity (indexed by text slot) in the free slots 65..69: [u16 len][pad][256 B]
+const OFF_CAND_ENT = 532480
+const CAND_ENT_STRIDE = 264
+const MAX_CAND_ENT = 256
 
 # 1 new region owned by this module
 export region nep.hit_text 0
@@ -193,6 +201,17 @@ data seg 0 {
   Q_VEC_SCAN_ACTIVE = "SELECT id, embedding FROM memories WHERE entity_id = ?1 AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
   Q_VEC_SCAN_ALL = "SELECT id, embedding FROM memories WHERE entity_id = ?1 AND embedding IS NOT NULL ORDER BY id ASC"
   Q_MEM_BY_ID = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until FROM memories WHERE id = ?1 AND entity_id = ?2"
+  Q_FTS_ACTIVE_STAR = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts), m.entity_id FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND ?2 = '*' AND m.valid_until IS NULL ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
+  Q_FTS_ALL_STAR = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts), m.entity_id FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND ?2 = '*' ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
+  Q_VEC_ACTIVE_STAR = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding, entity_id FROM memories WHERE ?1 = '*' AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_VEC_ALL_STAR = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding, entity_id FROM memories WHERE ?1 = '*' AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_VEC_CNT_ACTIVE_STAR = "SELECT COUNT(*) FROM memories WHERE ?1 = '*' AND valid_until IS NULL AND embedding IS NOT NULL"
+  Q_VEC_CNT_ALL_STAR = "SELECT COUNT(*) FROM memories WHERE ?1 = '*' AND embedding IS NOT NULL"
+  Q_VEC_SCAN_ACTIVE_STAR = "SELECT id, embedding FROM memories WHERE ?1 = '*' AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_VEC_SCAN_ALL_STAR = "SELECT id, embedding FROM memories WHERE ?1 = '*' AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_MEM_BY_ID_STAR = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, NULL, entity_id FROM memories WHERE id = ?1 AND ?2 = '*'"
+  LBL_ENT = " | entity "
+  J_HIT_ENT = ",\"entity_id\":\""
   ENV_SQ8_THR = "NEP_SQ8_FAST_SCAN_THRESHOLD"
   Q_LIST_ENTITIES = "SELECT e.entity_id, COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.id IS NOT NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='core' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='preference' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='episodic' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='working' THEN 1 ELSE 0 END), 0), MAX(COALESCE(MAX(s.updated_at), 0), COALESCE(MAX(m.last_accessed_at), 0), COALESCE(MAX(m.created_at), 0)) AS upd FROM (SELECT entity_id FROM memories UNION SELECT entity_id FROM entity_summaries) e LEFT JOIN memories m ON m.entity_id = e.entity_id LEFT JOIN entity_summaries s ON s.entity_id = e.entity_id GROUP BY e.entity_id ORDER BY upd DESC, e.entity_id ASC LIMIT 256"
   T_CORE = "core"
@@ -998,6 +1017,17 @@ If $fn12_f43_has_vu
   End
 End
 
+# Star statements (entity_id "*") also carry the owning entity in column STAR_COL_ENT
+$star_rs = CmpGt %stmt STMT_STAR_OFFSET
+If $star_rs
+  $star_rn = Call sqlitx::column_text(%stmt, STAR_COL_ENT)
+  $star_ro = Mul %tslot CAND_ENT_STRIDE
+  $star_rb = Add OFF_CAND_ENT $star_ro
+  $star_rd = Add $star_rb 8
+  $star_rl = Call 40($star_rd, $star_rn, MAX_CAND_ENT)
+  Call 32($star_rb, $star_rl)
+End
+
 $fn12_f43_l0 = Add %base OFF_LEN0
 $fn12_f43_l1 = Add %base OFF_LEN1
 $fn12_f43_l2 = Add %base OFF_LEN2
@@ -1181,6 +1211,45 @@ Else
       $fn13_f44_vp_2 = Add $fn13_f44_vf0_2 %i
       $fn13_f44_b_8 = RegionLoad u8x1 0 $fn13_f44_vp_2
       RegionStore u8x1 5 %sp $fn13_f44_b_8
+      %sp = Add %sp 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+End
+
+# " | entity <id>" (packed bit 21, set by recall)
+$star_xf0 = ShrU %packed 21
+$star_xf = BitAnd $star_xf0 1
+$star_xon = CmpEq $star_xf 1
+If $star_xon
+  %i = 0
+  Block
+    Loop
+      $star_llt = CmpLt %i LBL_ENT.len
+      $star_ldn = MaskNot $star_llt
+      BrIf $star_ldn 1
+      $star_lcp = Add LBL_ENT.off %i
+      $star_lb = ConstDataLoad u8x1 0 $star_lcp
+      RegionStore u8x1 5 %sp $star_lb
+      %sp = Add %sp 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  $star_xo = Mul %tslot CAND_ENT_STRIDE
+  $star_xb = Add OFF_CAND_ENT $star_xo
+  %slen = Call 33($star_xb)
+  %soff = Add $star_xb 8
+  %i = 0
+  Block
+    Loop
+      $star_elt = CmpLt %i %slen
+      $star_edn = MaskNot $star_elt
+      BrIf $star_edn 1
+      $star_ep = Add %soff %i
+      $star_eb = RegionLoad u8x1 0 $star_ep
+      RegionStore u8x1 5 %sp $star_eb
       %sp = Add %sp 1
       %i = Add %i 1
       Br 0
@@ -1659,6 +1728,60 @@ If $fn15_t_61h
   Return %rc
 End
 %rc = Call 35(Q_MEM_BY_ID.off, Q_MEM_BY_ID.len, STMT_MEM_BY_ID)
+%rc = Call 35(Q_FTS_ACTIVE_STAR.off, Q_FTS_ACTIVE_STAR.len, 19)
+$star_p0 = CmpEq %rc 0
+$star_pn0 = MaskNot $star_p0
+If $star_pn0
+  Return %rc
+End
+%rc = Call 35(Q_FTS_ALL_STAR.off, Q_FTS_ALL_STAR.len, 20)
+$star_p1 = CmpEq %rc 0
+$star_pn1 = MaskNot $star_p1
+If $star_pn1
+  Return %rc
+End
+%rc = Call 35(Q_VEC_ACTIVE_STAR.off, Q_VEC_ACTIVE_STAR.len, 21)
+$star_p2 = CmpEq %rc 0
+$star_pn2 = MaskNot $star_p2
+If $star_pn2
+  Return %rc
+End
+%rc = Call 35(Q_VEC_ALL_STAR.off, Q_VEC_ALL_STAR.len, 22)
+$star_p3 = CmpEq %rc 0
+$star_pn3 = MaskNot $star_p3
+If $star_pn3
+  Return %rc
+End
+%rc = Call 35(Q_VEC_CNT_ACTIVE_STAR.off, Q_VEC_CNT_ACTIVE_STAR.len, 26)
+$star_p4 = CmpEq %rc 0
+$star_pn4 = MaskNot $star_p4
+If $star_pn4
+  Return %rc
+End
+%rc = Call 35(Q_VEC_CNT_ALL_STAR.off, Q_VEC_CNT_ALL_STAR.len, 27)
+$star_p5 = CmpEq %rc 0
+$star_pn5 = MaskNot $star_p5
+If $star_pn5
+  Return %rc
+End
+%rc = Call 35(Q_VEC_SCAN_ACTIVE_STAR.off, Q_VEC_SCAN_ACTIVE_STAR.len, 28)
+$star_p6 = CmpEq %rc 0
+$star_pn6 = MaskNot $star_p6
+If $star_pn6
+  Return %rc
+End
+%rc = Call 35(Q_VEC_SCAN_ALL_STAR.off, Q_VEC_SCAN_ALL_STAR.len, 29)
+$star_p7 = CmpEq %rc 0
+$star_pn7 = MaskNot $star_p7
+If $star_pn7
+  Return %rc
+End
+%rc = Call 35(Q_MEM_BY_ID_STAR.off, Q_MEM_BY_ID_STAR.len, 30)
+$star_p8 = CmpEq %rc 0
+$star_pn8 = MaskNot $star_p8
+If $star_pn8
+  Return %rc
+End
 %rc = Call 35(Q_LIST_ENTITIES.off, Q_LIST_ENTITIES.len, STMT_LIST_ENTITIES)
 End %rc
 
@@ -1853,6 +1976,9 @@ local %qd_n = 44
 local %qd_keep = 45
 local %vblen = 46
 local %sq8_use = 48
+local %star = 49
+local %cent = 50
+local %clen = 51
 
 %q_dim = BitAnd %packed 65535
 # --- WAVE4: optional Qdrant hit list (ids at nep.top_k[512..], score*1e6 at nep.top_k[576..]); count in packed bits 32..39 ---
@@ -1864,6 +1990,15 @@ If $wq_hi
 End
 %qd_keep = 0
 %vblen = 0
+%star = 0
+$star_l1 = CmpEq %ent_len 1
+$star_b0 = RegionLoad u8x1 0 OFF_ENT
+$star_c0 = Cast $star_b0
+$star_eq = CmpEq $star_c0 42
+$star_is = MaskAnd $star_l1 $star_eq
+If $star_is
+  %star = STMT_STAR_OFFSET
+End
 $fn18_f49_sh = ShrU %packed 16
 %top_k = BitAnd $fn18_f49_sh 65535
 $fn18_f49_tk0 = CmpLt %top_k 1
@@ -1916,6 +2051,10 @@ $fn18_f49_es = CmpLt %sum_len 0
 If $fn18_f49_es
   Return -1
 End
+$star_hs = CmpGt %star 0
+If $star_hs
+  %sum_len = 0
+End
 
 # 4. Query Top-30 FTS5 memories (with OR-fallback if AND-first exact query returned 0 hits)
 %n_fts = 0
@@ -1927,6 +2066,7 @@ If $fn18_f49_has_fq
   If $fn18_f49_is_tmp
     %stmt = STMT_FTS_ALL
   End
+  %stmt = Add %stmt %star
   $fn18_f49_z0 = ConstF64 f64x1 const=0.0
   Block
     Loop
@@ -2041,6 +2181,7 @@ If $fn18_f49_do_vec
         If $sq8_tmp0
           %stmt = STMT_VEC_CNT_ALL
         End
+        %stmt = Add %stmt %star
         Call sqlitx::reset(%stmt)
         Call sqlitx::clear_bindings(%stmt)
         Call 39(OFF_ENT, %ent_len)
@@ -2073,6 +2214,7 @@ If $fn18_f49_do_vec
     If $fn18_f49_is_tmp2
       %stmt = STMT_VEC_ALL
     End
+    %stmt = Add %stmt %star
     Call sqlitx::reset(%stmt)
     Call sqlitx::clear_bindings(%stmt)
     Call 39(OFF_ENT, %ent_len)
@@ -2345,10 +2487,37 @@ Block
     %e_start = %edge_cur
     %hit_ecnt = 0
 
+    $star_tsp = Add %id_off 7
+    %tslot = RegionLoad i64x1 10 $star_tsp
+    $star_co = Mul %tslot CAND_ENT_STRIDE
+    %cent = Add OFF_CAND_ENT $star_co
+    $star_single = CmpEq %star 0
+    If $star_single
+      # One entity requested: every hit belongs to it
+      Call 32(%cent, %ent_len)
+      $star_dst0 = Add %cent 8
+      %found = 0
+      Block
+        Loop
+          $star_clt = CmpLt %found %ent_len
+          $star_cdn = MaskNot $star_clt
+          BrIf $star_cdn 1
+          $star_sp = Add OFF_ENT %found
+          $star_sbyte = RegionLoad u8x1 0 $star_sp
+          $star_dp = Add $star_dst0 %found
+          RegionStore u8x1 0 $star_dp $star_sbyte
+          %found = Add %found 1
+          Br 0
+        End
+      End
+    End
+    %clen = Call 33(%cent)
+
     Call sqlitx::reset(%stmt)
     Call sqlitx::clear_bindings(%stmt)
-    Call 39(OFF_ENT, %ent_len)
-    $fn18_eb1 = Call sqlitx::bind_text(%stmt, 1, %ent_len)
+    $star_ebase = Add %cent 8
+    Call 39($star_ebase, %clen)
+    $fn18_eb1 = Call sqlitx::bind_text(%stmt, 1, %clen)
     $fn18_eb2 = Call sqlitx::bind_int64(%stmt, 2, %mid)
     $fn18_eb1ok = CmpEq $fn18_eb1 0
     $fn18_eb2ok = CmpEq $fn18_eb2 0
@@ -2520,7 +2689,8 @@ Block
     $fn18_f49_pk1 = BitOr %tslot $fn18_t_130
     $fn18_t_131 = Shl %is_sup 20
     $fn18_f49_pk2 = BitOr $fn18_f49_pk1 $fn18_t_131
-    %xpos = Call 45($fn18_f49_pk2, %xpos)
+    $star_pk3 = BitOr $fn18_f49_pk2 2097152
+    %xpos = Call 45($star_pk3, %xpos)
     $fn18_f49_xbad1 = CmpLt %xpos 0
     If $fn18_f49_xbad1
       Return -1
@@ -2719,6 +2889,13 @@ Block
     %pos = Call http_wire::tx_append_i64(%acc, %pos)
     %pos = Call 36(J_FSCORE.off, J_FSCORE.len, %pos)
     %pos = Call http_wire::tx_append_f64($fn18_f49_fs, %pos)
+    %pos = Call 36(J_HIT_ENT.off, J_HIT_ENT.len, %pos)
+    $star_jo = Mul %tslot CAND_ENT_STRIDE
+    %cent = Add OFF_CAND_ENT $star_jo
+    %clen = Call 33(%cent)
+    $star_jb = Add %cent 8
+    %pos = Call 37($star_jb, %clen, %pos)
+    %pos = Call 36(J_QUOTE.off, J_QUOTE.len, %pos)
     %pos = Call 36(J_EDGES_FIELD.off, J_EDGES_FIELD.len, %pos)
     $fn18_jidx_b = Mul %i 16
     $fn18_jidx_0 = Add OFF_EDGE_IDX $fn18_jidx_b
@@ -3166,6 +3343,8 @@ local %tcode = 19
 local %id_off = 20
 local %sc_off = 21
 local %is_sq8 = 22
+local %star = 23
+local %mstmt = 24
 
 %route = ShrU %route_nfts 16
 %n_fts = BitAnd %route_nfts 65535
@@ -3193,6 +3372,16 @@ $f61_tmp = CmpEq %route 2
 If $f61_tmp
   %stmt = STMT_VEC_SCAN_ALL
 End
+%star = 0
+$f61_sl1 = CmpEq %ent_len 1
+$f61_sb0 = RegionLoad u8x1 0 OFF_ENT
+$f61_sc0 = Cast $f61_sb0
+$f61_seq = CmpEq $f61_sc0 42
+$f61_sis = MaskAnd $f61_sl1 $f61_seq
+If $f61_sis
+  %star = STMT_STAR_OFFSET
+End
+%stmt = Add %stmt %star
 Call sqlitx::reset(%stmt)
 Call sqlitx::clear_bindings(%stmt)
 Call 39(OFF_ENT, %ent_len)
@@ -3294,30 +3483,31 @@ Block
     %sc_off = Mul %k 4
     %mid = RegionLoad i64x1 10 %id_off
 
-    Call sqlitx::reset(STMT_MEM_BY_ID)
-    Call sqlitx::clear_bindings(STMT_MEM_BY_ID)
-    $f61_hb1 = Call sqlitx::bind_int64(STMT_MEM_BY_ID, 1, %mid)
+    %mstmt = Add STMT_MEM_BY_ID %star
+    Call sqlitx::reset(%mstmt)
+    Call sqlitx::clear_bindings(%mstmt)
+    $f61_hb1 = Call sqlitx::bind_int64(%mstmt, 1, %mid)
     Call 39(OFF_ENT, %ent_len)
-    $f61_hb2 = Call sqlitx::bind_text(STMT_MEM_BY_ID, 2, %ent_len)
+    $f61_hb2 = Call sqlitx::bind_text(%mstmt, 2, %ent_len)
     $f61_h1ok = CmpEq $f61_hb1 0
     $f61_h2ok = CmpEq $f61_hb2 0
     $f61_hok = MaskAnd $f61_h1ok $f61_h2ok
     %rc = 0
     If $f61_hok
-      %rc = Call sqlitx::step(STMT_MEM_BY_ID)
+      %rc = Call sqlitx::step(%mstmt)
     End
     $f61_hrow = CmpEq %rc SQLITE_ROW
     If $f61_hrow
-      %acc = Call sqlitx::column_int64(STMT_MEM_BY_ID, 3)
-      %last_at = Call sqlitx::column_int64(STMT_MEM_BY_ID, 4)
-      $f61_fb = Call f64x1 sqlitx::column_double(STMT_MEM_BY_ID, 5)
-      $f61_vut = Call sqlitx::column_type(STMT_MEM_BY_ID, 7)
+      %acc = Call sqlitx::column_int64(%mstmt, 3)
+      %last_at = Call sqlitx::column_int64(%mstmt, 4)
+      $f61_fb = Call f64x1 sqlitx::column_double(%mstmt, 5)
+      $f61_vut = Call sqlitx::column_type(%mstmt, 7)
       %is_sup = 1
       $f61_vun = CmpEq $f61_vut SQLITE_NULL
       If $f61_vun
         %is_sup = 0
       End
-      %tcode = Call 44(STMT_MEM_BY_ID, %k)
+      %tcode = Call 44(%mstmt, %k)
       $f61_i1 = Add %id_off 1
       $f61_i2 = Add %id_off 2
       $f61_i3 = Add %id_off 3
@@ -3348,7 +3538,7 @@ Block
       RegionStore f64x1 11 $f61_s2e $f61_z
       RegionStore f64x1 11 $f61_s3e $f61_z
     End
-    Call sqlitx::reset(STMT_MEM_BY_ID)
+    Call sqlitx::reset(%mstmt)
     %k = Add %k 1
     Br 0
   End

@@ -164,6 +164,8 @@ Mặc định hook in JSON kiểu Antigravity (`agy`). Claude Code cần `--form
 | `nepd export [--out <file>]` | Xuất tóm tắt, ký ức và cạnh ra JSON. |
 | `nepd import <file> [--format nep\|agentmemory] [--dry-run]` | Nhập tệp JSON xuất từ NEP hoặc `agentmemory`. |
 
+**Tìm xuyên entity**: truyền `entity_id` `"*"` cho `POST /v1/recall`, MCP `memory_recall` hoặc `nepd recall` (hoặc `--all-entities`) để tìm trong mọi entity của tenant hiện tại. Mỗi kết quả mang `entity_id` thật (trong JSON và nhãn XML), cạnh đồ thị lấy theo đúng entity đó, không bao giờ vượt ranh giới tenant. `"*"` chỉ dùng để tìm; các thao tác ghi từ chối với lỗi `entity_id_star_is_recall_only`. Số đo độ trễ: [`benchmarks/RECALL_ALL_ENTITIES.md`](benchmarks/RECALL_ALL_ENTITIES.md).
+
 Chạy `nepd --help` để xem toàn bộ cờ dòng lệnh và biến môi trường.
 
 <details>

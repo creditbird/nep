@@ -164,6 +164,8 @@ Hooks print Antigravity (`agy`) JSON by default. Claude Code needs `--format cla
 | `nepd export [--out <file>]` | Writes summaries, memories and edges as JSON. |
 | `nepd import <file> [--format nep\|agentmemory] [--dry-run]` | Imports a NEP or `agentmemory` JSON export. |
 
+**Recall across entities**: pass `entity_id` `"*"` to `POST /v1/recall`, MCP `memory_recall` or `nepd recall` (also `--all-entities`) to search every entity of the current tenant. Each hit carries its real `entity_id` in JSON and in the XML label, edges come from that entity, and tenant boundaries are never crossed. `"*"` is recall-only; writes reject it with `entity_id_star_is_recall_only`. Latency: [`benchmarks/RECALL_ALL_ENTITIES.md`](benchmarks/RECALL_ALL_ENTITIES.md).
+
 Run `nepd --help` for the complete list of CLI flags and environment variables.
 
 <details>
