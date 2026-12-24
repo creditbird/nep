@@ -232,8 +232,12 @@ data seg 0 {
   J_CON_T2 = "\",\"skill\":\""
   J_CON_T3 = "\",\"action\":\""
   J_CON_T4 = "\"}"
+  J_CON_HK0 = ",\"hooks\":{\"SessionStart\":\""
+  J_CON_HK1 = "\",\"UserPromptSubmit\":\""
+  J_CON_HK2 = "\",\"Stop\":\""
   S_ACT_DRY = "dry_run"
   S_ACT_WR = "written"
+  S_ACT_UNCH = "unchanged"
 
   # Export SQL & JSON
   Q_EXP_SUM = "SELECT entity_id, entity_type, summary_text, last_summarized_memory_id, updated_at FROM entity_summaries ORDER BY entity_id ASC"
@@ -292,6 +296,7 @@ data seg 0 {
   ERR_JSON = "nepd: failed to parse JSON file (refusing to overwrite invalid config)\n"
   ERR_IO = "nepd: file I/O error\n"
   ERR_TOML = "nepd connect: config.toml already defines mcp_servers.nep in an unsupported form (refusing to write a duplicate)\n"
+  ERR_HK_UNCH = "nepd connect: left custom Claude Code hook(s) unchanged in settings.json; verify --format claude manually\n"
   ERR_DB = "nepd: failed to open SQLite database\n"
 }
 
@@ -387,6 +392,9 @@ proof auto rule=func_sig target=66 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=67 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=68 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=69 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=70 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=71 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=72 lo=2 hi=i64,i64 witness=i64
 
 # Imported function region effects
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -461,6 +469,9 @@ func_region_effect func=66 slot=12 pre=owned post=owned
 func_region_effect func=67 slots=0,5 pre=owned post=owned
 func_region_effect func=68 slot=0 pre=owned post=owned
 func_region_effect func=69 slot=0 pre=owned post=owned
+func_region_effect func=70 slot=0 pre=owned post=owned
+func_region_effect func=71 slot=0 pre=owned post=owned
+func_region_effect func=72 slot=0 pre=owned post=owned
 
 # Func 33: sext32(v)
 Func 33
@@ -1609,6 +1620,7 @@ local %vpack = 18
 local %bit = 19
 local %has_custom_db = 20
 local %sq_len = 21
+local %hook_unch = 22
 
 %db_len = Call 42()
 %srv_len = 0
@@ -1616,6 +1628,7 @@ local %sq_len = 21
 %want_all = 0
 %dry = 0
 %has_custom_db = 0
+%hook_unch = 0
 %idx = 1
 Block
   Loop
@@ -1939,6 +1952,10 @@ If $f54_c0
     Call 39(2, ERR_JSON.off, ERR_JSON.len)
     Return 1
   End
+  $f54_uh1 = CmpEq %rc 1
+  If $f54_uh1
+    %hook_unch = BitOr %hook_unch 1
+  End
   # UserPromptSubmit
   %rpos = Call 35(V_CL_PRE.off, V_CL_PRE.len, 0)
   %rpos = Call 35(N_HK_PRE.off, N_HK_PRE.len, %rpos)
@@ -1973,6 +1990,10 @@ If $f54_c0
     Call 39(2, ERR_JSON.off, ERR_JSON.len)
     Return 1
   End
+  $f54_uh2 = CmpEq %rc 1
+  If $f54_uh2
+    %hook_unch = BitOr %hook_unch 2
+  End
   # Stop
   %rpos = Call 35(V_CL_PRE.off, V_CL_PRE.len, 0)
   %rpos = Call 35(N_HK_STOP.off, N_HK_STOP.len, %rpos)
@@ -2006,6 +2027,10 @@ If $f54_c0
   If $f54_eh3
     Call 39(2, ERR_JSON.off, ERR_JSON.len)
     Return 1
+  End
+  $f54_uh3 = CmpEq %rc 1
+  If $f54_uh3
+    %hook_unch = BitOr %hook_unch 4
   End
   # Install skill (fail-closed on write error)
   $f54_nd0 = CmpEq %dry 0
@@ -2286,7 +2311,46 @@ If $f54_p0
   Else
     %rpos = Call 35(S_ACT_WR.off, S_ACT_WR.len, %rpos)
   End
-  %rpos = Call 35(J_CON_T4.off, J_CON_T4.len, %rpos)
+  %rpos = Call 35(S_Q.off, S_Q.len, %rpos)
+  %rpos = Call 35(J_CON_HK0.off, J_CON_HK0.len, %rpos)
+  $f54_ub1 = BitAnd %hook_unch 1
+  $f54_us1 = CmpGt $f54_ub1 0
+  If $f54_us1
+    %rpos = Call 35(S_ACT_UNCH.off, S_ACT_UNCH.len, %rpos)
+  Else
+    If $f54_dr1
+      %rpos = Call 35(S_ACT_DRY.off, S_ACT_DRY.len, %rpos)
+    Else
+      %rpos = Call 35(S_ACT_WR.off, S_ACT_WR.len, %rpos)
+    End
+  End
+  %rpos = Call 35(J_CON_HK1.off, J_CON_HK1.len, %rpos)
+  $f54_ub2 = BitAnd %hook_unch 2
+  $f54_us2 = CmpGt $f54_ub2 0
+  If $f54_us2
+    %rpos = Call 35(S_ACT_UNCH.off, S_ACT_UNCH.len, %rpos)
+  Else
+    If $f54_dr1
+      %rpos = Call 35(S_ACT_DRY.off, S_ACT_DRY.len, %rpos)
+    Else
+      %rpos = Call 35(S_ACT_WR.off, S_ACT_WR.len, %rpos)
+    End
+  End
+  %rpos = Call 35(J_CON_HK2.off, J_CON_HK2.len, %rpos)
+  $f54_ub4 = BitAnd %hook_unch 4
+  $f54_us4 = CmpGt $f54_ub4 0
+  If $f54_us4
+    %rpos = Call 35(S_ACT_UNCH.off, S_ACT_UNCH.len, %rpos)
+  Else
+    If $f54_dr1
+      %rpos = Call 35(S_ACT_DRY.off, S_ACT_DRY.len, %rpos)
+    Else
+      %rpos = Call 35(S_ACT_WR.off, S_ACT_WR.len, %rpos)
+    End
+  End
+  %rpos = Call 35(S_Q.off, S_Q.len, %rpos)
+  %rpos = Call 35(S_RBRACE.off, S_RBRACE.len, %rpos)
+  %rpos = Call 35(S_RBRACE.off, S_RBRACE.len, %rpos)
   %cnt = Add %cnt 1
 End
 
@@ -2392,6 +2456,10 @@ End
 
 %rpos = Call 35(J_CON_3.off, J_CON_3.len, %rpos)
 Call 34(1, 0, %rpos)
+$f54_any_u = CmpGt %hook_unch 0
+If $f54_any_u
+  Call 39(2, ERR_HK_UNCH.off, ERR_HK_UNCH.len)
+End
 End 0
 
 # ============================================================================
@@ -3204,126 +3272,123 @@ Else
       %a_off = Call json::node_off(%n2)
       %a_len = Call json::node_len(%n2)
       %a_sz = Call json::node_size(%n2)
-      # Scan the array for the needle ("nepd hook <mode>"). A command NEP wrote itself (exactly the
-      # needle, or needle + " --db ...") is replaced; any other mention is left alone and not duplicated.
+      # Scan the array for a hook invocation matching "nepd" + spaces + "hook" + spaces + <mode>.
+      # Managed commands (optionally with a binary path prefix like /usr/local/bin/nepd, extra spaces,
+      # redirections, or trailing shell chains) are upgraded in place. Other custom mentions are left
+      # unchanged and reported as 1 so the caller surfaces "unchanged".
       $f62_aend = Add %a_off %a_len
       %lim = Sub $f62_aend %nlen
-      %si = %a_off
+      $f62_moff = Add %noff 10
+      $f62_mlen = Sub %nlen 10
+      %si = Add %a_off 1
       %found = 0
       Block
         Loop
           $f62_past = CmpGt %si %lim
           BrIf $f62_past 1
-          %sj = 0
-          Block
-            Loop
-              $f62_jl = CmpLt %sj %nlen
-              $f62_jd = MaskNot $f62_jl
-              BrIf $f62_jd 1
-              $f62_sp = Add %si %sj
-              $f62_sb = RegionLoad u8x1 0 $f62_sp
-              $f62_np = Add %noff %sj
-              $f62_nb = ConstDataLoad u8x1 0 $f62_np
-              $f62_si2 = Cast $f62_sb
-              $f62_ni2 = Cast $f62_nb
-              $f62_eq = CmpEq $f62_si2 $f62_ni2
-              $f62_ne3 = MaskNot $f62_eq
-              BrIf $f62_ne3 1
-              %sj = Add %sj 1
-              Br 0
-            End
-          End
-          $f62_full = CmpEq %sj %nlen
-          If $f62_full
-            %found = 1
-            %mng = 0
-            $f62_qp = Sub %si 1
-            $f62_qb = RegionLoad u8x1 0 $f62_qp
-            $f62_qc = Cast $f62_qb
-            $f62_isq = CmpEq $f62_qc 34
-            If $f62_isq
-              %end = Add %si %nlen
-              $f62_tb = RegionLoad u8x1 0 %end
-              $f62_tc = Cast $f62_tb
-              $f62_exact = CmpEq $f62_tc 34
-              If $f62_exact
-                %mng = 1
-              Else
-                # " --<flag>" after the needle: still a NEP hook command
-                $f62_n1 = Add %end 1
-                $f62_n2 = Add %end 2
-                $f62_b1 = RegionLoad u8x1 0 $f62_n1
-                $f62_b2 = RegionLoad u8x1 0 $f62_n2
-                $f62_c1 = Cast $f62_b1
-                $f62_c2 = Cast $f62_b2
-                $f62_sp0 = CmpEq $f62_tc 32
-                $f62_d1 = CmpEq $f62_c1 45
-                $f62_d2 = CmpEq $f62_c2 45
-                $f62_dd2 = MaskAnd $f62_d1 $f62_d2
-                $f62_flag = MaskAnd $f62_sp0 $f62_dd2
-                If $f62_flag
-                  %mng = 1
-                End
-              End
-            End
-            $f62_do = CmpEq %mng 1
-            If $f62_do
-              # End of the old JSON string
-              Block
-                Loop
-                  $f62_el = CmpLt %end $f62_aend
-                  $f62_ed = MaskNot $f62_el
-                  BrIf $f62_ed 1
-                  $f62_eb = RegionLoad u8x1 0 %end
-                  $f62_ec = Cast $f62_eb
-                  $f62_eqt = CmpEq $f62_ec 34
-                  BrIf $f62_eqt 1
-                  %end = Add %end 1
-                  $f62_ebs = CmpEq $f62_ec 92
-                  If $f62_ebs
-                    %end = Add %end 1
+          $f62_b0 = RegionLoad u8x1 0 %si
+          $f62_c0 = Cast $f62_b0
+          $f62_isn = CmpEq $f62_c0 110
+          If $f62_isn
+            %sj = Call 71(%si, $f62_aend, $f62_moff, $f62_mlen)
+            $f62_hit = CmpGt %sj 0
+            If $f62_hit
+              # Verify the byte before "nepd" is a shell/JSON word boundary (reject e.g. "mynepd")
+              $f62_pp = Sub %si 1
+              $f62_pb2 = RegionLoad u8x1 0 $f62_pp
+              $f62_pc = Cast $f62_pb2
+              $f62_w0 = CmpEq $f62_pc 34
+              $f62_w1 = CmpEq $f62_pc 47
+              $f62_w2 = CmpEq $f62_pc 32
+              $f62_w3 = CmpEq $f62_pc 39
+              $f62_w4 = CmpEq $f62_pc 59
+              $f62_w5 = CmpEq $f62_pc 38
+              $f62_w6 = CmpEq $f62_pc 124
+              $f62_w7 = CmpEq $f62_pc 40
+              $f62_w8 = CmpEq $f62_pc 96
+              $f62_w9 = CmpEq $f62_pc 61
+              $f62_w10 = CmpEq $f62_pc 92
+              $f62_w11 = CmpEq $f62_pc 9
+              $f62_wa = MaskOr $f62_w0 $f62_w1
+              $f62_wb2 = MaskOr $f62_w2 $f62_w3
+              $f62_wc = MaskOr $f62_w4 $f62_w5
+              $f62_wd2 = MaskOr $f62_w6 $f62_w7
+              $f62_we = MaskOr $f62_w8 $f62_w9
+              $f62_wf2 = MaskOr $f62_w10 $f62_w11
+              $f62_wab = MaskOr $f62_wa $f62_wb2
+              $f62_wcd = MaskOr $f62_wc $f62_wd2
+              $f62_wef = MaskOr $f62_we $f62_wf2
+              $f62_wabcd = MaskOr $f62_wab $f62_wcd
+              $f62_wbnd = MaskOr $f62_wabcd $f62_wef
+              If $f62_wbnd
+                %found = 1
+                %mng = Call 72(%a_off, %si)
+                $f62_do = CmpEq %mng 1
+                If $f62_do
+                  # End of the old JSON string
+                  %end = %sj
+                  Block
+                    Loop
+                      $f62_el = CmpLt %end $f62_aend
+                      $f62_ed = MaskNot $f62_el
+                      BrIf $f62_ed 1
+                      $f62_eb = RegionLoad u8x1 0 %end
+                      $f62_ec = Cast $f62_eb
+                      $f62_eqt = CmpEq $f62_ec 34
+                      BrIf $f62_eqt 1
+                      %end = Add %end 1
+                      $f62_ebs = CmpEq $f62_ec 92
+                      If $f62_ebs
+                        $f62_er = CmpLt %end $f62_aend
+                        If $f62_er
+                          %end = Add %end 1
+                        End
+                      End
+                      Br 0
+                    End
                   End
-                  Br 0
-                End
-              End
-              # End of the new command string inside the element in OFF_VAL
-              %cend = Add OFF_VAL V_CL_PRE.len
-              $f62_vend = Add OFF_VAL %vlen
-              Block
-                Loop
-                  $f62_cl = CmpLt %cend $f62_vend
-                  $f62_cd = MaskNot $f62_cl
-                  BrIf $f62_cd 1
-                  $f62_cb = RegionLoad u8x1 4 %cend
-                  $f62_cc = Cast $f62_cb
-                  $f62_cq = CmpEq $f62_cc 34
-                  BrIf $f62_cq 1
-                  %cend = Add %cend 1
-                  $f62_cbs = CmpEq $f62_cc 92
-                  If $f62_cbs
-                    %cend = Add %cend 1
+                  # End of the new command string inside the element in OFF_VAL
+                  %cend = Add OFF_VAL V_CL_PRE.len
+                  $f62_vend = Add OFF_VAL %vlen
+                  Block
+                    Loop
+                      $f62_cl = CmpLt %cend $f62_vend
+                      $f62_cd = MaskNot $f62_cl
+                      BrIf $f62_cd 1
+                      $f62_cb = RegionLoad u8x1 4 %cend
+                      $f62_cc = Cast $f62_cb
+                      $f62_cq = CmpEq $f62_cc 34
+                      BrIf $f62_cq 1
+                      %cend = Add %cend 1
+                      $f62_cbs = CmpEq $f62_cc 92
+                      If $f62_cbs
+                        $f62_cr = CmpLt %cend $f62_vend
+                        If $f62_cr
+                          %cend = Add %cend 1
+                        End
+                      End
+                      Br 0
+                    End
                   End
-                  Br 0
+                  $f62_pre = Add OFF_VAL V_CL_PRE.len
+                  $f62_clen = Sub %cend $f62_pre
+                  # Preserve everything before "nepd" (including opening '"' and any binary path prefix)
+                  %pos = Call 48(0, %si, 0)
+                  %pos = Call 36($f62_pre, $f62_clen, %pos)
+                  %pos = Call 67(%sj, %end, %pos)
+                  $f62_rest = Sub %flen %end
+                  %pos = Call 48(%end, $f62_rest, %pos)
+                  $f62_wd = CmpEq %dry 0
+                  If $f62_wd
+                    %rc = Call 46(OFF_TARGET, %plen, %pos, MODE_PRIVATE)
+                    $f62_wf = CmpLt %rc 0
+                    If $f62_wf
+                      Return -1
+                    End
+                  End
+                  Return 0
                 End
               End
-              $f62_pre = Add OFF_VAL V_CL_PRE.len
-              $f62_from = Sub $f62_pre 1
-              $f62_clen = Sub %cend $f62_from
-              %pos = Call 48(0, $f62_qp, 0)
-              %pos = Call 36($f62_from, $f62_clen, %pos)
-              $f62_t0 = Add %si %nlen
-              %pos = Call 67($f62_t0, %end, %pos)
-              $f62_rest = Sub %flen %end
-              %pos = Call 48(%end, $f62_rest, %pos)
-              $f62_wd = CmpEq %dry 0
-              If $f62_wd
-                %rc = Call 46(OFF_TARGET, %plen, %pos, MODE_PRIVATE)
-                $f62_wf = CmpLt %rc 0
-                If $f62_wf
-                  Return -1
-                End
-              End
-              Return 0
             End
           End
           %si = Add %si 1
@@ -3332,7 +3397,7 @@ Else
       End
       $f62_seen = CmpEq %found 1
       If $f62_seen
-        Return 0
+        Return 1
       End
       # Append NEP hook entry right before closing ']'
       %endp = Sub $f62_aend 1
@@ -3435,8 +3500,12 @@ local %ch = 7
 local %emit = 8
 local %esc = 9
 local %eq = 10
+local %hex_n = 11
+local %cp = 12
 %esc = 0
 %eq = 0
+%hex_n = 0
+%cp = 0
 %i = %ts
 %n = 0
 %inq = 0
@@ -3488,23 +3557,51 @@ Block
       If $f65_dot
         %ch = 1
       End
-      # A basic-string key may spell "nep" with \u/\U/\x escapes: remember it and refuse below
+      # Decode \xXX / \uXXXX / \UXXXXXXXX in basic-string keys so unrelated escaped keys are kept
+      # while escaped spellings of mcp_servers / nep are accurately classified.
       $f65_basic = CmpEq %inq 34
       $f65_isbs = CmpEq %ch 92
       $f65_bsl = MaskAnd $f65_basic $f65_isbs
       If $f65_bsl
-        $f65_nxb = RegionLoad u8x1 0 %i
-        $f65_nxc = Cast $f65_nxb
-        $f65_u1 = CmpEq $f65_nxc 117
-        $f65_u2 = CmpEq $f65_nxc 85
-        $f65_u3 = CmpEq $f65_nxc 120
-        $f65_u12 = MaskOr $f65_u1 $f65_u2
-        $f65_u = MaskOr $f65_u12 $f65_u3
-        If $f65_u
-          %esc = 1
-        End
-        %i = Add %i 1
         %ch = 1
+        $f65_hrem = CmpLt %i %le
+        If $f65_hrem
+          $f65_nxb = RegionLoad u8x1 0 %i
+          $f65_nxc = Cast $f65_nxb
+          %i = Add %i 1
+          %hex_n = 0
+          $f65_u1 = CmpEq $f65_nxc 117
+          If $f65_u1
+            %hex_n = 4
+          End
+          $f65_u2 = CmpEq $f65_nxc 85
+          If $f65_u2
+            %hex_n = 8
+          End
+          $f65_u3 = CmpEq $f65_nxc 120
+          If $f65_u3
+            %hex_n = 2
+          End
+          $f65_dohex = CmpGt %hex_n 0
+          If $f65_dohex
+            %cp = Call 70(%i, %le, %hex_n)
+            $f65_cpbad = CmpLt %cp 0
+            $f65_cpok = MaskNot $f65_cpbad
+            If $f65_cpok
+              %esc = 1
+              %i = Add %i %hex_n
+              $f65_asc1 = CmpGt %cp 0
+              $f65_asc2 = CmpLt %cp 128
+              $f65_asc = MaskAnd $f65_asc1 $f65_asc2
+              $f65_isdot = CmpEq %cp 46
+              $f65_ndot = MaskNot $f65_isdot
+              $f65_use = MaskAnd $f65_asc $f65_ndot
+              If $f65_use
+                %ch = %cp
+              End
+            End
+          End
+        End
       End
     Else
       $f65_sp = CmpEq %ch 32
@@ -3551,21 +3648,15 @@ Block
     Br 0
   End
 End
-$f65_isesc = CmpEq %esc 1
-If $f65_isesc
-  $f65_keyline = Add %hdr %eq
-  $f65_kl = CmpGt $f65_keyline 0
-  If $f65_kl
-    Return 6
-  End
-End
 $f65_ih = CmpEq %hdr 1
 If $f65_ih
   $f65_h1 = Call 66(%n, TOML_K_HDR.off, TOML_K_HDR.len)
   $f65_m1 = CmpEq $f65_h1 1
   If $f65_m1
     $f65_isarr = CmpEq %arr 1
-    If $f65_isarr
+    $f65_isesc = CmpEq %esc 1
+    $f65_ref = MaskOr $f65_isarr $f65_isesc
+    If $f65_ref
       Return 6
     End
     Return 1
@@ -3629,7 +3720,9 @@ End 1
 
 # Func 67: append_extra_args(t0, end, pos) -> pos. json.src[t0..end) is the raw (JSON-escaped) argument tail
 # of an existing NEP hook command. Every shell word except the NEP-owned "--db <v>" / "--format <v>" pairs is
-# copied back byte for byte (e.g. a user-added --server).
+# copied back byte for byte (e.g. a user-added --server or 2>>log). Unquoted shell command-chain operators
+# (;, |, &, &&, ||, \n) terminate the nepd invocation and copy the remainder verbatim without stripping flags
+# from subsequent commands or dropping the separator.
 Func 67
 local %t0 = 0
 local %end = 1
@@ -3642,16 +3735,23 @@ local %adv = 7
 local %drop = 8
 local %wl = 9
 local %cut = 10
+local %chain = 11
+local %rcut = 12
+local %prev = 13
 %i = %t0
 %ws = %t0
 %q = 0
 %drop = 0
+%prev = 0
 Block
   Loop
     $f67_over = CmpGt %i %end
     BrIf $f67_over 1
     %adv = 1
     %cut = 0
+    %chain = 0
+    %rcut = 0
+    %ch = 0
     $f67_at = CmpEq %i %end
     If $f67_at
       %cut = 1
@@ -3661,32 +3761,106 @@ Block
       $f67_esc = CmpEq %ch 92
       If $f67_esc
         $f67_i1 = Add %i 1
-        $f67_b1 = RegionLoad u8x1 0 $f67_i1
-        %ch = Cast $f67_b1
-        %adv = 2
+        $f67_hr1 = CmpLt $f67_i1 %end
+        If $f67_hr1
+          $f67_b1 = RegionLoad u8x1 0 $f67_i1
+          $f67_c1 = Cast $f67_b1
+          %adv = 2
+          %ch = $f67_c1
+          $f67_jt = CmpEq $f67_c1 116
+          If $f67_jt
+            %ch = 9
+          End
+          $f67_jn = CmpEq $f67_c1 110
+          If $f67_jn
+            %ch = 10
+          End
+        End
       End
       $f67_q0 = CmpEq %q 0
       If $f67_q0
         $f67_sp = CmpEq %ch 32
-        If $f67_sp
+        $f67_tb = CmpEq %ch 9
+        $f67_wsp = MaskOr $f67_sp $f67_tb
+        If $f67_wsp
           %cut = 1
-        End
-        $f67_sq = CmpEq %ch 39
-        $f67_dq = CmpEq %ch 34
-        $f67_open = MaskOr $f67_sq $f67_dq
-        If $f67_open
-          %q = %ch
-        End
-        # shell backslash: the next byte is literal
-        $f67_bs = CmpEq %ch 92
-        If $f67_bs
-          $f67_nx = Add %i %adv
-          $f67_nb = RegionLoad u8x1 0 $f67_nx
-          $f67_nc = Cast $f67_nb
-          %adv = Add %adv 1
-          $f67_ne = CmpEq $f67_nc 92
-          If $f67_ne
-            %adv = Add %adv 1
+        Else
+          $f67_sc = CmpEq %ch 59
+          $f67_pi = CmpEq %ch 124
+          $f67_nl = CmpEq %ch 10
+          $f67_hash = CmpEq %ch 35
+          $f67_wstart = CmpEq %i %ws
+          $f67_cmt = MaskAnd $f67_hash $f67_wstart
+          $f67_cp0 = MaskOr $f67_sc $f67_pi
+          $f67_cp1 = MaskOr $f67_cp0 $f67_nl
+          $f67_cp = MaskOr $f67_cp1 $f67_cmt
+          If $f67_cp
+            %chain = 1
+          Else
+            $f67_amp = CmpEq %ch 38
+            If $f67_amp
+              # 2>&1 / <&0 keep '&' as part of redirection; &>/&>> is bash redirection; otherwise chain separator
+              $f67_pgt = CmpEq %prev 62
+              $f67_plt = CmpEq %prev 60
+              $f67_pdir = MaskOr $f67_pgt $f67_plt
+              $f67_npdir = MaskNot $f67_pdir
+              If $f67_npdir
+                $f67_anx = Add %i %adv
+                $f67_ahr = CmpLt $f67_anx %end
+                If $f67_ahr
+                  $f67_anb = RegionLoad u8x1 0 $f67_anx
+                  $f67_anc = Cast $f67_anb
+                  $f67_agt2 = CmpEq $f67_anc 62
+                  If $f67_agt2
+                    $f67_d1a = CmpEq %drop 1
+                    If $f67_d1a
+                      %rcut = 1
+                    End
+                  Else
+                    %chain = 1
+                  End
+                Else
+                  %chain = 1
+                End
+              End
+            Else
+              $f67_gt = CmpEq %ch 62
+              $f67_lt = CmpEq %ch 60
+              $f67_rd = MaskOr $f67_gt $f67_lt
+              If $f67_rd
+                $f67_d1r = CmpEq %drop 1
+                If $f67_d1r
+                  %rcut = 1
+                End
+              Else
+                $f67_sq = CmpEq %ch 39
+                $f67_dq = CmpEq %ch 34
+                $f67_open = MaskOr $f67_sq $f67_dq
+                If $f67_open
+                  %q = %ch
+                Else
+                  # shell backslash: the next byte is literal
+                  $f67_bs = CmpEq %ch 92
+                  If $f67_bs
+                    $f67_nx = Add %i %adv
+                    $f67_hr2 = CmpLt $f67_nx %end
+                    If $f67_hr2
+                      $f67_nb = RegionLoad u8x1 0 $f67_nx
+                      $f67_nc = Cast $f67_nb
+                      %adv = Add %adv 1
+                      $f67_ne = CmpEq $f67_nc 92
+                      If $f67_ne
+                        $f67_nx2b = Add %i %adv
+                        $f67_hr2b = CmpLt $f67_nx2b %end
+                        If $f67_hr2b
+                          %adv = Add %adv 1
+                        End
+                      End
+                    End
+                  End
+                End
+              End
+            End
           End
         End
       Else
@@ -3699,43 +3873,98 @@ Block
           $f67_skip = MaskAnd $f67_in_d $f67_bs2
           If $f67_skip
             $f67_nx2 = Add %i %adv
-            $f67_nb2 = RegionLoad u8x1 0 $f67_nx2
-            $f67_nc2 = Cast $f67_nb2
-            %adv = Add %adv 1
-            $f67_ne2 = CmpEq $f67_nc2 92
-            If $f67_ne2
+            $f67_hr3 = CmpLt $f67_nx2 %end
+            If $f67_hr3
+              $f67_nb2 = RegionLoad u8x1 0 $f67_nx2
+              $f67_nc2 = Cast $f67_nb2
               %adv = Add %adv 1
+              $f67_ne2 = CmpEq $f67_nc2 92
+              If $f67_ne2
+                $f67_nx3 = Add %i %adv
+                $f67_hr3b = CmpLt $f67_nx3 %end
+                If $f67_hr3b
+                  %adv = Add %adv 1
+                End
+              End
             End
           End
         End
       End
     End
-    $f67_c = CmpEq %cut 1
-    If $f67_c
+    $f67_is_ch = CmpEq %chain 1
+    If $f67_is_ch
       %wl = Sub %i %ws
-      $f67_has = CmpGt %wl 0
-      If $f67_has
-        $f67_pend = CmpEq %drop 1
-        If $f67_pend
+      $f67_hasc = CmpGt %wl 0
+      If $f67_hasc
+        $f67_pendc = CmpEq %drop 1
+        If $f67_pendc
           %drop = 0
         Else
-          $f67_dbo = Add V_CL_DB.off 1
-          $f67_fmo = Add V_CL_FMT.off 1
-          $f67_isdb = Call 68(%ws, %wl, $f67_dbo, 4)
-          $f67_isfm = Call 68(%ws, %wl, $f67_fmo, 8)
-          $f67_own = Add $f67_isdb $f67_isfm
-          $f67_o = CmpGt $f67_own 0
-          If $f67_o
-            %drop = 1
-          Else
-            # copy the preceding space together with the word
-            $f67_from = Sub %ws 1
-            $f67_len = Add %wl 1
-            %pos = Call 48($f67_from, $f67_len, %pos)
+          $f67_dbo0 = Add V_CL_DB.off 1
+          $f67_fmo0 = Add V_CL_FMT.off 1
+          $f67_isdb0 = Call 68(%ws, %wl, $f67_dbo0, 4)
+          $f67_isfm0 = Call 68(%ws, %wl, $f67_fmo0, 8)
+          $f67_own0 = Add $f67_isdb0 $f67_isfm0
+          $f67_no0 = CmpEq $f67_own0 0
+          If $f67_no0
+            $f67_spb0 = Cast u8x1 32
+            RegionStore u8x1 5 %pos $f67_spb0
+            %pos = Add %pos 1
+            %pos = Call 48(%ws, %wl, %pos)
           End
         End
+      Else
+        $f67_psp = CmpEq %prev 32
+        $f67_ptb = CmpEq %prev 9
+        $f67_pws = MaskOr $f67_psp $f67_ptb
+        If $f67_pws
+          $f67_spb1 = Cast u8x1 32
+          RegionStore u8x1 5 %pos $f67_spb1
+          %pos = Add %pos 1
+        End
       End
-      %ws = Add %i 1
+      $f67_tail = Sub %end %i
+      %pos = Call 48(%i, $f67_tail, %pos)
+      Return %pos
+    End
+    $f67_is_rc = CmpEq %rcut 1
+    If $f67_is_rc
+      %drop = 0
+      %ws = %i
+    Else
+      $f67_c = CmpEq %cut 1
+      If $f67_c
+        %wl = Sub %i %ws
+        $f67_has = CmpGt %wl 0
+        If $f67_has
+          $f67_pend = CmpEq %drop 1
+          If $f67_pend
+            %drop = 0
+          Else
+            $f67_dbo = Add V_CL_DB.off 1
+            $f67_fmo = Add V_CL_FMT.off 1
+            $f67_isdb = Call 68(%ws, %wl, $f67_dbo, 4)
+            $f67_isfm = Call 68(%ws, %wl, $f67_fmo, 8)
+            $f67_own = Add $f67_isdb $f67_isfm
+            $f67_o = CmpGt $f67_own 0
+            If $f67_o
+              %drop = 1
+            Else
+              $f67_spb2 = Cast u8x1 32
+              RegionStore u8x1 5 %pos $f67_spb2
+              %pos = Add %pos 1
+              %pos = Call 48(%ws, %wl, %pos)
+            End
+          End
+        End
+        %ws = Add %i %adv
+      End
+    End
+    $f67_q0b = CmpEq %q 0
+    If $f67_q0b
+      %prev = %ch
+    Else
+      %prev = 0
     End
     %i = Add %i %adv
     Br 0
@@ -3868,3 +4097,278 @@ Block
   End
 End
 End %ml
+
+# Func 70: toml_hex(pos, le, count) -> decoded codepoint (>=0) | -1 on invalid/truncated hex
+Func 70
+local %pos = 0
+local %le = 1
+local %cnt = 2
+local %i = 3
+local %val = 4
+local %ch = 5
+local %dig = 6
+$f70_end = Add %pos %cnt
+$f70_ov = CmpGt $f70_end %le
+If $f70_ov
+  Return -1
+End
+%val = 0
+%i = 0
+Block
+  Loop
+    $f70_lt = CmpLt %i %cnt
+    $f70_dn = MaskNot $f70_lt
+    BrIf $f70_dn 1
+    $f70_p = Add %pos %i
+    $f70_b = RegionLoad u8x1 0 $f70_p
+    %ch = Cast $f70_b
+    %dig = -1
+    $f70_d0 = CmpLt %ch 48
+    $f70_d1 = CmpGt %ch 57
+    $f70_nd = MaskOr $f70_d0 $f70_d1
+    $f70_isd = MaskNot $f70_nd
+    If $f70_isd
+      %dig = Sub %ch 48
+    Else
+      $f70_a0 = CmpLt %ch 97
+      $f70_a1 = CmpGt %ch 102
+      $f70_na = MaskOr $f70_a0 $f70_a1
+      $f70_isa = MaskNot $f70_na
+      If $f70_isa
+        %dig = Sub %ch 87
+      Else
+        $f70_u0 = CmpLt %ch 65
+        $f70_u1 = CmpGt %ch 70
+        $f70_nu = MaskOr $f70_u0 $f70_u1
+        $f70_isu = MaskNot $f70_nu
+        If $f70_isu
+          %dig = Sub %ch 55
+        End
+      End
+    End
+    $f70_bad = CmpLt %dig 0
+    If $f70_bad
+      Return -1
+    End
+    $f70_sh = Shl %val 4
+    %val = BitOr $f70_sh %dig
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %val
+
+# Func 71: match_hook_cmd(src_pos, aend, mode_off, mode_len) -> after_mode | -1
+# Matches "nepd" + (1+ spaces) + "hook" + (1+ spaces) + <mode> followed by a valid command boundary.
+Func 71
+local %p = 0
+local %aend = 1
+local %moff = 2
+local %mlen = 3
+local %k = 4
+local %sp = 5
+# "nepd" (first 4 bytes of N_HK_SS)
+$f71_e1 = Add %p 4
+$f71_o1 = CmpGt $f71_e1 %aend
+If $f71_o1
+  Return -1
+End
+$f71_m1 = Call 68(%p, 4, N_HK_SS.off, 4)
+$f71_nm1 = CmpEq $f71_m1 0
+If $f71_nm1
+  Return -1
+End
+%p = $f71_e1
+# 1+ spaces
+%sp = 0
+Block
+  Loop
+    $f71_l1 = CmpLt %p %aend
+    $f71_d1 = MaskNot $f71_l1
+    BrIf $f71_d1 1
+    $f71_b1 = RegionLoad u8x1 0 %p
+    $f71_c1 = Cast $f71_b1
+    $f71_is1 = CmpEq $f71_c1 32
+    $f71_ns1 = MaskNot $f71_is1
+    BrIf $f71_ns1 1
+    %p = Add %p 1
+    %sp = Add %sp 1
+    Br 0
+  End
+End
+$f71_z1 = CmpEq %sp 0
+If $f71_z1
+  Return -1
+End
+# "hook" (bytes 5..9 of N_HK_SS)
+$f71_e2 = Add %p 4
+$f71_o2 = CmpGt $f71_e2 %aend
+If $f71_o2
+  Return -1
+End
+$f71_hoff = Add N_HK_SS.off 5
+$f71_m2 = Call 68(%p, 4, $f71_hoff, 4)
+$f71_nm2 = CmpEq $f71_m2 0
+If $f71_nm2
+  Return -1
+End
+%p = $f71_e2
+# 1+ spaces
+%sp = 0
+Block
+  Loop
+    $f71_l2 = CmpLt %p %aend
+    $f71_d2 = MaskNot $f71_l2
+    BrIf $f71_d2 1
+    $f71_b2 = RegionLoad u8x1 0 %p
+    $f71_c2 = Cast $f71_b2
+    $f71_is2 = CmpEq $f71_c2 32
+    $f71_ns2 = MaskNot $f71_is2
+    BrIf $f71_ns2 1
+    %p = Add %p 1
+    %sp = Add %sp 1
+    Br 0
+  End
+End
+$f71_z2 = CmpEq %sp 0
+If $f71_z2
+  Return -1
+End
+# <mode> + at least 1 trailing boundary byte inside json.src[..aend)
+%k = Add %p %mlen
+$f71_o3 = CmpLt %k %aend
+$f71_no3 = MaskNot $f71_o3
+If $f71_no3
+  Return -1
+End
+$f71_m3 = Call 68(%p, %mlen, %moff, %mlen)
+$f71_nm3 = CmpEq $f71_m3 0
+If $f71_nm3
+  Return -1
+End
+$f71_bb = RegionLoad u8x1 0 %k
+$f71_bc = Cast $f71_bb
+$f71_q0 = CmpEq $f71_bc 34
+$f71_q1 = CmpEq $f71_bc 32
+$f71_q2 = CmpEq $f71_bc 59
+$f71_q3 = CmpEq $f71_bc 38
+$f71_q4 = CmpEq $f71_bc 124
+$f71_q5 = CmpEq $f71_bc 62
+$f71_q6 = CmpEq $f71_bc 60
+$f71_q7 = CmpEq $f71_bc 92
+$f71_q8 = CmpEq $f71_bc 39
+$f71_q9 = CmpEq $f71_bc 41
+$f71_q10 = CmpEq $f71_bc 96
+$f71_qa = MaskOr $f71_q0 $f71_q1
+$f71_qb = MaskOr $f71_q2 $f71_q3
+$f71_qc = MaskOr $f71_q4 $f71_q5
+$f71_qd = MaskOr $f71_q6 $f71_q7
+$f71_qe = MaskOr $f71_q8 $f71_q9
+$f71_qab = MaskOr $f71_qa $f71_qb
+$f71_qcd = MaskOr $f71_qc $f71_qd
+$f71_qef = MaskOr $f71_qe $f71_q10
+$f71_qabcd = MaskOr $f71_qab $f71_qcd
+$f71_qok = MaskOr $f71_qabcd $f71_qef
+$f71_qbad = MaskNot $f71_qok
+If $f71_qbad
+  Return -1
+End
+End %k
+
+# Func 72: check_cmd_prefix(a_off, si) -> 1 if json.src[..si) is opening '"' + optional spaces +
+# optional safe binary path ending in '/' (e.g. /usr/local/bin/), else 0.
+Func 72
+local %a_off = 0
+local %si = 1
+local %p = 2
+local %ch = 3
+%p = Sub %si 1
+$f72_lo0 = CmpLt %p %a_off
+If $f72_lo0
+  Return 0
+End
+$f72_b0 = RegionLoad u8x1 0 %p
+%ch = Cast $f72_b0
+$f72_issl = CmpEq %ch 47
+If $f72_issl
+  Block
+    Loop
+      $f72_lp = CmpLt %p %a_off
+      BrIf $f72_lp 1
+      $f72_bp = RegionLoad u8x1 0 %p
+      %ch = Cast $f72_bp
+      # Safe path chars: A-Z, a-z, 0-9, '/', '.', '-', '_', '~', '+', '@', ':'
+      $f72_u0 = CmpLt %ch 65
+      $f72_u1 = CmpGt %ch 90
+      $f72_nu = MaskOr $f72_u0 $f72_u1
+      $f72_isu = MaskNot $f72_nu
+      $f72_l0 = CmpLt %ch 97
+      $f72_l1 = CmpGt %ch 122
+      $f72_nl = MaskOr $f72_l0 $f72_l1
+      $f72_isl = MaskNot $f72_nl
+      $f72_d0 = CmpLt %ch 48
+      $f72_d1 = CmpGt %ch 57
+      $f72_nd = MaskOr $f72_d0 $f72_d1
+      $f72_isd = MaskNot $f72_nd
+      $f72_p0 = CmpEq %ch 47
+      $f72_p1 = CmpEq %ch 46
+      $f72_p2 = CmpEq %ch 45
+      $f72_p3 = CmpEq %ch 95
+      $f72_p4 = CmpEq %ch 126
+      $f72_p5 = CmpEq %ch 43
+      $f72_p6 = CmpEq %ch 64
+      $f72_p7 = CmpEq %ch 58
+      $f72_a1 = MaskOr $f72_isu $f72_isl
+      $f72_a2 = MaskOr $f72_a1 $f72_isd
+      $f72_s1 = MaskOr $f72_p0 $f72_p1
+      $f72_s2 = MaskOr $f72_p2 $f72_p3
+      $f72_s3 = MaskOr $f72_p4 $f72_p5
+      $f72_s4 = MaskOr $f72_p6 $f72_p7
+      $f72_s12 = MaskOr $f72_s1 $f72_s2
+      $f72_s34 = MaskOr $f72_s3 $f72_s4
+      $f72_sa = MaskOr $f72_s12 $f72_s34
+      $f72_ok = MaskOr $f72_a2 $f72_sa
+      $f72_stop = MaskNot $f72_ok
+      BrIf $f72_stop 1
+      %p = Sub %p 1
+      Br 0
+    End
+  End
+End
+# Skip leading ASCII spaces before command / path
+Block
+  Loop
+    $f72_ls = CmpLt %p %a_off
+    BrIf $f72_ls 1
+    $f72_bs = RegionLoad u8x1 0 %p
+    %ch = Cast $f72_bs
+    $f72_isp = CmpEq %ch 32
+    $f72_nsp = MaskNot $f72_isp
+    BrIf $f72_nsp 1
+    %p = Sub %p 1
+    Br 0
+  End
+End
+$f72_lo1 = CmpLt %p %a_off
+If $f72_lo1
+  Return 0
+End
+$f72_qb = RegionLoad u8x1 0 %p
+$f72_qc = Cast $f72_qb
+$f72_isq = CmpEq $f72_qc 34
+$f72_nq = MaskNot $f72_isq
+If $f72_nq
+  Return 0
+End
+# Reject escaped '\"' inside an outer JSON string
+$f72_hp = CmpGt %p %a_off
+If $f72_hp
+  $f72_pp = Sub %p 1
+  $f72_pb = RegionLoad u8x1 0 $f72_pp
+  $f72_pc = Cast $f72_pb
+  $f72_esc = CmpEq $f72_pc 92
+  If $f72_esc
+    Return 0
+  End
+End
+End 1
