@@ -1239,6 +1239,7 @@ echo "    PASS: Startup SSRF fail-closed (IMDS v4/v6, Alibaba, NAT64, 0.0.0.0, f
 # 7b. Run full Wave 3 E2E orchestration with Mock HTTP OpenAI/Ollama + Mock HTTPS Gemini/OpenAI
 python3 - "${NEPD_BIN}" "${TMP_DIR}" <<'PYEOF'
 import http.client, http.server, json, os, shutil, socket, sqlite3, ssl, struct, subprocess, sys, threading, time
+import contextlib
 
 nepd_bin, tmp_dir = sys.argv[1], sys.argv[2]
 
@@ -1469,26 +1470,34 @@ w3_proc = subprocess.Popen(
     env=env,
 )
 
+# Cases that depend on which sessions are still buffered get their own daemon and
+# silence window, so a host stall between two requests cannot change their outcome.
+@contextlib.contextmanager
+def debounce_daemon(name, debounce_ms):
+    port = free_port()
+    ddir = os.path.join(tmp_dir, "tenants_" + name)
+    os.makedirs(ddir, exist_ok=True)
+    log = os.path.join(tmp_dir, "nepd_" + name + ".log")
+    args = list(w3_args)
+    for flag, value in (("--data-dir", ddir), ("--listen", f"127.0.0.1:{port}"), ("--debounce-ms", str(debounce_ms))):
+        args[args.index(flag) + 1] = value
+    proc = subprocess.Popen(args, stdout=open(log, "wb"), stderr=subprocess.STDOUT, env=env)
+    try:
+        wait_health(port, proc, log)
+        yield port
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
 try:
     wait_health(nepd_port, w3_proc, w3_log)
 
     # 1. Debounce 6-message threshold + POST /v1/ingest < 2ms latency
-    # Own daemon with a 60 s silence window: only the message count can flush here,
-    # so a host stall between two ingests cannot let the timer send a partial batch.
-    deb6_port = free_port()
-    deb6_dir = os.path.join(tmp_dir, "tenants_deb6")
-    os.makedirs(deb6_dir, exist_ok=True)
-    deb6_log = os.path.join(tmp_dir, "nepd_deb6.log")
-    deb6_args = list(w3_args)
-    for flag, value in (
-        ("--data-dir", deb6_dir),
-        ("--listen", f"127.0.0.1:{deb6_port}"),
-        ("--debounce-ms", "60000"),
-    ):
-        deb6_args[deb6_args.index(flag) + 1] = value
-    deb6_proc = subprocess.Popen(deb6_args, stdout=open(deb6_log, "wb"), stderr=subprocess.STDOUT, env=env)
-    try:
-        wait_health(deb6_port, deb6_proc, deb6_log)
+    # 60 s silence window: only the message count can flush here.
+    with debounce_daemon("deb6", 60000) as deb6_port:
         ing_lat = []
         for k in range(5):
             t0 = time.perf_counter()
@@ -1524,12 +1533,6 @@ try:
         # Barrier ensure writer committed
         st, raw = hreq(deb6_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
         assert st == 200, (st, raw)
-    finally:
-        deb6_proc.terminate()
-        try:
-            deb6_proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            deb6_proc.kill()
 
     # Warm keep-alive benchmark: 50 debounced POST /v1/ingest requests must stay < 2.0 ms p95
     warm_seq = [0]
@@ -1578,28 +1581,30 @@ try:
     assert st == 200
     print(f"    PASS: Debounce 6-msg auto-flush -> exactly 1 LLM call (BENCH debounced ingest 50: p50={warm_p50:.3f} ms, p95={warm_p95:.3f} ms < 2.0 ms)")
 
-    # 2. Debounce 300ms silence timer (2 messages -> wait -> 1 LLM call automatically)
-    with llm_lock:
-        base_llm = len(llm_calls)
-    for k in range(2):
-        st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
-            "entity_id": "ent_timer",
-            "session_id": "sess_timer",
-            "raw_content": f"timer msg {k+1}",
-        }), headers={"X-Tenant-Id": "tenant-a"})
-        assert st == 202, (st, raw)
-    with llm_lock:
-        assert len(llm_calls) == base_llm, "timer session must not flush immediately"
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
+    # 2. Debounce silence timer (2 messages -> wait -> 1 LLM call automatically)
+    def timer_calls():
         with llm_lock:
-            if len(llm_calls) >= base_llm + 1:
-                break
-        time.sleep(0.03)
-    with llm_lock:
-        assert len(llm_calls) == base_llm + 1, f"expected 1 timer LLM call, got {len(llm_calls) - base_llm}"
-        assert "timer msg 1" in llm_calls[-1]["user"] and "timer msg 2" in llm_calls[-1]["user"]
-    print("    PASS: Debounce 300ms silence timer auto-flush -> exactly 1 LLM call")
+            return [c["user"] for c in llm_calls if "timer msg" in c["user"]]
+
+    with debounce_daemon("timer", 5000) as timer_port:
+        for k in range(2):
+            t_last = time.monotonic()
+            st, raw = hreq(timer_port, "POST", "/v1/ingest", json.dumps({
+                "entity_id": "ent_timer",
+                "session_id": "sess_timer",
+                "raw_content": f"timer msg {k+1}",
+            }), headers={"X-Tenant-Id": "tenant-a"})
+            assert st == 202, (st, raw)
+        assert timer_calls() == [], "timer session must not flush immediately"
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and not timer_calls():
+            time.sleep(0.03)
+        waited = time.monotonic() - t_last
+        calls = timer_calls()
+        assert len(calls) == 1, f"expected 1 timer LLM call, got {len(calls)}"
+        assert "timer msg 1" in calls[0] and "timer msg 2" in calls[0], calls[0]
+        assert waited >= 4.9, f"timer flushed after {waited:.2f} s, before the 5 s window"
+    print("    PASS: Debounce 5s silence timer auto-flush -> exactly 1 LLM call")
 
     # 3. 1-Call 3-in-1 Extraction (session_end: true) + ADD/SUPERSEDE/edges/Hot Summary + PII Guardrail
     st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
@@ -1722,21 +1727,22 @@ try:
     }), headers={"X-Tenant-Id": "tenant-a"})
     assert st_413 == 413, (st_413, raw_413)
 
-    # Fill 64 active sessions quickly, then 65th must fail-closed with 503
-    st_cap_hit = 0
-    for s_idx in range(65):
-        st_s, _ = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
-            "entity_id": f"ent_cap_{s_idx}",
-            "session_id": f"sess_cap_{s_idx}",
-            "raw_content": "short cap probe",
-        }), headers={"X-Tenant-Id": "tenant-a"})
-        if s_idx < 64:
-            assert st_s == 202, (s_idx, st_s)
-        else:
-            st_cap_hit = st_s
-    assert st_cap_hit == 503, f"expected 503 on 65th active debounce session, got {st_cap_hit}"
-    st_fl, _ = hreq(nepd_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
-    assert st_fl == 200
+    with debounce_daemon("cap", 60000) as cap_port:
+        # Fill 64 active sessions quickly, then 65th must fail-closed with 503
+        st_cap_hit = 0
+        for s_idx in range(65):
+            st_s, _ = hreq(cap_port, "POST", "/v1/ingest", json.dumps({
+                "entity_id": f"ent_cap_{s_idx}",
+                "session_id": f"sess_cap_{s_idx}",
+                "raw_content": "short cap probe",
+            }), headers={"X-Tenant-Id": "tenant-a"})
+            if s_idx < 64:
+                assert st_s == 202, (s_idx, st_s)
+            else:
+                st_cap_hit = st_s
+        assert st_cap_hit == 503, f"expected 503 on 65th active debounce session, got {st_cap_hit}"
+        st_fl, _ = hreq(cap_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
+        assert st_fl == 200
     print("    PASS: Debounce hard caps fail-closed (batch >14KiB -> 413, >64 sessions -> 503, clean recovery after /v1/flush)")
 
     # 5. Auto-embedding on direct facts + Router-gated recall (0 embedder calls for EXACT_CODE_OR_QUOTED) + Offline Fallback
