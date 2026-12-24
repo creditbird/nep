@@ -297,6 +297,12 @@ data seg 0 {
   ERR_IO = "nepd: file I/O error\n"
   ERR_TOML = "nepd connect: config.toml already defines mcp_servers.nep in an unsupported form (refusing to write a duplicate)\n"
   ERR_HK_UNCH = "nepd connect: left custom Claude Code hook(s) unchanged in settings.json; verify --format claude manually\n"
+  WARN_HEAD = "nepd connect: warning: "
+  WARN_AT = ": hooks."
+  WARN_INNER = "].hooks["
+  WARN_DUP = "]: one of several nepd hooks for this event, it may run more than once; review and keep one\n"
+  WARN_HIDDEN = "]: quoted text passed to another program mentions this hook; if that runs it, the hook runs twice; review this hook\n"
+  WARN_MORE = ": more hooks of this kind are not listed; review all of them\n"
   ERR_DB = "nepd: failed to open SQLite database\n"
 }
 
@@ -403,6 +409,10 @@ proof auto rule=func_sig target=77 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=78 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=79 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=80 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=81 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=82 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=83 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=84 lo=2 hi=i64,i64 witness=i64
 
 # Imported function region effects
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -488,6 +498,10 @@ func_region_effect func=77 slot=0 pre=owned post=owned
 func_region_effect func=78 slot=0 pre=owned post=owned
 func_region_effect func=79 slot=0 pre=owned post=owned
 func_region_effect func=80 slot=0 pre=owned post=owned
+func_region_effect func=81 slot=0 pre=owned post=owned
+func_region_effect func=82 slot=0 pre=owned post=owned
+func_region_effect func=83 slots=4,5 pre=owned post=owned
+func_region_effect func=84 slot=5 pre=owned post=owned
 
 # Func 33: sext32(v)
 Func 33
@@ -1972,6 +1986,10 @@ If $f54_c0
   If $f54_uh1
     %hook_unch = BitOr %hook_unch 1
   End
+  $f54_uw1 = CmpEq %rc 2
+  If $f54_uw1
+    %hook_unch = BitOr %hook_unch 8
+  End
   # UserPromptSubmit
   %rpos = Call 35(V_CL_PRE.off, V_CL_PRE.len, 0)
   %rpos = Call 35(N_HK_PRE.off, N_HK_PRE.len, %rpos)
@@ -2010,6 +2028,10 @@ If $f54_c0
   If $f54_uh2
     %hook_unch = BitOr %hook_unch 2
   End
+  $f54_uw2 = CmpEq %rc 2
+  If $f54_uw2
+    %hook_unch = BitOr %hook_unch 8
+  End
   # Stop
   %rpos = Call 35(V_CL_PRE.off, V_CL_PRE.len, 0)
   %rpos = Call 35(N_HK_STOP.off, N_HK_STOP.len, %rpos)
@@ -2047,6 +2069,10 @@ If $f54_c0
   $f54_uh3 = CmpEq %rc 1
   If $f54_uh3
     %hook_unch = BitOr %hook_unch 4
+  End
+  $f54_uw3 = CmpEq %rc 2
+  If $f54_uw3
+    %hook_unch = BitOr %hook_unch 8
   End
   # Install skill (fail-closed on write error)
   $f54_nd0 = CmpEq %dry 0
@@ -3189,7 +3215,17 @@ local %mng = 25
 local %chg = 26
 local %i = 27
 local %aend = 28
+local %nm = 29
+local %first = 30
+local %nwarn = 31
+local %real = 32
+local %at = 33
 
+%nm = 0
+%first = 0
+%nwarn = 0
+%real = 0
+%at = 0
 %end = 0
 %cend = 0
 %mng = 0
@@ -3296,6 +3332,8 @@ Else
       # redirections, or trailing shell chains) are upgraded in place. Other custom invocations are left
       # unchanged and reported as 1 so the caller surfaces "unchanged". Text that only mentions the hook
       # (an echo argument, a comment, a quoted string) is not a hook.
+      # Several managed hooks, and quoted text another program may run, are reported by position.
+      # Returns 1 when a custom hook was found and nothing changed, 2 when the file changed too.
       %aend = Add %a_off %a_len
       %lim = Sub %aend %nlen
       $f62_moff = Add %noff 10
@@ -3371,9 +3409,40 @@ Else
                   If $f62_isrun
                     %found = 1
                   End
+                  $f62_ishid = CmpEq $f62_run 2
+                  If $f62_ishid
+                    # rescans the array, so only while positions are still being listed
+                    $f62_list20 = CmpLt %nwarn 10
+                    If $f62_list20
+                      %at = Call 82(%a_off, %si)
+                    End
+                    $f62_hc = Shl %nwarn 1
+                    $f62_hctl = BitOr $f62_hc 1
+                    %nwarn = Call 83(%plen, %k2p, %at, $f62_hctl)
+                  End
                 End
                 $f62_do = CmpEq %mng 1
                 If $f62_do
+                  %nm = Add %nm 1
+                  # rescans the array, so only while positions are still being listed
+                  $f62_list18 = CmpLt %nwarn 10
+                  If $f62_list18
+                    %at = Call 82(%a_off, %si)
+                  End
+                  $f62_one = CmpEq %nm 1
+                  If $f62_one
+                    %first = %at
+                  End
+                  $f62_two = CmpEq %nm 2
+                  If $f62_two
+                    $f62_fctl = Shl %nwarn 1
+                    %nwarn = Call 83(%plen, %k2p, %first, $f62_fctl)
+                  End
+                  $f62_dup = CmpGt %nm 1
+                  If $f62_dup
+                    $f62_dctl = Shl %nwarn 1
+                    %nwarn = Call 83(%plen, %k2p, %at, $f62_dctl)
+                  End
                   # End of the old JSON string
                   %end = %sj
                   Block
@@ -3450,12 +3519,28 @@ Else
                       $f62_kd = MaskNot $f62_kl
                       BrIf $f62_kd 1
                       $f62_kb = RegionLoad u8x1 5 %i
+                      $f62_old = CmpLt %i %flen
+                      If $f62_old
+                        $f62_ob = RegionLoad u8x1 0 %i
+                        $f62_oc = Cast $f62_ob
+                        $f62_nc = Cast $f62_kb
+                        $f62_keep = CmpEq $f62_oc $f62_nc
+                        $f62_mod = MaskNot $f62_keep
+                        If $f62_mod
+                          %real = 1
+                        End
+                      End
                       RegionStore u8x1 0 %i $f62_kb
                       %i = Add %i 1
                       Br 0
                     End
                   End
                   $f62_delta = Sub %pos %flen
+                  $f62_same = CmpEq $f62_delta 0
+                  $f62_resized = MaskNot $f62_same
+                  If $f62_resized
+                    %real = 1
+                  End
                   %flen = %pos
                   %aend = Add %aend $f62_delta
                   %lim = Add %lim $f62_delta
@@ -3474,13 +3559,20 @@ Else
       If $f62_changed
         $f62_wd = CmpEq %dry 0
         If $f62_wd
+          # warnings reuse srv.tx: restore the document before writing it
+          _ = Call 48(0, %flen, 0)
           %rc = Call 46(OFF_TARGET, %plen, %flen, MODE_PRIVATE)
           $f62_wf = CmpLt %rc 0
           If $f62_wf
             Return -1
           End
         End
-        Return %found
+        $f62_cf = CmpEq %found 1
+        If $f62_cf
+          $f62_res = Add 1 %real
+          Return $f62_res
+        End
+        Return 0
       End
       $f62_seen = CmpEq %found 1
       If $f62_seen
@@ -4735,7 +4827,8 @@ $f79_r = Call 68(%so, %sl, %do, %dl)
 End $f79_r
 
 # Func 80: runs_hook(a_off, si) -> 1 when the "nepd" at si is run by the shell, 0 when the command only
-# mentions it (echo / printf argument, comment, quoted string). Unsure shapes count as run.
+# mentions it (echo / printf argument, comment), 2 when it sits in quoted text another program may run.
+# Unsure shapes count as run.
 Func 80
 local %a_off = 0
 local %si = 1
@@ -5010,8 +5103,14 @@ If $f80_ntext
 End
 $f80_inq2 = CmpGt %q 0
 $f80_plain = MaskNot $f80_inq2
+$f80_mention = CmpEq %res 0
 If $f80_plain
-  Return %res
+  If $f80_mention
+    $f80_after = Add %si 4
+    $f80_pv = Call 81($f80_after, 0)
+    Return $f80_pv
+  End
+  Return 1
 End
 # inside quotes: run only as a quoted path ("…/nepd" hook) or when the quote never closes
 %p = Add %si 4
@@ -5022,7 +5121,11 @@ $f80_a1 = CmpGt $f80_aq 0
 $f80_a2 = CmpEq $f80_ac %q
 $f80_path = MaskAnd $f80_a1 $f80_a2
 If $f80_path
-  Return %res
+  If $f80_mention
+    $f80_pq = Call 81(%p, %q)
+    Return $f80_pq
+  End
+  Return 1
 End
 Block
   Loop
@@ -5037,7 +5140,12 @@ Block
     End
     $f80_shut = CmpEq %ch %q
     If $f80_shut
-      Return 0
+      If $f80_text
+        %p = Add %p %len
+        $f80_ps = Call 81(%p, 0)
+        Return $f80_ps
+      End
+      Return 2
     End
     %p = Add %p %len
     $f80_tbs = CmpEq %ch 92
@@ -5052,3 +5160,227 @@ Block
   End
 End
 End 0
+
+# Func 81: piped_on(p, q) -> 2 when the echo / printf output is piped into another command, else 0.
+# p is inside the JSON string, q is the shell quote open at p (0 = none).
+Func 81
+local %p = 0
+local %q = 1
+local %d = 2
+local %ch = 3
+local %len = 4
+local %prev = 5
+%prev = 0
+Block
+  Loop
+    %d = Call 74(%p)
+    %ch = BitAnd %d 65535
+    %len = ShrU %d 16
+    $f81_dq = CmpEq %ch 34
+    $f81_raw = CmpEq %len 1
+    $f81_stop = MaskAnd $f81_dq $f81_raw
+    BrIf $f81_stop 1
+    %p = Add %p %len
+    $f81_bs = CmpEq %ch 92
+    $f81_sq = CmpEq %q 39
+    $f81_nsq = MaskNot $f81_sq
+    $f81_esc = MaskAnd $f81_bs $f81_nsq
+    If $f81_esc
+      %d = Call 74(%p)
+      $f81_el = ShrU %d 16
+      %p = Add %p $f81_el
+      %prev = 0
+    Else
+      $f81_inq = CmpGt %q 0
+      If $f81_inq
+        $f81_close = CmpEq %ch %q
+        If $f81_close
+          %q = 0
+        End
+      Else
+        $f81_o1 = CmpEq %ch 39
+        $f81_open = MaskOr $f81_dq $f81_o1
+        If $f81_open
+          %q = %ch
+        End
+        # ";", newline, "&&" and "||" end the pipeline
+        $f81_sc = CmpEq %ch 59
+        $f81_nl = CmpEq %ch 10
+        $f81_amp = CmpEq %ch 38
+        $f81_two = CmpEq %prev %ch
+        $f81_and = MaskAnd $f81_amp $f81_two
+        $f81_e0 = MaskOr $f81_sc $f81_nl
+        $f81_end = MaskOr $f81_e0 $f81_and
+        BrIf $f81_end 3
+        $f81_bar = CmpEq %ch 124
+        If $f81_bar
+          %d = Call 74(%p)
+          $f81_nx = BitAnd %d 65535
+          $f81_or = CmpEq $f81_nx 124
+          BrIf $f81_or 4
+          Return 2
+        End
+      End
+      %prev = %ch
+    End
+    Br 0
+  End
+End
+End 0
+
+# Func 82: hook_position(a_off, si) -> (entry index << 32) | (inner hooks index + 1, 0 when not nested)
+# of the event array at json.src[a_off] for the byte at si.
+Func 82
+local %p = 0
+local %si = 1
+local %depth = 2
+local %str = 3
+local %e = 4
+local %h = 5
+local %ch = 6
+%depth = 0
+%str = 0
+%e = 0
+%h = 0
+Block
+  Loop
+    $f82_lt = CmpLt %p %si
+    $f82_dn = MaskNot $f82_lt
+    BrIf $f82_dn 1
+    $f82_b = RegionLoad u8x1 0 %p
+    %ch = Cast $f82_b
+    %p = Add %p 1
+    $f82_q = CmpEq %ch 34
+    $f82_in = CmpEq %str 1
+    If $f82_in
+      $f82_bs = CmpEq %ch 92
+      If $f82_bs
+        %p = Add %p 1
+      End
+      If $f82_q
+        %str = 0
+      End
+    Else
+      If $f82_q
+        %str = 1
+      End
+      $f82_o0 = CmpEq %ch 91
+      $f82_o1 = CmpEq %ch 123
+      $f82_open = MaskOr $f82_o0 $f82_o1
+      If $f82_open
+        %depth = Add %depth 1
+        $f82_d3 = CmpEq %depth 3
+        $f82_list = MaskAnd $f82_o0 $f82_d3
+        If $f82_list
+          %h = 0
+        End
+      End
+      $f82_c0 = CmpEq %ch 93
+      $f82_c1 = CmpEq %ch 125
+      $f82_shut = MaskOr $f82_c0 $f82_c1
+      If $f82_shut
+        %depth = Sub %depth 1
+      End
+      $f82_cm = CmpEq %ch 44
+      If $f82_cm
+        $f82_d1 = CmpEq %depth 1
+        If $f82_d1
+          %e = Add %e 1
+        End
+        $f82_c3 = CmpEq %depth 3
+        If $f82_c3
+          %h = Add %h 1
+        End
+      End
+    End
+    Br 0
+  End
+End
+%ch = 0
+$f82_nest = CmpGt %depth 3
+If $f82_nest
+  %ch = Add %h 1
+End
+$f82_hi = Shl %e 32
+$f82_r = BitOr $f82_hi %ch
+End $f82_r
+
+# Func 83: warn_hook(path_len, k2_pack, position, count_and_kind) -> count + 1
+# Prints the file, event and hook position to stderr, never the command (it may hold a token).
+# count_and_kind = (warnings already printed for this event << 1) | kind (0 duplicate, 1 quoted text).
+Func 83
+local %plen = 0
+local %k2p = 1
+local %at = 2
+local %ctl = 3
+local %n = 4
+local %pos = 5
+local %h = 6
+%n = ShrU %ctl 1
+$f83_over = CmpGt %n 10
+If $f83_over
+  $f83_same = Add %n 1
+  Return $f83_same
+End
+%pos = Call 35(WARN_HEAD.off, WARN_HEAD.len, 0)
+%pos = Call 36(OFF_TARGET, %plen, %pos)
+$f83_more = CmpEq %n 10
+If $f83_more
+  %pos = Call 35(WARN_MORE.off, WARN_MORE.len, %pos)
+Else
+  %pos = Call 35(WARN_AT.off, WARN_AT.len, %pos)
+  $f83_klen = BitAnd %k2p 65535
+  $f83_koff = ShrU %k2p 16
+  %pos = Call 35($f83_koff, $f83_klen, %pos)
+  %pos = Call 35(S_LBRACK.off, S_LBRACK.len, %pos)
+  $f83_e = ShrU %at 32
+  %pos = Call 84($f83_e, %pos)
+  %h = BitAnd %at 4294967295
+  $f83_nest = CmpGt %h 0
+  If $f83_nest
+    %pos = Call 35(WARN_INNER.off, WARN_INNER.len, %pos)
+    $f83_hi = Sub %h 1
+    %pos = Call 84($f83_hi, %pos)
+  End
+  $f83_kind = BitAnd %ctl 1
+  $f83_hid = CmpEq $f83_kind 1
+  If $f83_hid
+    %pos = Call 35(WARN_HIDDEN.off, WARN_HIDDEN.len, %pos)
+  Else
+    %pos = Call 35(WARN_DUP.off, WARN_DUP.len, %pos)
+  End
+End
+_ = Call 34(2, 0, %pos)
+$f83_next = Add %n 1
+End $f83_next
+
+# Func 84: tx_dec(value, pos) -> new_pos (non-negative decimal into srv.tx)
+Func 84
+local %v = 0
+local %pos = 1
+local %div = 2
+%div = 1
+Block
+  Loop
+    $f84_q = Div %v %div
+    $f84_small = CmpLt $f84_q 10
+    BrIf $f84_small 1
+    %div = Mul %div 10
+    Br 0
+  End
+End
+Block
+  Loop
+    $f84_done = CmpLt %div 1
+    BrIf $f84_done 1
+    $f84_d = Div %v %div
+    $f84_m = Rem $f84_d 10
+    $f84_c = Add $f84_m 48
+    $f84_b = Cast u8x1 $f84_c
+    RegionStore u8x1 5 %pos $f84_b
+    %pos = Add %pos 1
+    %div = Div %div 10
+    Br 0
+  End
+End
+End %pos
