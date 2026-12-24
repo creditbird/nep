@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Content-only saves slow down as one entity grows, because the duplicate lookup scans its active facts (#35).
 - MCP `memory_recall` can return `response_too_large` for long stored content; a lower limit or `POST /v1/recall` works (#36).
 - With an embedder configured, memories saved through `/mcp` are not embedded; they are recallable by full text only (#37).
-- Re-importing an agentmemory export can close a current record (#39).
+- Importing another agentmemory export into a database that already has data can close a current record (#39). Importing that same file again usually restores it; the exception is a session memory with the same entity, content and creation second as a superseded memory.
 
 ## [0.2.0] - 2026-12-24
 

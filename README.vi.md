@@ -30,7 +30,7 @@
 
 NEP cung cấp bộ nhớ dài hạn cho trợ lý AI và bot chăm sóc khách hàng — phản hồi nhanh, nhớ lịch sử chính xác và giữ toàn bộ dữ liệu ngay trên máy của bạn.
 
-Toàn bộ hệ thống gói gọn trong một tệp nhị phân native khoảng `420 KB` (`nepd`) chạy trên một tệp SQLite (`WAL` + `FTS5`) duy nhất — không cần Docker, không cần graph database và **không gọi LLM** khi truy vấn ký ức.
+Toàn bộ hệ thống gói gọn trong một tệp nhị phân native khoảng `570 kB` (`nepd`) chạy trên một tệp SQLite (`WAL` + `FTS5`) duy nhất — không cần Docker, không cần graph database và **không gọi LLM** khi truy vấn ký ức.
 
 ## Vì sao chọn NEP
 
@@ -216,7 +216,7 @@ NEP_LLM_API_KEY="$OPENAI_API_KEY" nepd serve \
 <details>
 <summary><strong>Nhúng trực tiếp qua thư viện chia sẻ C-ABI (<code>libnep_core.so</code> + <code>nep_core.h</code>)</strong></summary>
 
-Biên dịch lõi `CAP_NONE` thành thư viện chia sẻ `RLFX v1` (`9` region tĩnh, `49.8 KB`):
+Biên dịch lõi `CAP_NONE` thành thư viện chia sẻ `RLFX v1` (`9` region tĩnh, `53.9 kB`):
 
 ```bash
 ./scripts/build.sh shared
@@ -229,18 +229,18 @@ Xuất 9 hàm trả về `rul_abi_result_t` (bắt lỗi biên fail-closed `-1..
 
 ## Hiệu năng thực đo
 
-Đo trực tiếp trên Linux `x86_64` (bản phát hành `build/nepd`, nhị phân native AVX2 `426.8 KB`, `54 / 64` region tĩnh của Rul):
+Đo bằng nhị phân `nepd 0.2.1` `x86_64` do CI dựng (Rul `1.3.1`, `570.2 kB` = 570.224 byte, `54 / 64` region tĩnh của Rul) trên Intel Core i7-1195G7 @ 2.90 GHz (8 luồng, 23 GiB RAM, Linux 7.3.8). Máy không rảnh (tải trung bình 1 phút `7`–`11`). Mỗi giá trị là trung vị của 5 lần chạy trọn bộ E2E (mỗi lượt: 100 request context, 50 recall, 50 ingest, mỗi hook chạy 120 lần). `VmRSS` trung vị của server sau các bài test HTTP là `49.240 kB` (khoảng `48 MiB`).
 
 | Tác vụ | p50 | p95 | Ghi chú |
 | :--- | ---: | ---: | :--- |
-| `GET /v1/context/{entity_id}` | `0.09 ms` | `0.15 ms` | Đọc `O(1)` tóm tắt nóng Tầng 0 + ký ức cốt lõi |
-| `POST /v1/recall` (500 ký ức, tìm kiếm lai) | `0.68 ms` | `1.81 ms` | 0 LLM calls; `0.6–0.7 ms` khi cầu dao embedder mở |
-| `POST /v1/ingest` | `0.16 ms` | `0.33 ms` | `202 Accepted`; `0% SQLITE_BUSY` dưới tải hỗn hợp 16 luồng |
-| `nepd hook session-start` (khởi động lạnh, có DB) | `1.82 ms` | `2.09 ms` | Gồm toàn bộ `fork` + `exec` + đọc SQLite (120 lượt) |
-| `nepd hook pre-invocation` (khởi động lạnh, có DB) | `2.36 ms` | `2.72 ms` | Gồm toàn bộ `fork` + `exec` + truy xuất lai (120 lượt) |
-| `nepd hook on-stop` (khởi động lạnh, 2 bước) | `2.69 ms` | `3.53 ms` | Gồm toàn bộ `fork` + `exec` + lọc PII + ghi SQLite |
+| `GET /v1/context/{entity_id}` | `0.24 ms` | `0.41 ms` | Đọc `O(1)` tóm tắt nóng Tầng 0 + ký ức cốt lõi |
+| `POST /v1/recall` (500 ký ức, tìm kiếm lai) | `2.87 ms` | `4.43 ms` | 0 LLM calls; `1.2 ms` khi cầu dao embedder mở (mỗi lượt đo một lần) |
+| `POST /v1/ingest` | `0.46 ms` | `0.80 ms` | `202 Accepted`; `0% SQLITE_BUSY` dưới tải hỗn hợp 12 luồng |
+| `nepd hook session-start` (khởi động lạnh, có DB) | `6.04 ms` | `8.07 ms` | Gồm toàn bộ `fork` + `exec` + đọc SQLite (120 lượt) |
+| `nepd hook pre-invocation` (khởi động lạnh, có DB) | `6.76 ms` | `7.95 ms` | Gồm toàn bộ `fork` + `exec` + truy xuất lai (120 lượt) |
+| `nepd hook on-stop` (khởi động lạnh, 2 bước) | `6.19 ms` | `8.88 ms` | Gồm toàn bộ `fork` + `exec` + lọc PII + ghi SQLite |
 
-Kiểm chứng tự động: `21/21` kiểm tra tĩnh `O(N)`, `102/102` kiểm thử song song `Tier 0 == Native AOT` khớp từng bit, `83/83` bài kiểm tra C-ABI và bộ E2E HTTP/MCP/Hook đầy đủ.
+Kiểm chứng tự động: `24/24` kiểm tra tĩnh `O(N)`, `104/104` kiểm thử song song `Tier 0 == Native AOT` khớp từng bit, `83/83` bài kiểm tra C-ABI và bộ E2E HTTP/MCP/Hook đầy đủ.
 
 ### Truy xuất LongMemEval-S (`n = 470`, chi phí API `$0`)
 
@@ -256,7 +256,7 @@ Kiểm chứng tự động: `21/21` kiểm tra tĩnh `O(N)`, `102/102` kiểm t
 | `agentmemory-bm25` (`v0.9.16`, in-process) | `88.3%` | `95.1%` | `98.5%` | `74.1%` | `72.5%` | `244.6 MB` |
 | `agentmemory-hybrid` (`v0.9.16`, in-process) | `95.3%` | `98.5%` | `99.4%` | `88.1%` | `88.2%` | `290.6 MB` |
 
-Xem đầy đủ phương pháp đo, phân tách 6 nhóm câu hỏi, thống kê lọc PII (`1.24%` chunk bị từ chối), độ trễ/dung lượng DB và lệnh chạy lại tại [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md). *(Chỉ đo recall truy xuất, không phải độ chính xác QA đầu-cuối có LLM. Mọi dòng là trung vị của 5 lần chạy. Peak RSS không cùng cách đo: dòng NEP chỉ tính tiến trình server `nepd`, dòng `agentmemory` tính cả tiến trình harness Bun, gồm runtime và dữ liệu câu hỏi. Sq8 fast-scan mặc định tắt (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`): QA đo thấy p50 chậm hơn `~11–25%`; benchmark này không thấy chênh lệch độ trễ ổn định. Xem trang benchmark.)*
+Xem đầy đủ phương pháp đo, phân tách 6 nhóm câu hỏi, thống kê lọc PII (`1.24%` chunk bị từ chối), độ trễ/dung lượng DB và lệnh chạy lại tại [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md). *(Đo bằng `nepd v0.1.0` (`b950c92`), chưa đo lại cho bản này. Chỉ đo recall truy xuất, không phải độ chính xác QA đầu-cuối có LLM. Mọi dòng là trung vị của 5 lần chạy. Peak RSS không cùng cách đo: dòng NEP chỉ tính tiến trình server `nepd`, dòng `agentmemory` tính cả tiến trình harness Bun, gồm runtime và dữ liệu câu hỏi. Sq8 fast-scan mặc định tắt (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`): QA đo thấy p50 chậm hơn `~11–25%`; benchmark này không thấy chênh lệch độ trễ ổn định. Xem trang benchmark.)*
 
 ## Tự biên dịch từ mã nguồn
 
