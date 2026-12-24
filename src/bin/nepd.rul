@@ -108,6 +108,7 @@ import region tls.str 47
 # --- WAVE4: HOOKS --- regions used by `nepd hook` (existing regions, +0 new)
 import region nep.bt_buf 48
 import region time_iso.src 49
+import region srv.embq 52
 import region time_iso.out 50
 import region time_iso.meta 51
 # --- /WAVE4: HOOKS ---
@@ -239,7 +240,7 @@ data seg 0 {
 
   DEFAULT_DB = "./nep.db"
   LOCALHOST = "localhost"
-  TXT_VERSION = "nepd 0.2.1\n"
+  TXT_VERSION = "nepd 0.2.2\n"
   TXT_USAGE = "Usage:\n  nepd init [--db <path>]\n  nepd connect <claude-code|codex|cursor|agy|openmausbot|--all> [--dry-run] [--db <path>] [--server <url>]\n  nepd status [--db <path>] [--server <url>]\n  nepd doctor [--db <path>] [--server <url>]\n  nepd recall <entity_id|*> <query> [--limit N] [--db <path>] [--json]\n  nepd recall --all-entities <query> [--limit N] [--db <path>] [--json]\n      --limit: 1..100, default 8; at most 30 hits (the CLI searches full text only)\n  nepd save <entity_id> <text> [--tier core|preference|episodic|working] [--session <id>] [--db <path>]\n  nepd export [--db <path>] [--out <file>]\n  nepd import <file> [--db <path>] [--format nep|agentmemory] [--entity <id>] [--dry-run] [--pii-allow-ids <file>]\n  nepd serve [options]\n  nepd mcp [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd hook <session-start|pre-invocation|pre-compact|on-stop> [--db <path>] [--data-dir <dir>] [--entity <id>] [--server <url>] [--format <agy|claude|codex>]\n  nepd --help\n  nepd --version\n\nMCP: `nepd mcp` accepts the serve options below (--listen is ignored) and speaks line-delimited\nJSON-RPC 2.0 on stdin/stdout (diagnostics on stderr); the same tools are served over HTTP at POST /mcp.\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db for serve; $NEP_DB or ~/.local/share/nep/memory.db for mcp)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --canonical-dir <dir>       Canonical Markdown directory for MCP memory_sync_canonical (env: NEP_CANONICAL_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --sq8-fast-scan-threshold <n>  Sq8 fast-scan batch threshold, opt-in; 0 forces scalar (default: 0, env: NEP_SQ8_FAST_SCAN_THRESHOLD)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n  --recall-embed-deadline-ms <ms>  Per-request recall query-embedding deadline; slower recalls fall back to FTS5 (default: 800)\n  --breaker-cooldown-ms <ms>  Embedder circuit-breaker open time before a half-open retry (default: 30000)\n  --qdrant-url <url>          Optional Qdrant REST base URL (env: NEP_QDRANT_URL, key: NEP_QDRANT_API_KEY)\n  --qdrant-collection <name>  Qdrant collection name (env: NEP_QDRANT_COLLECTION)\n  --qdrant-timeout-ms <ms>    Qdrant request timeout (default: 2000)\n"
   ERR_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
   ERR_LISTEN = "nepd: invalid --listen address (expected <ipv4|localhost>:<port>)\n"
@@ -264,7 +265,7 @@ proof auto rule=region_decl target=0 lo=0 hi=CLI_ARG_CAP witness=u8:plain
 proof auto rule=region_decl target=1 lo=0 hi=512 witness=i64:plain
 proof auto rule=region_decl target=2 lo=0 hi=64 witness=u8:plain
 proof auto rule=region_decl target=3 lo=0 hi=33554432 witness=u8:plain
-proof auto rule=region_decl target=4 lo=0 hi=512 witness=i64:plain
+proof auto rule=region_decl target=4 lo=0 hi=520 witness=i64:plain
 proof auto rule=region_decl target=5 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
 proof auto rule=region_decl target=7 lo=0 hi=64 witness=i64:plain
@@ -311,6 +312,7 @@ proof auto rule=region_decl target=47 lo=0 hi=8192 witness=u8:plain
 # --- WAVE4: HOOKS ---
 proof auto rule=region_decl target=48 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=49 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=52 lo=0 hi=1572864 witness=u8:plain
 proof auto rule=region_decl target=50 lo=0 hi=64 witness=u8:plain
 proof auto rule=region_decl target=51 lo=0 hi=16 witness=i64:plain
 # --- /WAVE4: HOOKS ---
@@ -369,7 +371,7 @@ proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
 func_region_effect func=0 slots=12..=25 pre=owned post=owned
 func_region_effect func=1 slots=12..=16 pre=owned post=owned
 func_region_effect func=2 slot=13 pre=owned post=owned
-func_region_effect func=3 slots=1..=47 pre=owned post=owned
+func_region_effect func=3 slots=1..=47,52 pre=owned post=owned
 func_region_effect func=4 slots=26,27 pre=owned post=owned
 func_region_effect func=5 slots=26,27 pre=owned post=owned
 func_region_effect func=6 slot=none pre=owned post=owned
@@ -385,7 +387,7 @@ func_region_effect func=15 slots=35,13 pre=owned post=owned
 func_region_effect func=16 slots=37,38 pre=owned post=owned
 func_region_effect func=17 slots=34,37,38 pre=owned post=owned
 func_region_effect func=18 slot=none pre=owned post=owned
-func_region_effect func=35 slots=1..=47 pre=owned post=owned
+func_region_effect func=35 slots=1..=47,52 pre=owned post=owned
 # --- WAVE4: HOOKS ---
 func_region_effect func=36 slots=5..=25,34,39..=51 pre=owned post=owned
 # --- /WAVE4: HOOKS ---
@@ -413,7 +415,7 @@ func_region_effect func=33 slot=34 pre=owned post=owned
 func_region_effect func=34 slot=0 pre=owned post=owned
 func_region_effect func=40 slots=0,34 pre=owned post=owned
 func_region_effect func=41 slot=0 pre=owned post=owned
-func_region_effect func=nep::main slots=0..=51 pre=owned post=owned
+func_region_effect func=nep::main slots=0..=52 pre=owned post=owned
 
 # Func 19: write_seg(fd, seg_off, seg_len) -> 0
 Func 19
