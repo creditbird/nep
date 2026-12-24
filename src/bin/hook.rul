@@ -213,6 +213,7 @@ data seg 0 {
   FB_SUF_ERR = ", falling back to local DB\n"
   FB_SUF_JSON = ", falling back to local DB\"}\n"
   ERR_ENT_PII = "nepd hook: entity id looks like an API key or card number; memory skipped\n"
+  ERR_ENT_STAR = "nepd hook: entity_id \"*\" is recall-only; nothing was saved\n"
   S_LOCALHOST = "http://localhost"
   S_LOOPBACK = "127.0.0.1"
 }
@@ -1746,6 +1747,20 @@ local %raw_len = 14
 local %sent = 15
 %srv_len = RegionLoad i64x1 6 12
 %quiet = RegionLoad i64x1 6 14
+$f41_w1 = CmpEq %ent_len 1
+If $f41_w1
+  $f41_w2 = RegionLoad u8x1 4 OFF_ENT
+  $f41_w3 = Cast $f41_w2
+  $f41_w4 = CmpEq $f41_w3 42
+  If $f41_w4
+    Call 15(2, ERR_ENT_STAR.off, ERR_ENT_STAR.len)
+    $f41_wq = CmpEq %quiet 0
+    If $f41_wq
+      Call 47(3)
+    End
+    Return 0
+  End
+End
 $f41_safe = Call 34(%tp_len)
 $f41_unsafe = CmpEq $f41_safe 0
 If $f41_unsafe
@@ -2820,6 +2835,17 @@ local %pk = 8
 local %sent = 9
 
 %srv_len = RegionLoad i64x1 6 12
+$f53_w1 = CmpEq %ent_len 1
+If $f53_w1
+  $f53_w2 = RegionLoad u8x1 4 OFF_ENT
+  $f53_w3 = Cast $f53_w2
+  $f53_w4 = CmpEq $f53_w3 42
+  If $f53_w4
+    Call 15(2, ERR_ENT_STAR.off, ERR_ENT_STAR.len)
+    Call 47(3)
+    Return 0
+  End
+End
 # PII-scan the FULL message before the TEXT_MAX cut (with or without --server)
 $f53_sec = Call 54(%tl)
 $f53_ispii = CmpGt $f53_sec 0

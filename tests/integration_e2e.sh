@@ -467,7 +467,7 @@ for h in r0["hits"]:
 # Canonical SOP hit must appear
 assert len(r0["canonical_hits"]) >= 1, r0["canonical_hits"]
 assert "<canonical_policies>" in r0["xml_context"], r0["xml_context"]
-assert "[current | core | as of 2026-10-25]" in r0["xml_context"], r0["xml_context"]
+assert "[current | core | as of 2026-10-25 | entity cust_vn_01]" in r0["xml_context"], r0["xml_context"]
 print("    PASS: Route 0 (DEFAULT_HYBRID), RRF fusion, ortho/zero-norm cutoff, canonical SOP hits")
 
 # 5. Backfill check: FTS5 hit outside Top-30 vector must still get true cosine_sim backfilled
@@ -497,7 +497,7 @@ assert r2["route_mode"] == 2, f"expected route_mode 2, got {r2['route_mode']}"
 sup_hits = [h for h in r2["hits"] if h["is_superseded"]]
 assert len(sup_hits) >= 1 and "Quận 1" in sup_hits[0]["fact_text"], r2["hits"]
 assert sup_hits[0]["valid_until"] == "2026-10-25", sup_hits[0]
-assert "[superseded | 2026-01-10 -&gt; 2026-10-25]" in r2["xml_context"], r2["xml_context"]
+assert "[superseded | 2026-01-10 -&gt; 2026-10-25 | entity cust_vn_01]" in r2["xml_context"], r2["xml_context"]
 print("    PASS: Route 2 (TEMPORAL_HISTORY_INTENT) unlocks superseded history with XML labels")
 
 # 7. Deterministic tie-break (asc memory_id on identical scores)
@@ -4506,6 +4506,324 @@ for i, t in enumerate(toml_ok):
 for i, t in enumerate(toml_refuse):
     toml_case(100 + i, t, False)
 print("    PASS: #15 TOML spellings deduped or refused without writing")
+PYEOF
+
+echo "==> [NEP#28] Cross-entity recall (entity_id \"*\"): HTTP, MCP, CLI, hybrid, tenant isolation, recall-only guard"
+python3 - "${NEPD_BIN}" "${TMP_DIR}" <<'PYEOF'
+import http.client, http.server, json, os, socket, sqlite3, subprocess, sys, threading, time
+
+nepd, tmp = sys.argv[1], sys.argv[2]
+work = os.path.join(tmp, "star")
+os.makedirs(work)
+env = dict(os.environ)
+for k in list(env):
+    if k.startswith("NEP_"):
+        del env[k]
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+# mock embedder: "parcel"/"courier" share a direction, so the courier fact is a pure vector hit
+class Emb(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        t = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        t = (t.get("input") or t.get("prompt") or "").lower()
+        v = [1.0, 0.0, 0.0, 0.0] if ("parcel" in t or "courier" in t) else [0.0, 0.0, 0.0, 1.0]
+        b = json.dumps({"embeddings": [v]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+emb = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Emb)
+threading.Thread(target=emb.serve_forever, daemon=True).start()
+
+def req(port, method, path, body=None, tenant=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    h = {"Content-Type": "application/json"}
+    if tenant:
+        h["X-Tenant-Id"] = tenant
+    c.request(method, path, None if body is None else json.dumps(body).encode(), h)
+    r = c.getresponse(); raw = r.read().decode(); c.close()
+    return r.status, raw
+
+def serve(args, extra=None):
+    port = free_port()
+    p = subprocess.Popen([nepd, "serve", "--listen", "127.0.0.1:%d" % port] + args,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(env, **(extra or {})))
+    end = time.time() + 5
+    while True:
+        try:
+            if req(port, "GET", "/health")[0] == 200:
+                return p, port
+        except OSError:
+            pass
+        assert time.time() < end and p.poll() is None, "server did not start"
+        time.sleep(0.05)
+
+def stop(p):
+    p.terminate(); p.wait(timeout=10)
+
+def cli(*args, extra=None, stdin=None):
+    return subprocess.run([nepd] + list(args), capture_output=True, text=True, timeout=30,
+                          env=dict(env, **(extra or {})), input=stdin)
+
+def add(port, ent, fact, tenant=None, emb_vec=None, edges=None):
+    f = {"action": "ADD", "fact_text": fact, "tier": "core"}
+    if emb_vec:
+        f["embedding"] = emb_vec
+    if edges:
+        f["edges"] = edges
+    st, raw = req(port, "POST", "/v1/ingest", {"entity_id": ent, "session_id": "s", "facts": [f]}, tenant)
+    assert st == 202, (st, raw)
+    return json.loads(raw)["memory_ids"][0]
+
+def recall(port, ent, query, tenant=None, **kw):
+    st, raw = req(port, "POST", "/v1/recall", dict({"entity_id": ent, "query": query}, **kw), tenant)
+    assert st == 200, (st, raw)
+    return json.loads(raw)
+
+def owners(res):
+    return {h["id"]: h["entity_id"] for h in res["hits"]}
+
+def counts(db):
+    c = sqlite3.connect(db)
+    out = {t: c.execute("SELECT COUNT(*) FROM " + t).fetchone()[0]
+           for t in ("memories", "episodes", "entity_summaries", "memory_edges")}
+    out["star"] = sum(c.execute("SELECT COUNT(*) FROM %s WHERE entity_id='*'" % t).fetchone()[0]
+                      for t in ("memories", "episodes", "entity_summaries", "memory_edges"))
+    c.close()
+    return out
+
+def access(db, mid):
+    c = sqlite3.connect(db)
+    v = c.execute("SELECT access_count FROM memories WHERE id=?", (mid,)).fetchone()[0]
+    c.close()
+    return v
+
+# ---- FTS5-only and hybrid over HTTP ----
+for mode in ("fts", "hybrid", "sq8"):
+    db = os.path.join(work, mode + ".db")
+    args = ["--db", db]
+    if mode == "sq8":
+        args += ["--embed-codec", "sq8", "--sq8-fast-scan-threshold", "1"]
+    if mode != "fts":
+        args += ["--embed-provider", "ollama", "--embed-url", "http://127.0.0.1:%d/api/embed" % emb.server_address[1],
+                 "--recall-embed-deadline-ms", "5000"]
+    p, port = serve(args)
+    try:
+        a = add(port, "alpha", "zebrafish invoice is due on Friday", emb_vec=[0.0, 0.0, 0.0, 1.0],
+                edges=[{"subject": "AlphaCo", "predicate": "OWES", "object": "invoice"}])
+        b = add(port, "beta", "zebrafish shipment left the warehouse", emb_vec=[0.0, 0.0, 0.0, 1.0],
+                edges=[{"subject": "BetaCo", "predicate": "SHIPS", "object": "crate"}])
+        v = add(port, "gamma", "courier picks up at noon", emb_vec=[1.0, 0.0, 0.0, 0.0])
+
+        res = recall(port, "*", "zebrafish")
+        own = owners(res)
+        assert own.get(a) == "alpha" and own.get(b) == "beta", (mode, res)
+        xml = res["xml_context"]
+        assert "| entity alpha" in xml and "| entity beta" in xml, (mode, xml)
+        edges = {h["id"]: json.dumps(h["edges"]) for h in res["hits"]}
+        assert "AlphaCo" in edges[a] and "BetaCo" not in edges[a], (mode, edges)
+        assert "BetaCo" in edges[b] and "AlphaCo" not in edges[b], (mode, edges)
+
+        # a plain entity id stays absolutely isolated
+        one = recall(port, "alpha", "zebrafish")
+        assert set(owners(one).values()) == {"alpha"} and b not in owners(one), (mode, one)
+        assert "BetaCo" not in json.dumps(one) and "warehouse" not in json.dumps(one), (mode, one)
+
+        if mode != "fts":
+            res = recall(port, "*", "where is my parcel")
+            assert owners(res).get(v) == "gamma", ("vector-only hit across entities", res)
+            assert v not in owners(recall(port, "alpha", "where is my parcel")), "vector isolation"
+
+        # history intent unlocks superseded facts of every entity, still labelled with their owner
+        st, raw = req(port, "POST", "/v1/ingest", {"entity_id": "beta", "session_id": "s", "facts": [
+            {"action": "SUPERSEDE", "superseded_memory_id": b, "fact_text": "zebrafish shipment arrived", "tier": "core",
+             "embedding": [0.0, 0.0, 0.0, 1.0]}]})
+        assert st == 202, (st, raw)
+        newb = json.loads(raw)["memory_ids"][0]
+        assert b not in owners(recall(port, "*", "zebrafish shipment")), "superseded fact must stay hidden"
+        hist = recall(port, "*", "truoc day zebrafish shipment")
+        assert hist["route_mode"] == 2 and owners(hist).get(b) == "beta", (mode, hist)
+        b = newb
+
+        # longest entity id and XML metacharacters survive the round trip
+        for odd in ("x&<y>\"z", "e" * 256):
+            m = add(port, odd, "okapi " + mode + str(len(odd)), emb_vec=[0.0, 0.0, 0.0, 1.0])
+            res = recall(port, "*", "okapi " + mode + str(len(odd)), top_k=100)
+            assert owners(res).get(m) == odd, (mode, odd, res)
+        assert "| entity x&amp;&lt;y&gt;" in recall(port, "*", "okapi", top_k=100)["xml_context"], mode
+
+        before = access(db, b)
+        recall(port, "*", "zebrafish shipment")
+        end = time.time() + 5
+        while access(db, b) <= before:
+            assert time.time() < end, "access_count of the real entity row was not bumped"
+            time.sleep(0.05)
+
+        # "*" is recall-only on every write route
+        snap = counts(db)
+        writes = [
+            ("/v1/ingest", {"entity_id": "*", "session_id": "s", "facts": [{"action": "ADD", "fact_text": "nope", "tier": "core"}]}),
+            ("/v1/ingest", {"entity_id": "*", "session_id": "s", "raw_content": "nope"}),
+            ("/v1/feedback", {"entity_id": "*", "memory_ids": [a], "reward": 1}),
+            ("/v1/invalidate", {"entity_id": "*", "memory_id": a}),
+            ("/v1/flush", {"entity_id": "*"}),
+        ]
+        for path, body in writes:
+            st, raw = req(port, "POST", path, body)
+            assert st == 400 and "entity_id_star_is_recall_only" in raw, (mode, path, st, raw)
+        assert counts(db) == snap and snap["star"] == 0, (snap, counts(db))
+    finally:
+        stop(p)
+    print("    PASS: HTTP recall \"*\" (%s): real entity_id per hit, XML labels, own edges, access bump, isolation, writes rejected" % mode)
+
+# ---- Qdrant: "*" has no payload filter, so it must use the local scan ----
+qd_paths = []
+class Qd(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        qd_paths.append((self.command, self.path))
+        b = b'{"result":[],"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    do_PUT = do_POST
+
+qd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Qd)
+threading.Thread(target=qd.serve_forever, daemon=True).start()
+p, port = serve(["--db", os.path.join(work, "qd.db"), "--embed-provider", "ollama",
+                 "--embed-url", "http://127.0.0.1:%d/api/embed" % emb.server_address[1], "--recall-embed-deadline-ms", "5000",
+                 "--qdrant-url", "http://127.0.0.1:%d" % qd.server_address[1], "--qdrant-collection", "star"])
+try:
+    a = add(port, "alpha", "courier at dawn", emb_vec=[1.0, 0.0, 0.0, 0.0])
+    searches = lambda: [x for x in qd_paths if x[0] == "POST"]
+    assert owners(recall(port, "*", "parcel")).get(a) == "alpha"
+    assert not searches(), qd_paths
+    recall(port, "alpha", "parcel")
+    assert searches(), "single-entity recall still uses Qdrant"
+finally:
+    stop(p)
+    qd.shutdown()
+print("    PASS: recall \"*\" skips the Qdrant search and uses the local scan")
+
+# ---- tenant boundary ----
+data_dir = os.path.join(work, "tenants")
+os.makedirs(data_dir)
+p, port = serve(["--data-dir", data_dir])
+try:
+    add(port, "alpha", "quasar secret of tenant one", tenant="t1")
+    add(port, "beta", "quasar secret of tenant two", tenant="t2")
+    for tenant, mine, other, ent in (("t1", "tenant one", "tenant two", "alpha"), ("t2", "tenant two", "tenant one", "beta")):
+        res = recall(port, "*", "quasar", tenant=tenant)
+        assert set(owners(res).values()) == {ent} and mine in json.dumps(res) and other not in json.dumps(res), (tenant, res)
+finally:
+    stop(p)
+print("    PASS: recall \"*\" never crosses the tenant boundary")
+
+# ---- MCP (stdio and POST /mcp), including NEP_DEFAULT_ENTITY="*" ----
+def mcp_call(n, name, args):
+    return {"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": name, "arguments": args}}
+
+db = os.path.join(work, "mcp.db")
+assert cli("save", "alpha", "narwhal budget approved", "--db", db).returncode == 0
+assert cli("save", "beta", "narwhal contract signed", "--db", db).returncode == 0
+snap = counts(db)
+
+def check_mcp(send, label):
+    r = send(mcp_call(1, "memory_recall", {"entity_id": "*", "query": "narwhal"}))
+    text = json.dumps(r)
+    assert not r["result"].get("isError") and "alpha" in text and "beta" in text, (label, r)
+    for n, (name, args) in enumerate((("memory_save", {"entity_id": "*", "content": "nope"}),
+                                      ("memory_record_feedback", {"entity_id": "*", "memory_ids": [1], "reward": 1}),
+                                      ("memory_invalidate_fact", {"entity_id": "*", "memory_id": 1}),
+                                      ("memory_flush", {"entity_id": "*"})), 2):
+        r = send(mcp_call(n, name, args))
+        assert "entity_id_star_is_recall_only" in json.dumps(r), (label, name, r)
+
+def stdio(extra, fn):
+    p = subprocess.Popen([nepd, "mcp", "--db", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, env=dict(env, **extra))
+    def send(obj):
+        p.stdin.write(json.dumps(obj).encode() + b"\n"); p.stdin.flush()
+        return json.loads(p.stdout.readline())
+    try:
+        fn(send)
+    finally:
+        p.stdin.close(); p.wait(timeout=10)
+
+stdio({}, lambda send: check_mcp(send, "stdio"))
+
+def defaults(send):
+    r = send(mcp_call(1, "memory_recall", {"query": "narwhal"}))
+    assert not r["result"].get("isError") and "alpha" in json.dumps(r) and "beta" in json.dumps(r), r
+    r = send(mcp_call(2, "memory_save", {"content": "nope"}))
+    assert "entity_id_star_is_recall_only" in json.dumps(r), r
+stdio({"NEP_DEFAULT_ENTITY": "*"}, defaults)
+
+p, port = serve(["--db", db])
+try:
+    def send(obj):
+        st, raw = req(port, "POST", "/mcp", obj)
+        assert st == 200, (st, raw)
+        return json.loads(raw)
+    check_mcp(send, "http")
+finally:
+    stop(p)
+assert counts(db) == snap and snap["star"] == 0, (snap, counts(db))
+print("    PASS: MCP stdio + POST /mcp recall \"*\", NEP_DEFAULT_ENTITY=\"*\" (recall works, writes rejected)")
+
+# ---- CLI ----
+for args in (("recall", "*", "narwhal"), ("recall", "--all-entities", "narwhal"), ("recall", "narwhal", "--all-entities")):
+    r = cli(*args, "--db", db, "--json")
+    assert r.returncode == 0, (args, r.stderr)
+    assert sorted(h["entity_id"] for h in json.loads(r.stdout)["hits"]) == ["alpha", "beta"], (args, r.stdout)
+r = cli("recall", "*", "narwhal", "--db", db)
+assert r.returncode == 0 and " alpha) " in r.stdout and " beta) " in r.stdout, r.stdout
+r = cli("recall", "alpha", "narwhal", "--db", db)
+assert r.returncode == 0 and "alpha)" not in r.stdout and "contract" not in r.stdout, r.stdout
+assert cli("recall", "--all-entities", "alpha", "narwhal", "--db", db).returncode == 2
+r = cli("save", "*", "nope", "--db", db)
+assert r.returncode == 2 and "recall-only" in r.stderr, (r.returncode, r.stderr)
+
+imp = os.path.join(work, "imp.db")
+src = os.path.join(work, "star.jsonl")
+r = cli("export", "--db", db)
+assert r.returncode == 0, r.stderr
+lines = r.stdout.splitlines()
+assert any('"alpha"' in ln for ln in lines), lines
+with open(src, "w") as f:
+    f.write("\n".join(ln.replace('"alpha"', '"*"').replace('"beta"', '"*"') for ln in lines) + "\n")
+cli("init", "--db", imp)
+r = cli("import", src, "--db", imp)
+after = counts(imp)
+assert after["star"] == 0 and after["memories"] == 0, (r.returncode, r.stdout, r.stderr, after)
+assert r.returncode != 0 or '"skipped"' in r.stdout or "skip" in (r.stdout + r.stderr).lower(), (r.stdout, r.stderr)
+print("    import of entity \"*\": rc=%d %s %s" % (r.returncode, r.stdout.strip()[:200], r.stderr.strip()[:200]))
+
+# hook writes are refused without failing the host
+tr = os.path.join(work, "tr")
+os.makedirs(tr)
+with open(os.path.join(tr, "t.jsonl"), "w") as f:
+    f.write(json.dumps({"role": "user", "content": "nope question"}) + "\n")
+    f.write(json.dumps({"role": "assistant", "content": "nope answer"}) + "\n")
+payload = json.dumps({"transcriptPath": os.path.join(tr, "t.jsonl"), "terminationReason": "NO_TOOL_CALL", "conversationId": "c1"})
+hdb = os.path.join(work, "hook.db")
+for mode in ("on-stop", "pre-compact"):
+    r = cli("hook", mode, "--db", hdb, "--data-dir", tr, "--entity", "*", stdin=payload)
+    assert r.returncode == 0, (mode, r.returncode, r.stderr)
+    assert "recall-only" in r.stderr, (mode, r.stdout, r.stderr)
+assert not os.path.exists(hdb) or counts(hdb)["star"] == 0, counts(hdb)
+emb.shutdown()
+print("    PASS: CLI recall \"*\" / --all-entities, save, import and hook writes refuse \"*\"")
 PYEOF
 
 echo "==> [11/11] All NEP Waves 1–5B E2E integration, concurrency stress, security, TLS, multi-tenant LRU, MCP server (8 tools), CLI (8 subcommands), install.sh, and benchmark checks PASSED!"

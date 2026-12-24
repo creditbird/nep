@@ -12,6 +12,7 @@ NEP stores bi-temporal long-term memory per entity in a local SQLite WAL databas
 - Use one stable `entity_id` per workspace, project, or customer: lowercase ASCII letters, digits, `.`, `_`, `-` (1..256 chars; never `/`, `..`, or control characters). Examples: `my-webapp`, `acme_support`, `cust_vn_01`.
 - **Optional `entity_id` in MCP tools**: omitting `entity_id` automatically resolves to `NEP_DEFAULT_ENTITY`, then the sanitized workspace directory basename, then `"default"`.
 - Use `memory_list_entities` when unsure which entities already exist in the store.
+- **Search across entities**: when you do not know which entity holds a fact, call `memory_recall` with `entity_id: "*"`. It searches every entity of the current tenant, and each hit carries its real `entity_id` (use that id for feedback or invalidation). `"*"` is recall-only: saving, feedback, invalidation and flushing reject it.
 
 ## 5-Step Memory Workflow
 

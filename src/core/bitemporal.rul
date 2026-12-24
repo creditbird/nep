@@ -123,7 +123,7 @@ data seg 0 {
   Q_SEL_FB = "SELECT feedback_weight FROM memories WHERE id=?1 AND entity_id=?2"
   Q_UPD_FB = "UPDATE memories SET feedback_weight=?1 WHERE id=?2 AND entity_id=?3"
   Q_INV_MEM = "UPDATE memories SET valid_until=?1 WHERE id=?2 AND entity_id=?3 AND valid_until IS NULL"
-  Q_BUMP_ACCESS = "UPDATE memories SET access_count=access_count+1,last_accessed_at=?1 WHERE id=?2 AND entity_id=?3"
+  Q_BUMP_ACCESS = "UPDATE memories SET access_count=access_count+1,last_accessed_at=?1 WHERE id=?2 AND (entity_id=?3 OR ?3='*')"
   Q_CHECK_WINDOW = "SELECT CASE WHEN unixepoch(valid_from) IS NOT NULL AND unixepoch(?1) < unixepoch(valid_from) THEN -1 ELSE 1 END FROM memories WHERE id=?2 AND entity_id=?3 AND valid_until IS NULL"
   Q_UPD_EMB = "UPDATE memories SET embedding=?1, embedding_model=?2 WHERE id=?3 AND entity_id=?4"
   ISO_MIDNIGHT_SUFFIX = "T00:00:00Z"

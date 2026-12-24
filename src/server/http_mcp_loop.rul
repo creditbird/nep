@@ -1894,6 +1894,16 @@ If $f47_elb
   Call http_wire::write_error(400, 2)
   Return 0
 End
+$f47_w1 = CmpEq %elen 1
+If $f47_w1
+  $f47_w2 = RegionLoad u8x1 10 0
+  $f47_w3 = Cast $f47_w2
+  $f47_w4 = CmpEq $f47_w3 42
+  If $f47_w4
+    Call http_wire::write_error(400, 22)
+    Return 0
+  End
+End
 # Save entity_id in slot tail srv.conn_rx[cbase + TAIL_OFF ..] for 202 response & auto-embed
 %i = 0
 Block
@@ -3059,6 +3069,16 @@ If $f48_elb
   Call http_wire::write_error(400, 2)
   Return 0
 End
+$f48_w1 = CmpEq %elen 1
+If $f48_w1
+  $f48_w2 = RegionLoad u8x1 10 0
+  $f48_w3 = Cast $f48_w2
+  $f48_w4 = CmpEq $f48_w3 42
+  If $f48_w4
+    Call http_wire::write_error(400, 22)
+    Return 0
+  End
+End
 %i = 0
 Block
   Loop
@@ -3536,6 +3556,16 @@ $f49_elb = MaskOr $f49_el0 $f49_el1
 If $f49_elb
   Call http_wire::write_error(400, 2)
   Return 0
+End
+$f49_w1 = CmpEq %elen 1
+If $f49_w1
+  $f49_w2 = RegionLoad u8x1 10 0
+  $f49_w3 = Cast $f49_w2
+  $f49_w4 = CmpEq $f49_w3 42
+  If $f49_w4
+    Call http_wire::write_error(400, 22)
+    Return 0
+  End
 End
 %i = 0
 Block
@@ -4524,6 +4554,16 @@ If $f68_isj
       If $f68_elb
         Call http_wire::write_error(400, 2)
         Return 0
+      End
+      $f68_w1 = CmpEq %olen 1
+      If $f68_w1
+        $f68_w2 = RegionLoad u8x1 10 0
+        $f68_w3 = Cast $f68_w2
+        $f68_w4 = CmpEq $f68_w3 42
+        If $f68_w4
+          Call http_wire::write_error(400, 22)
+          Return 0
+        End
       End
       Call 62(92, %olen)
       %i = 0
