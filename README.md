@@ -223,10 +223,10 @@ Pure session-level retrieval evaluated locally on [LongMemEval-S](benchmarks/LON
 | `nep-hybrid-sq8` (scalar, default) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | `90.6%` | `113.3 MB` |
 | `nep-hybrid-sq8-fast-scan` (fast-scan forced) | **`97.2%`** | **`98.7%`** | **`99.6%`** | **`90.2%`** | **`90.7%`** | `112.7 MB` |
 | `nep-hybrid-f32-first-chunk` (512-char fair baseline) | `96.6%` | `97.9%` | **`99.6%`** | `88.5%` | `89.7%` | `117.9 MB` |
-| `agentmemory-bm25` (`v0.9.16`, in-process) | `88.3%` | `95.1%` | `98.5%` | `74.1%` | `72.5%` | `277.4 MB` |
-| `agentmemory-hybrid` (`v0.9.16`, in-process) | `95.3%` | `98.5%` | `99.4%` | `88.1%` | `88.2%` | `347.9 MB` |
+| `agentmemory-bm25` (`v0.9.16`, in-process) | `88.3%` | `95.1%` | `98.5%` | `74.1%` | `72.5%` | `244.6 MB` |
+| `agentmemory-hybrid` (`v0.9.16`, in-process) | `95.3%` | `98.5%` | `99.4%` | `88.1%` | `88.2%` | `290.6 MB` |
 
-See [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md) for full methodology, per-question-type breakdown, PII guardrail accounting (`1.24%` chunks rejected), latency/DB telemetry, and reproduction steps. *(Measures retrieval recall only, not end-to-end LLM QA accuracy. NEP rows are the median of 5 runs. Sq8 fast-scan is off by default (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`): QA measured it `~11–25%` slower at p50; this benchmark shows no reliable latency difference. See the benchmark page.)*
+See [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md) for full methodology, per-question-type breakdown, PII guardrail accounting (`1.24%` chunks rejected), latency/DB telemetry, and reproduction steps. *(Measures retrieval recall only, not end-to-end LLM QA accuracy. All rows are the median of 5 runs. Peak RSS is not like-for-like: NEP rows count only the `nepd` server process, `agentmemory` rows count the whole Bun harness process, including the runtime and question data. Sq8 fast-scan is off by default (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`): QA measured it `~11–25%` slower at p50; this benchmark shows no reliable latency difference. See the benchmark page.)*
 
 ## Build from Source
 
