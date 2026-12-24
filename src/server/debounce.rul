@@ -2299,6 +2299,16 @@ Block
                 End
               End
             End
+            # entity "*" (cross-entity recall) has no single Qdrant payload filter: use the local scan
+            $f45_st1 = CmpEq %el 1
+            If $f45_st1
+              $f45_st2 = RegionLoad u8x1 4 OFF_QD_REQ
+              $f45_st3 = Cast $f45_st2
+              $f45_st4 = CmpEq $f45_st3 42
+              If $f45_st4
+                %el = 0
+              End
+            End
             # --- WAVE4: circuit breaker: while open, skip the embedder entirely (instant FTS5 degrade) ---
             $f45_t0 = SysClockGettime CLOCK_MONOTONIC
             %now = Div $f45_t0 1000000

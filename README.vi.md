@@ -147,6 +147,8 @@ Mặc định hook in JSON kiểu Antigravity (`agy`). Claude Code cần `--form
 | `POST /mcp` | Cổng MCP Streamable HTTP (dùng chung 5 công cụ với `nepd mcp`). |
 | `nepd sync-canonical --dir <path> --db <path>` | Đồng bộ một chiều file Markdown quy định/bảng giá vào Tầng 1 chỉ-đọc theo SHA-256. |
 
+**Tìm xuyên entity**: truyền `entity_id` `"*"` cho `POST /v1/recall`, MCP `memory_recall` hoặc `nepd recall` (hoặc `--all-entities`) để tìm trong mọi entity của tenant hiện tại. Mỗi kết quả mang `entity_id` thật (trong JSON và nhãn XML), cạnh đồ thị lấy theo đúng entity đó, không bao giờ vượt ranh giới tenant. `"*"` chỉ dùng để tìm; các thao tác ghi từ chối với lỗi `entity_id_star_is_recall_only`. Số đo độ trễ: [`benchmarks/RECALL_ALL_ENTITIES.md`](benchmarks/RECALL_ALL_ENTITIES.md).
+
 Chạy `nepd --help` để xem toàn bộ cờ dòng lệnh và biến môi trường.
 
 <details>
