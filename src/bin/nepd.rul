@@ -108,6 +108,7 @@ import region tls.str 47
 # --- WAVE4: HOOKS --- regions used by `nepd hook` (existing regions, +0 new)
 import region nep.bt_buf 48
 import region time_iso.src 49
+import region srv.embq 52
 import region time_iso.out 50
 import region time_iso.meta 51
 # --- /WAVE4: HOOKS ---
@@ -264,7 +265,7 @@ proof auto rule=region_decl target=0 lo=0 hi=CLI_ARG_CAP witness=u8:plain
 proof auto rule=region_decl target=1 lo=0 hi=512 witness=i64:plain
 proof auto rule=region_decl target=2 lo=0 hi=64 witness=u8:plain
 proof auto rule=region_decl target=3 lo=0 hi=33554432 witness=u8:plain
-proof auto rule=region_decl target=4 lo=0 hi=512 witness=i64:plain
+proof auto rule=region_decl target=4 lo=0 hi=520 witness=i64:plain
 proof auto rule=region_decl target=5 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
 proof auto rule=region_decl target=7 lo=0 hi=64 witness=i64:plain
@@ -311,6 +312,7 @@ proof auto rule=region_decl target=47 lo=0 hi=8192 witness=u8:plain
 # --- WAVE4: HOOKS ---
 proof auto rule=region_decl target=48 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=49 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=52 lo=0 hi=1572864 witness=u8:plain
 proof auto rule=region_decl target=50 lo=0 hi=64 witness=u8:plain
 proof auto rule=region_decl target=51 lo=0 hi=16 witness=i64:plain
 # --- /WAVE4: HOOKS ---
@@ -369,7 +371,7 @@ proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
 func_region_effect func=0 slots=12..=25 pre=owned post=owned
 func_region_effect func=1 slots=12..=16 pre=owned post=owned
 func_region_effect func=2 slot=13 pre=owned post=owned
-func_region_effect func=3 slots=1..=47 pre=owned post=owned
+func_region_effect func=3 slots=1..=47,52 pre=owned post=owned
 func_region_effect func=4 slots=26,27 pre=owned post=owned
 func_region_effect func=5 slots=26,27 pre=owned post=owned
 func_region_effect func=6 slot=none pre=owned post=owned
@@ -385,7 +387,7 @@ func_region_effect func=15 slots=35,13 pre=owned post=owned
 func_region_effect func=16 slots=37,38 pre=owned post=owned
 func_region_effect func=17 slots=34,37,38 pre=owned post=owned
 func_region_effect func=18 slot=none pre=owned post=owned
-func_region_effect func=35 slots=1..=47 pre=owned post=owned
+func_region_effect func=35 slots=1..=47,52 pre=owned post=owned
 # --- WAVE4: HOOKS ---
 func_region_effect func=36 slots=5..=25,34,39..=51 pre=owned post=owned
 # --- /WAVE4: HOOKS ---
@@ -413,7 +415,7 @@ func_region_effect func=33 slot=34 pre=owned post=owned
 func_region_effect func=34 slot=0 pre=owned post=owned
 func_region_effect func=40 slots=0,34 pre=owned post=owned
 func_region_effect func=41 slot=0 pre=owned post=owned
-func_region_effect func=nep::main slots=0..=51 pre=owned post=owned
+func_region_effect func=nep::main slots=0..=52 pre=owned post=owned
 
 # Func 19: write_seg(fd, seg_off, seg_len) -> 0
 Func 19

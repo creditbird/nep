@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Saves made faster than the embedder keeps up are no longer left without an embedding: pending embeddings now wait in an in-memory queue (up to 16384; anything beyond is logged), `nepd mcp` finishes them before exiting, and failed embeddings are logged. The queue is not persisted: stopping `nepd serve` still drops embeddings that are waiting, and those memories stay searchable by text only (#50, #64).
+
 ## [0.2.2] - 2026-12-24
 
 ### Added
