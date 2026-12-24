@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The PII guard also rejects a backticked `bearer` token wrapped in brackets, quotes or emphasis marks (#60). A git SHA or UUID written that way right after `bearer` is now rejected too, as the plain backticked form already was.
+
 ## [0.2.2] - 2026-12-24
 
 ### Added
