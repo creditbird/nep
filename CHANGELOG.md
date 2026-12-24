@@ -7,11 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- `nepd hook --format claude|codex` selects the Claude Code or Codex output format (default `agy`, also `NEP_HOOK_FORMAT`).
+## [0.2.0] - 2026-12-24
 
-### Changed
-- Sq8 fast-scan is off by default (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`); it stays available as an opt-in.
+### Added
+- Closed-loop `nepd hook on-stop`: forwards new turns to a running server (`--server` / `NEP_SERVER_URL`) or stores a working-tier memory locally (#11).
+- `nepd hook --format claude|codex` selects the Claude Code or Codex output format (default `agy`, also `NEP_HOOK_FORMAT`) (#11).
+- Optional batched `Sq8` fast-scan with exact rerank on recall (`--sq8-fast-scan-threshold` / `NEP_SQ8_FAST_SCAN_THRESHOLD`); off by default (`0`) (#11).
+- CLI subcommands `init`, `connect`, `status`, `doctor`, `recall`, `save`, `export` and `import`, including migration from `agentmemory` JSON exports (#12).
+- MCP tools `memory_list_entities`, `memory_sync_canonical` and `memory_flush` (8 tools in total); `entity_id` is now optional (#12).
+- Multi-agent skill and config templates in `plugins/nep/`, and a checksum-verifying installer, `scripts/install.sh` (#12).
+- Reproducible LongMemEval-S retrieval benchmark; methodology and results are in [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md) (#13).
+
+### Removed
+- No Windows executable is published: the `x86_64-windows` build imports symbols that `ucrtbase.dll` does not provide, so Windows is not supported yet ([#21](https://github.com/creditbird/nep/issues/21)).
+- No macOS executable is published: the `aarch64-macos` build imports Linux-only symbols that `libSystem` does not provide, so macOS is not supported yet ([#25](https://github.com/creditbird/nep/issues/25)). This release ships binaries for Linux `x86_64` and `aarch64`.
 
 ### Fixed
 - `nepd connect claude-code` writes `--format claude` in its hook commands and upgrades older NEP hooks in place, keeping user-added arguments.
@@ -37,5 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Async Extraction & Multi-Tenancy**: Sliding-window debounce queue (`30 s` / `6` messages / `session_end`), 1-call structured LLM extractor (OpenAI-compatible & Gemini), HTTP/TLS embedding client (Ollama / OpenAI / Gemini) with SSRF guards, secret zeroization, circuit breaker & offline FTS5 fallback, and multi-tenant LRU SQLite WAL pool (`--data-dir`, `X-Tenant-Id`).
 - **MCP Server, CLI Hooks, Qdrant & C-ABI**: Dual-transport MCP server (`nepd mcp` over `stdio` and `POST /mcp` Streamable HTTP, 5 tools), CLI lifecycle hooks (`nepd hook session-start|pre-invocation|on-stop`) with ready-made plugin in `plugins/nep/`, optional Qdrant REST adapter, `RLFX v1` C-ABI shared library (`libnep_core.so` + `nep_core.h`, `83/83` boundary checks), and 4-target AOT release binaries (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`).
 
-[Unreleased]: https://github.com/creditbird/nep/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/creditbird/nep/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/creditbird/nep/releases/tag/v0.1.0

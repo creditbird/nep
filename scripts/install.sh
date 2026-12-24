@@ -22,8 +22,8 @@ detect_asset() {
   case "${os}/${arch}" in
     Linux/x86_64 | Linux/amd64) echo "nepd-x86_64" ;;
     Linux/aarch64 | Linux/arm64) echo "nepd-aarch64" ;;
-    Darwin/arm64) echo "nepd-aarch64-macos" ;;
-    *) fail "unsupported platform: ${os}/${arch} (on Windows, download nepd-x86_64-windows.exe from the releases page)" ;;
+    Darwin/*) fail "macOS is not supported yet: https://github.com/creditbird/nep/issues/25" ;;
+    *) fail "unsupported platform: ${os}/${arch} (Windows is not supported yet: https://github.com/creditbird/nep/issues/21)" ;;
   esac
 }
 

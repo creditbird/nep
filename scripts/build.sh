@@ -31,6 +31,9 @@ SHARED_MODULES=(
 )
 
 # <rul --target value>:<expected `file` signature>
+# The aarch64-macos and x86_64-windows entries only catch compile errors and check the
+# binary format. They do not validate imports: neither executable is supported or shipped
+# (https://github.com/creditbird/nep/issues/25, https://github.com/creditbird/nep/issues/21).
 CROSS_TARGETS=(
   "x86_64:ELF 64-bit LSB.*x86-64"
   "aarch64:ELF 64-bit LSB.*ARM aarch64"
@@ -319,7 +322,7 @@ Commands:
   check      Run static O(N) verification on all core, server, binary, and test modules
   test-core  Link and run core differential tests (Tier 0 == Native AOT)
   build      Link build/nepd.rl, enforce static region budget (<= 60 / 64), and AOT-compile build/nepd
-  cross      AOT-compile nepd for x86_64, aarch64, aarch64-macos and x86_64-windows; verify binary formats
+  cross      AOT-compile nepd for x86_64, aarch64, aarch64-macos and x86_64-windows; verify binary formats only (macOS #25 and Windows #21 are unsupported)
   shared     Build build/libnep_core.so + build/nep_core.h (RLFX v1 C-ABI) and run tests/cabi harness
   e2e        Run ./tests/integration_e2e.sh
   all        Run check -> test-core -> build -> cross -> shared (default when no command is specified)

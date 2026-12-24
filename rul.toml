@@ -1,7 +1,7 @@
 # NEP — Pure Rul (.rul / .rl, v1.3.1+) Project Manifest
 [project]
 name = "nep"
-version = "0.1.0"
+version = "0.2.0"
 entry = "src/bin/nepd.rul"
 binary_out = "build/nepd.rl"
 native_out = "build/nepd"

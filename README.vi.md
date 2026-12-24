@@ -60,8 +60,8 @@ Tải từ [GitHub Releases](https://github.com/creditbird/nep/releases/latest) 
 | :--- | :--- | :--- |
 | Linux `x86_64` | `nepd-x86_64` | Kiểm thử CI + E2E đầy đủ |
 | Linux `aarch64` | `nepd-aarch64` | Biên dịch chéo ELF64 |
-| macOS Apple Silicon | `nepd-aarch64-macos` | Biên dịch chéo Mach-O 64 |
-| Windows `x86_64` | `nepd-x86_64-windows.exe` | Biên dịch chéo PE32+ |
+| macOS Apple Silicon | — | Chưa hỗ trợ ([#25](https://github.com/creditbird/nep/issues/25)) |
+| Windows `x86_64` | — | Chưa hỗ trợ ([#21](https://github.com/creditbird/nep/issues/21)) |
 | Thư viện C-ABI (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 83/83 bài kiểm tra C-ABI |
 
 Yêu cầu máy có sẵn `libsqlite3` và `libssl`/`libcrypto` (OpenSSL 3).
