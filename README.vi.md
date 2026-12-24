@@ -125,12 +125,17 @@ Hoặc kết nối qua Streamable HTTP tại `http://127.0.0.1:8080/mcp` khi đa
 | :--- | :--- |
 | `memory_get_context_bundle` | Lấy tóm tắt nóng và các ký ức cốt lõi dạng XML đã thoát ký tự. |
 | `memory_recall` | Truy xuất lai (FTS5 + vector + đồ thị 1-hop + phai mờ); hỗ trợ hỏi lịch sử quá khứ. |
-| `memory_save` | Lưu lượt hội thoại hoặc sự thật nguyên tử; tự chặn PII/secret trước khi ghi. |
+| `memory_save` | Lưu lượt hội thoại hoặc sự thật nguyên tử; tự chặn PII/secret trước khi ghi. Cách xử lý `content` tùy cấu hình LLM (xem dưới). |
 | `memory_record_feedback` | Cập nhật điểm tin cậy EMA từ phản hồi đúng/sai. |
 | `memory_invalidate_fact` | Đóng hiệu lực ký ức cũ mà vẫn bảo toàn lịch sử đối chiếu. |
 | `memory_list_entities` | Liệt kê các entity kèm số ký ức còn hiệu lực, phân bố theo tầng và lần cập nhật cuối. |
 | `memory_sync_canonical` | Đồng bộ tăng dần (SHA-256) thư mục Markdown chuẩn đã cấu hình. |
 | `memory_flush` | Xả các phiên đang chờ debounce và trả thống kê trích xuất, lọc PII. |
+
+**Khi lưu `content` không kèm `facts`** (`memory_save`, `POST /mcp`, `POST /v1/ingest`, `nepd hook on-stop --server`):
+
+- **Có cấu hình LLM** (`--llm-provider`): lượt hội thoại được xếp hàng và sự thật được trích xuất bất đồng bộ.
+- **Không có LLM**: văn bản được lưu thành sự thật `episodic` gắn với episode và truy xuất được ngay khi lời gọi trả về. Tới 8192 byte là một sự thật; dài hơn thì tách tại chỗ xuống dòng hoặc khoảng trắng nếu có (không cắt bỏ gì); quá 131072 byte bị từ chối với `413`. Gửi lại nội dung giống hệt không tạo ký ức hoạt động thứ hai.
 
 ### CLI Lifecycle Hooks
 

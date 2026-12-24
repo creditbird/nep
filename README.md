@@ -125,12 +125,17 @@ Or connect over Streamable HTTP at `http://127.0.0.1:8080/mcp` while `nepd serve
 | :--- | :--- |
 | `memory_get_context_bundle` | Returns the entity's hot summary and top active core memories as escaped XML. |
 | `memory_recall` | Runs hybrid recall (FTS5 + vector + 1-hop graph + decay); supports temporal history queries. |
-| `memory_save` | Saves a conversation turn or pre-extracted facts; blocks PII/secrets before storage. |
+| `memory_save` | Saves a conversation turn or pre-extracted facts; blocks PII/secrets before storage. Behavior of `content` depends on the LLM setting (below). |
 | `memory_record_feedback` | Updates EMA `feedback_weight` from positive or negative outcomes. |
 | `memory_invalidate_fact` | Bi-temporally closes an outdated fact without erasing history. |
 | `memory_list_entities` | Lists entities with active memory counts, tier breakdown and last update. |
 | `memory_sync_canonical` | Runs an incremental SHA-256 sync of the configured canonical Markdown directory. |
 | `memory_flush` | Flushes pending debounce sessions and returns extraction and PII-guardrail statistics. |
+
+**Saving `content` without `facts`** (`memory_save`, `POST /mcp`, `POST /v1/ingest`, `nepd hook on-stop --server`):
+
+- **With an LLM configured** (`--llm-provider`), the turn is queued and facts are extracted asynchronously.
+- **Without an LLM**, the text is stored as `episodic` fact(s) linked to its episode and is recallable as soon as the call returns. Up to 8192 bytes is one fact; longer text is split at a line break or space where possible (nothing is cut off); over 131072 bytes is rejected with `413`. Sending identical content again creates no second active memory.
 
 ### Agent Lifecycle Hooks
 

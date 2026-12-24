@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Without an LLM, `content` saved with no `facts` is now stored as `episodic` fact(s), recallable at once, instead of only an episode; text over 8192 bytes is split, identical content is not stored twice (#29).
 - Recall across entities: `entity_id` `"*"` on `POST /v1/recall`, MCP `memory_recall` and `nepd recall` (also `--all-entities`); every hit reports its real `entity_id` (#28).
 
 ### Changed
