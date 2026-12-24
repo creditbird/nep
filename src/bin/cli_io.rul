@@ -395,6 +395,7 @@ proof auto rule=func_sig target=69 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=70 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=71 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=72 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=73 lo=1 hi=i64 witness=i64
 
 # Imported function region effects
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -472,6 +473,7 @@ func_region_effect func=69 slot=0 pre=owned post=owned
 func_region_effect func=70 slot=0 pre=owned post=owned
 func_region_effect func=71 slot=0 pre=owned post=owned
 func_region_effect func=72 slot=0 pre=owned post=owned
+func_region_effect func=73 slot=0 pre=owned post=owned
 
 # Func 33: sext32(v)
 Func 33
@@ -3372,9 +3374,14 @@ Else
                   End
                   $f62_pre = Add OFF_VAL V_CL_PRE.len
                   $f62_clen = Sub %cend $f62_pre
-                  # Preserve everything before "nepd" (including opening '"' and any binary path prefix)
-                  %pos = Call 48(0, %si, 0)
-                  %pos = Call 36($f62_pre, $f62_clen, %pos)
+                  # Preserve everything up to and including "nepd" and its closing quote, if any
+                  $f62_after = Add %si 4
+                  $f62_clq = Call 73($f62_after)
+                  $f62_head = Add $f62_after $f62_clq
+                  %pos = Call 48(0, $f62_head, 0)
+                  $f62_tail = Add $f62_pre 4
+                  $f62_tlen = Sub $f62_clen 4
+                  %pos = Call 36($f62_tail, $f62_tlen, %pos)
                   %pos = Call 67(%sj, %end, %pos)
                   $f62_rest = Sub %flen %end
                   %pos = Call 48(%end, $f62_rest, %pos)
@@ -4159,7 +4166,7 @@ End
 End %val
 
 # Func 71: match_hook_cmd(src_pos, aend, mode_off, mode_len) -> after_mode | -1
-# Matches "nepd" + (1+ spaces) + "hook" + (1+ spaces) + <mode> followed by a valid command boundary.
+# Matches "nepd" + optional closing quote (' or \") + (1+ spaces) + "hook" + (1+ spaces) + <mode> followed by a valid command boundary.
 Func 71
 local %p = 0
 local %aend = 1
@@ -4179,6 +4186,9 @@ If $f71_nm1
   Return -1
 End
 %p = $f71_e1
+# optional closing quote of a quoted path; Func 72 checks that it has a matching opener
+$f71_cq = Call 73(%p)
+%p = Add %p $f71_cq
 # 1+ spaces
 %sp = 0
 Block
@@ -4276,20 +4286,87 @@ End
 End %k
 
 # Func 72: check_cmd_prefix(a_off, si) -> 1 if json.src[..si) is opening '"' + optional spaces +
-# optional safe binary path ending in '/' (e.g. /usr/local/bin/), else 0.
+# optional safe binary path ending in '/' (e.g. /usr/local/bin/), else 0. When "nepd" is followed by a
+# closing quote, the path (any bytes but quotes, backslashes and controls) must start with the same quote.
 Func 72
 local %a_off = 0
 local %si = 1
 local %p = 2
 local %ch = 3
+local %q = 4
 %p = Sub %si 1
 $f72_lo0 = CmpLt %p %a_off
 If $f72_lo0
   Return 0
 End
+%q = 0
+$f72_after = Add %si 4
+$f72_cq = Call 73($f72_after)
+$f72_sqc = CmpEq $f72_cq 1
+If $f72_sqc
+  %q = 39
+End
+$f72_dqc = CmpEq $f72_cq 2
+If $f72_dqc
+  %q = 34
+End
 $f72_b0 = RegionLoad u8x1 0 %p
 %ch = Cast $f72_b0
-$f72_issl = CmpEq %ch 47
+$f72_quoted = CmpGt %q 0
+If $f72_quoted
+  # "nepd" must be the whole file name: preceded by '/' or by the opening quote itself
+  $f72_n0 = CmpEq %ch 47
+  $f72_n1 = CmpEq %ch %q
+  $f72_nok = MaskOr $f72_n0 $f72_n1
+  $f72_nbad = MaskNot $f72_nok
+  If $f72_nbad
+    Return 0
+  End
+  Block
+    Loop
+      $f72_qlo = CmpLt %p %a_off
+      If $f72_qlo
+        Return 0
+      End
+      $f72_qp = RegionLoad u8x1 0 %p
+      %ch = Cast $f72_qp
+      $f72_open = CmpEq %ch %q
+      BrIf $f72_open 1
+      $f72_x0 = CmpLt %ch 32
+      $f72_x1 = CmpEq %ch 34
+      $f72_x2 = CmpEq %ch 39
+      $f72_x3 = CmpEq %ch 92
+      $f72_x01 = MaskOr $f72_x0 $f72_x1
+      $f72_x23 = MaskOr $f72_x2 $f72_x3
+      $f72_x = MaskOr $f72_x01 $f72_x23
+      If $f72_x
+        Return 0
+      End
+      %p = Sub %p 1
+      Br 0
+    End
+  End
+  # step before the opening quote; a double quote is written \" inside the JSON string
+  %p = Sub %p 1
+  $f72_isdq = CmpEq %q 34
+  If $f72_isdq
+    $f72_dlo = CmpLt %p %a_off
+    If $f72_dlo
+      Return 0
+    End
+    $f72_dbb = RegionLoad u8x1 0 %p
+    $f72_dbc = Cast $f72_dbb
+    $f72_deq = CmpEq $f72_dbc 92
+    $f72_dne = MaskNot $f72_deq
+    If $f72_dne
+      Return 0
+    End
+    %p = Sub %p 1
+  End
+End
+$f72_plain = CmpEq %q 0
+$f72_slash = CmpEq %ch 47
+$f72_issl = MaskAnd $f72_plain $f72_slash
 If $f72_issl
   Block
     Loop
@@ -4372,3 +4449,24 @@ If $f72_hp
   End
 End
 End 1
+
+# Func 73: closing_quote_len(p) -> 1 for ' | 2 for \" (JSON-escaped) | 0, at json.src[p..]
+Func 73
+local %p = 0
+$f73_b0 = RegionLoad u8x1 0 %p
+$f73_c0 = Cast $f73_b0
+$f73_sq = CmpEq $f73_c0 39
+If $f73_sq
+  Return 1
+End
+$f73_bs = CmpEq $f73_c0 92
+If $f73_bs
+  $f73_p1 = Add %p 1
+  $f73_b1 = RegionLoad u8x1 0 $f73_p1
+  $f73_c1 = Cast $f73_b1
+  $f73_dq = CmpEq $f73_c1 34
+  If $f73_dq
+    Return 2
+  End
+End
+End 0
