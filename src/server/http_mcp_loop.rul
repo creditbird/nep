@@ -35,8 +35,6 @@ const TAIL_ENT = 0
 const TAIL_TID = 256
 const TAIL_TID_LEN = 320
 const TAIL_TOT_REQ = 328
-const TAIL_BODY_OFF = 336
-const TAIL_BODY_LEN = 344
 const TAIL_FLAGS = 352
 # --- WAVE4: MCP --- per-slot MCP response context (tail), Stdio framing limits
 const TAIL_MCP_FLAG = 512
@@ -510,6 +508,7 @@ proof auto rule=func_sig target=87 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=88 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=89 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=90 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=91 lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match)
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -590,7 +589,7 @@ func_region_effect func=65 slot=2 pre=owned post=owned
 func_region_effect func=66 slots=4..=10,16,27,29 pre=owned post=owned
 func_region_effect func=67 slots=25,29 pre=owned post=owned
 func_region_effect func=68 slots=2..=10,16,27,29,30 pre=owned post=owned
-func_region_effect func=69 slots=2,3,7..=10,26,30 pre=owned post=owned
+func_region_effect func=69 slots=2..=10,26,30 pre=owned post=owned
 func_region_effect func=70 slots=0,2..=30,32..=46 pre=owned post=owned
 func_region_effect func=71 slots=2,3 pre=owned post=owned
 func_region_effect func=72 slots=0..=46 pre=owned post=owned
@@ -605,6 +604,7 @@ func_region_effect func=87 slot=10 pre=owned post=owned
 func_region_effect func=88 slot=10 pre=owned post=owned
 func_region_effect func=89 slots=7..=10,25 pre=owned post=owned
 func_region_effect func=90 slots=2,3,10,26,30 pre=owned post=owned
+func_region_effect func=91 slots=2..=10 pre=owned post=owned
 
 # Func 33: put_json_key(seg_off, seg_len) -> seg_len (copies key into json.out[0..seg_len])
 Func 33
@@ -1914,10 +1914,7 @@ Block
 End
 Call 64(%slot, TAIL_TID_LEN, %tid_len)
 $f47_tot_req = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
-$f47_bl = RegionLoad i64x1 6 META_BODY_LEN
 Call 64(%slot, TAIL_TOT_REQ, $f47_tot_req)
-Call 64(%slot, TAIL_BODY_OFF, %boff)
-Call 64(%slot, TAIL_BODY_LEN, $f47_bl)
 
 # Optional boolean session_end (default 0)
 %sess_end = 0
@@ -4772,9 +4769,14 @@ local %mid = 18
 $f69_m7 = Add %mbase 7
 %elen = RegionLoad i64x1 3 $f69_m7
 %tid_len = Call 65(%slot, TAIL_TID_LEN)
-%boff = Call 65(%slot, TAIL_BODY_OFF)
-%blen = Call 65(%slot, TAIL_BODY_LEN)
-
+# Reload first: an MCP body exists only after the framed POST /mcp is rewritten again
+$f69_rl = Call 91(%slot)
+$f69_rlbad = CmpEq $f69_rl 0
+If $f69_rlbad
+  Return 0
+End
+%boff = RegionLoad i64x1 6 META_BODY_OFF
+%blen = RegionLoad i64x1 6 META_BODY_LEN
 $f69_b0 = CmpLt %blen 2
 $f69_b1 = CmpLt %elen 1
 $f69_b2 = CmpGt %elen MAX_ENTITY_LEN
@@ -4805,9 +4807,8 @@ Block
     $f69_lt0 = CmpLt %i %blen
     $f69_dn0 = MaskNot $f69_lt0
     BrIf $f69_dn0 1
-    $f69_sp0 = Add %cbase %boff
-    $f69_sp1 = Add $f69_sp0 %i
-    $f69_b0x = RegionLoad u8x1 2 $f69_sp1
+    $f69_sp1 = Add %boff %i
+    $f69_b0x = RegionLoad u8x1 4 $f69_sp1
     RegionStore u8x1 7 %i $f69_b0x
     %i = Add %i 1
     Br 0
@@ -5523,37 +5524,9 @@ Block
           End
         Else
           # Continue raw/facts/summary persistence via writer_worker (skip_deb=1)
-          %tot_req = Call 65(%found, TAIL_TOT_REQ)
-          %i = 0
-          Block
-            Loop
-              $f72_clt = CmpLt %i %tot_req
-              $f72_cdn = MaskNot $f72_clt
-              BrIf $f72_cdn 1
-              $f72_cp = Add %cbase %i
-              $f72_cb = RegionLoad u8x1 2 $f72_cp
-              RegionStore u8x1 4 %i $f72_cb
-              %i = Add %i 1
-              Br 0
-            End
-          End
-          # --- WAVE4: MCP --- a tools/call replays the rewritten REST request, not the framed POST /mcp
-          %rdelta = 0
-          %mfl = Call 65(%found, TAIL_MCP_FLAG)
-          $f72_cmcp = CmpEq %mfl 1
-          If $f72_cmcp
-            %rdelta = Call 74(%tot_req)
-          End
-          $f72_cprx = Add %tot_req %rdelta
-          $f72_pst = Call http_wire::parse_request($f72_cprx)
-          $f72_pok = CmpEq $f72_pst 0
+          $f72_rl = Call 91(%found)
+          $f72_pok = CmpEq $f72_rl 1
           If $f72_pok
-            If $f72_cmcp
-              $f72_ctr = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
-              $f72_ctr2 = Sub $f72_ctr %rdelta
-              RegionStore i64x1 6 META_TOTAL_REQ_LEN $f72_ctr2
-              Call 75()
-            End
             %queued = Call 54(%found, %req_id, 1)
           Else
             Call http_wire::write_error(500, 5)
@@ -5697,38 +5670,10 @@ Block
           End
 
           # Replay recall synchronously with pre-embedded vector (or 0 for FTS5 fallback)
-          %tot_req = Call 65(%found, TAIL_TOT_REQ)
-          %i = 0
-          Block
-            Loop
-              $f72_rlt = CmpLt %i %tot_req
-              $f72_rdn = MaskNot $f72_rlt
-              BrIf $f72_rdn 1
-              $f72_rcp = Add %cbase %i
-              $f72_rcb = RegionLoad u8x1 2 $f72_rcp
-              RegionStore u8x1 4 %i $f72_rcb
-              %i = Add %i 1
-              Br 0
-            End
-          End
           %http_st = 200
-          # --- WAVE4: MCP --- a tools/call replays the rewritten REST request, not the framed POST /mcp
-          %rdelta = 0
-          %mfl = Call 65(%found, TAIL_MCP_FLAG)
-          $f72_rcmcp = CmpEq %mfl 1
-          If $f72_rcmcp
-            %rdelta = Call 74(%tot_req)
-          End
-          $f72_rprx = Add %tot_req %rdelta
-          $f72_rpst = Call http_wire::parse_request($f72_rprx)
-          $f72_rpok = CmpEq $f72_rpst 0
+          $f72_rl2 = Call 91(%found)
+          $f72_rpok = CmpEq $f72_rl2 1
           If $f72_rpok
-            If $f72_rcmcp
-              $f72_rctr = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
-              $f72_rctr2 = Sub $f72_rctr %rdelta
-              RegionStore i64x1 6 META_TOTAL_REQ_LEN $f72_rctr2
-              Call 75()
-            End
             Call 53(%found, 0, 1, %final_dim)
             $f72_ka_after = RegionLoad i64x1 6 META_KEEP_ALIVE
             $f72_was_ka = CmpEq %ka 1
@@ -7076,3 +7021,51 @@ End
 $f90_pktl = Add EMBED_HDR_LEN %olen
 Call debounce::try_enqueue($f90_pktl)
 End 0
+
+# Func 91: reload_request(slot) -> 1 if parsed, 0 otherwise
+# Parses the request still buffered in srv.conn_rx[slot] back into srv.rx; a POST /mcp
+# tools/call is rewritten to its REST form again, so META_BODY_OFF/LEN describe that body.
+Func 91
+local %slot = 0
+local %tot_req = 1
+local %cbase = 2
+local %i = 3
+local %rdelta = 4
+local %mfl = 5
+
+%cbase = Mul %slot CONN_RX_STRIDE
+%tot_req = Call 65(%slot, TAIL_TOT_REQ)
+%i = 0
+Block
+  Loop
+    $f91_lt = CmpLt %i %tot_req
+    $f91_dn = MaskNot $f91_lt
+    BrIf $f91_dn 1
+    $f91_cp = Add %cbase %i
+    $f91_cb = RegionLoad u8x1 2 $f91_cp
+    RegionStore u8x1 4 %i $f91_cb
+    %i = Add %i 1
+    Br 0
+  End
+End
+# Only an unanswered tools/call (flag 1) needs the rewrite
+%rdelta = 0
+%mfl = Call 65(%slot, TAIL_MCP_FLAG)
+$f91_mcp = CmpEq %mfl 1
+If $f91_mcp
+  %rdelta = Call 74(%tot_req)
+End
+$f91_end = Add %tot_req %rdelta
+$f91_pst = Call http_wire::parse_request($f91_end)
+$f91_pbad0 = CmpEq $f91_pst 0
+$f91_pbad = MaskNot $f91_pbad0
+If $f91_pbad
+  Return 0
+End
+If $f91_mcp
+  $f91_ctr = RegionLoad i64x1 6 META_TOTAL_REQ_LEN
+  $f91_ctr2 = Sub $f91_ctr %rdelta
+  RegionStore i64x1 6 META_TOTAL_REQ_LEN $f91_ctr2
+  Call 75()
+End
+End 1
