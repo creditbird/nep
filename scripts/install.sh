@@ -23,7 +23,8 @@ detect_asset() {
     Linux/x86_64 | Linux/amd64) echo "nepd-x86_64" ;;
     Linux/aarch64 | Linux/arm64) echo "nepd-aarch64" ;;
     Darwin/*) fail "macOS is not supported yet: https://github.com/creditbird/nep/issues/25" ;;
-    *) fail "unsupported platform: ${os}/${arch} (Windows is not supported yet: https://github.com/creditbird/nep/issues/21)" ;;
+    MINGW*/* | MSYS*/* | CYGWIN*/* | Windows*/*) fail "Windows is not supported yet (detected ${os}/${arch}): https://github.com/creditbird/nep/issues/21" ;;
+    *) fail "unsupported platform: ${os}/${arch} (prebuilt binaries exist for Linux x86_64 and aarch64)" ;;
   esac
 }
 

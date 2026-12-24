@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Writes (ingest, save, feedback, invalidate, flush, import, hooks) now reject `entity_id` `"*"`; JSON recall hits include `entity_id` (#28).
 
+### Fixed
+- `nepd save` rejects an entity id that starts with `--`, so a mistyped option is no longer stored as an entity (#26).
+- `scripts/install.sh` names the detected platform instead of reporting every unsupported one as Windows (#26).
+- `benchmarks/longmemeval/prepare.ts` checks the dataset sha256 before parsing it (#26).
+- READMEs list all 8 MCP tools, `install.sh` and the CLI subcommands, and state that the macOS and Windows build targets are compile checks only (#26).
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

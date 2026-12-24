@@ -3966,6 +3966,11 @@ assert exp_data["format"] == "nep" and len(exp_data["memories"]) == 4, exp_data
 r_exp_stdout = run_cli("export", "--db", cli_db)
 assert len(json.loads(r_exp_stdout.stdout)["memories"]) == 4
 
+# #26: an option-like entity id is refused and nothing is created
+opt_db = os.path.join(w5, "save_option.db")
+r_opt = run_cli("save", "--content", "some text", "--db", opt_db, check=False)
+assert r_opt.returncode == 2 and not os.path.exists(opt_db), (r_opt.returncode, r_opt.stdout, r_opt.stderr)
+
 # Import NEP format: --dry-run must NOT create DB
 imp_db = os.path.join(w5, "imported_nep.db")
 r_idry = run_cli("import", exp_file, "--db", imp_db, "--format", "nep", "--dry-run")

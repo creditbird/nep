@@ -66,6 +66,12 @@ Tải từ [GitHub Releases](https://github.com/creditbird/nep/releases/latest) 
 
 Yêu cầu máy có sẵn `libsqlite3` và `libssl`/`libcrypto` (OpenSSL 3).
 
+Hoặc cài bằng script: tự chọn bản Linux đúng CPU, đối chiếu với `SHA256SUMS`, cài `nepd` vào `~/.local/bin` (`NEP_INSTALL_DIR`) và tạo liên kết `nep`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/creditbird/nep/main/scripts/install.sh | bash
+```
+
 ### 2. Chạy server
 
 ```bash
@@ -122,6 +128,9 @@ Hoặc kết nối qua Streamable HTTP tại `http://127.0.0.1:8080/mcp` khi đa
 | `memory_save` | Lưu lượt hội thoại hoặc sự thật nguyên tử; tự chặn PII/secret trước khi ghi. |
 | `memory_record_feedback` | Cập nhật điểm tin cậy EMA từ phản hồi đúng/sai. |
 | `memory_invalidate_fact` | Đóng hiệu lực ký ức cũ mà vẫn bảo toàn lịch sử đối chiếu. |
+| `memory_list_entities` | Liệt kê các entity kèm số ký ức còn hiệu lực, phân bố theo tầng và lần cập nhật cuối. |
+| `memory_sync_canonical` | Đồng bộ tăng dần (SHA-256) thư mục Markdown chuẩn đã cấu hình. |
+| `memory_flush` | Xả các phiên đang chờ debounce và trả thống kê trích xuất, lọc PII. |
 
 ### CLI Lifecycle Hooks
 
@@ -144,8 +153,16 @@ Mặc định hook in JSON kiểu Antigravity (`agy`). Claude Code cần `--form
 | `POST /v1/flush` | Xả ngay các phiên đang chờ trong hàng đợi debounce và trả thống kê trích xuất. |
 | `POST /v1/feedback` | Cập nhật `feedback_weight` theo công thức EMA (`alpha = 0.30` tường minh / `0.15` ngầm định). |
 | `POST /v1/invalidate` | Gắn `valid_until` cho ký ức hết hiệu lực mà không xóa lịch sử. |
-| `POST /mcp` | Cổng MCP Streamable HTTP (dùng chung 5 công cụ với `nepd mcp`). |
+| `POST /mcp` | Cổng MCP Streamable HTTP (dùng chung 8 công cụ với `nepd mcp`). |
 | `nepd sync-canonical --dir <path> --db <path>` | Đồng bộ một chiều file Markdown quy định/bảng giá vào Tầng 1 chỉ-đọc theo SHA-256. |
+| `nepd init [--db <path>]` | Tạo cơ sở dữ liệu và dò Ollama cục bộ. |
+| `nepd connect <claude-code\|codex\|cursor\|agy\|openmausbot\|--all> [--dry-run]` | Thêm NEP vào cấu hình MCP và hook của agent. |
+| `nepd status` | Dung lượng DB, entity, phân bố theo tầng và tình trạng daemon. |
+| `nepd doctor` | Kiểm tra DB, quyền tệp, thư viện hệ thống, `PATH` và daemon. |
+| `nepd recall <entity_id> <query> [--limit N] [--json]` | Tìm ký ức của một entity ngay trên terminal. |
+| `nepd save <entity_id> <text> [--tier <tier>] [--session <id>]` | Lưu một ký ức, sau khi kiểm PII. |
+| `nepd export [--out <file>]` | Xuất tóm tắt, ký ức và cạnh ra JSON. |
+| `nepd import <file> [--format nep\|agentmemory] [--dry-run]` | Nhập tệp JSON xuất từ NEP hoặc `agentmemory`. |
 
 **Tìm xuyên entity**: truyền `entity_id` `"*"` cho `POST /v1/recall`, MCP `memory_recall` hoặc `nepd recall` (hoặc `--all-entities`) để tìm trong mọi entity của tenant hiện tại. Mỗi kết quả mang `entity_id` thật (trong JSON và nhãn XML), cạnh đồ thị lấy theo đúng entity đó, không bao giờ vượt ranh giới tenant. `"*"` chỉ dùng để tìm; các thao tác ghi từ chối với lỗi `entity_id_star_is_recall_only`. Số đo độ trễ: [`benchmarks/RECALL_ALL_ENTITIES.md`](benchmarks/RECALL_ALL_ENTITIES.md).
 
@@ -242,6 +259,8 @@ export RUL_EXT=/path/to/rul-ext
 ./scripts/build.sh e2e      # chạy bộ kiểm thử tích hợp HTTP, MCP, hook & hiệu năng
 ./scripts/build.sh all      # kiểm tra, build 4 nền tảng & thư viện chia sẻ C-ABI
 ```
+
+Các đích macOS và Windows của `build.sh all` chỉ để kiểm tra biên dịch; tệp tạo ra chưa chạy được ([#25](https://github.com/creditbird/nep/issues/25), [#21](https://github.com/creditbird/nep/issues/21)).
 
 ## Đóng góp & Bảo mật
 
