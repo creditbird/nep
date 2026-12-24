@@ -36,7 +36,7 @@ body:
       options:
         - Linux x86_64
         - Linux aarch64
-        - macOS Apple Silicon (arm64)
+        - macOS Apple Silicon (arm64, not supported yet, see #25)
         - Windows x86_64 (not supported yet, see #21)
         - C-ABI (libnep_core)
     validations:

@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 - No Windows executable is published: the `x86_64-windows` build imports symbols that `ucrtbase.dll` does not provide, so Windows is not supported yet ([#21](https://github.com/creditbird/nep/issues/21)).
+- No macOS executable is published: the `aarch64-macos` build imports Linux-only symbols that `libSystem` does not provide, so macOS is not supported yet ([#25](https://github.com/creditbird/nep/issues/25)). This release ships binaries for Linux `x86_64` and `aarch64`.
 
 ### Fixed
 - `nepd connect claude-code` writes `--format claude` in its hook commands and upgrades older NEP hooks in place, keeping user-added arguments.
