@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI builds NEP on a `macos-latest` (Apple Silicon) runner and runs a smoke test: `--version`, save and recall, `sync-canonical`, and `serve --data-dir` (#25).
 
 ### Fixed
+- Content-only saves no longer slow down as an entity grows: the duplicate lookup uses a partial index on the text of active facts, created on the next open of an existing database (#35).
 - With an embedder configured, memories saved through MCP `memory_save` (`POST /mcp` and `nepd mcp`) are now embedded, like those saved through `/v1/ingest` (#37).
 - The PII guard no longer misses a single-case hex token after a bare backticked `bearer` when sentence dots follow it inside the backticks (#49).
 - `nepd connect` warns, naming the config file, event and hook position (never the command), when an event has several NEP hooks or when the hook also sits in quoted text handed to another program (`ssh`, `trap`, `echo … | sh`, …). Nothing is removed. A Claude Code hook event is reported as `written`, not `unchanged`, when its managed hook changed next to a custom one (#57).

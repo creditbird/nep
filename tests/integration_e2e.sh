@@ -6182,4 +6182,36 @@ finally:
 print("    PASS: #36 MCP memory_recall fits hits within budget (120,002 B JSON HTTP+stdio, quote-heavy, xml_out overflow, >160 KB single hit, normal regression)")
 PYEOF
 
+echo "==> [#35] Duplicate lookup is indexed, also on a database created before the index"
+python3 - "${NEPD_BIN}" "${TMP_DIR}/idx35.db" <<'PYEOF'
+import json, socket, sqlite3, subprocess, sys, time, urllib.request
+nepd, db = sys.argv[1], sys.argv[2]
+QUERY = "SELECT id FROM memories WHERE entity_id=?1 AND fact_text=?2 AND valid_until IS NULL LIMIT 1"
+def save_twice():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    p = subprocess.Popen([nepd, "serve", "--db", db, "--listen", "127.0.0.1:%d" % port], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try:
+                urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=2).read(); break
+            except OSError:
+                time.sleep(0.05)
+        body = json.dumps({"entity_id": "e35", "raw_content": "indexed duplicate lookup"}).encode()
+        for _ in range(2):
+            urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/v1/ingest" % port, body, {"Content-Type": "application/json"}), timeout=10).read()
+    finally:
+        p.terminate(); p.wait()
+def check():
+    con = sqlite3.connect(db)
+    plan = con.execute("EXPLAIN QUERY PLAN " + QUERY, ("e35", "x")).fetchall()[0][3]
+    rows = con.execute("SELECT count(*) FROM memories WHERE entity_id='e35'").fetchone()[0]
+    con.close()
+    assert "fact_text=?" in plan, plan
+    assert rows == 1, rows
+save_twice(); check()
+con = sqlite3.connect(db); con.execute("DROP INDEX idx_memories_text"); con.commit(); con.close()
+save_twice(); check()
+print("    PASS: #35 content-only duplicate lookup uses the text index, added to existing databases on open")
+PYEOF
+
 echo "==> [11/11] All NEP Waves 1–5B E2E integration, concurrency stress, security, TLS, multi-tenant LRU, MCP server (8 tools), CLI (8 subcommands), install.sh, and benchmark checks PASSED!"
