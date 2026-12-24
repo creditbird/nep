@@ -2533,7 +2533,9 @@ Block
     Br 0
   End
 End
-%blen = Call nep_repo::recall(%ent_len, %qry_len, %limit, 0)
+# recall takes (top_k << 16) | q_dim; the CLI has no query vector
+$f48_topk = Shl %limit 16
+%blen = Call nep_repo::recall(%ent_len, %qry_len, $f48_topk, 0)
 Call nep_repo::close_db()
 $f48_rb = CmpLt %blen 0
 If $f48_rb

@@ -50,6 +50,7 @@ const STMT_INV_MEM = 10
 const STMT_BUMP_ACCESS = 11
 const STMT_CHECK_WINDOW = 12
 const STMT_UPD_EMB = 13
+const STMT_SEL_DUP = 40
 
 # 1 exported region (exact frozen ABI)
 export region nep.bt_buf 0
@@ -126,6 +127,7 @@ data seg 0 {
   Q_BUMP_ACCESS = "UPDATE memories SET access_count=access_count+1,last_accessed_at=?1 WHERE id=?2 AND (entity_id=?3 OR ?3='*')"
   Q_CHECK_WINDOW = "SELECT CASE WHEN unixepoch(valid_from) IS NOT NULL AND unixepoch(?1) < unixepoch(valid_from) THEN -1 ELSE 1 END FROM memories WHERE id=?2 AND entity_id=?3 AND valid_until IS NULL"
   Q_UPD_EMB = "UPDATE memories SET embedding=?1, embedding_model=?2 WHERE id=?3 AND entity_id=?4"
+  Q_SEL_DUP = "SELECT id FROM memories WHERE entity_id=?1 AND fact_text=?2 AND valid_until IS NULL LIMIT 1"
   ISO_MIDNIGHT_SUFFIX = "T00:00:00Z"
   DEF_SESSION = "default"
   DEF_SOURCE = "chat"
@@ -759,6 +761,12 @@ If $f41_np12
   Return %rc
 End
 %rc = Call 33(Q_UPD_EMB.off, Q_UPD_EMB.len, STMT_UPD_EMB)
+$f41_p13 = CmpEq %rc 0
+$f41_np13 = MaskNot $f41_p13
+If $f41_np13
+  Return %rc
+End
+%rc = Call 33(Q_SEL_DUP.off, Q_SEL_DUP.len, STMT_SEL_DUP)
 End %rc
 
 # Func 42: nep_bitemp::close_db() -> rc
@@ -937,6 +945,7 @@ local %pred_off = 43
 local %pred_len = 44
 local %obj_off = 45
 local %obj_len = 46
+local %dup_id = 47
 
 # Validate packet size
 $f44_p0 = CmpLt %pkt_len 16
@@ -1157,7 +1166,7 @@ Block
     $f44_ab = RegionLoad u8x1 0 %pos
     %action = Cast $f44_ab
     %pos = Add %pos 1
-    $f44_abad = CmpGt %action 1
+    $f44_abad = CmpGt %action 2
     If $f44_abad
       Call 31(400, ERR_ACTION, 0)
       Return -400
@@ -1502,6 +1511,42 @@ Block
     %n_edges = Call 26(%pos)
     %pos = Add %pos 2
 
+    Block
+    # action 2 (built by the server from raw content): an identical active fact is
+    # reported in memory_ids instead of being inserted again, and is not counted as added.
+    %dup_id = 0
+    $f44_isdd = CmpEq %action 2
+    If $f44_isdd
+      Call sqlitx::reset(STMT_SEL_DUP)
+      Call sqlitx::clear_bindings(STMT_SEL_DUP)
+      Call 34(STMT_SEL_DUP, 1, %ent_off, %ent_len)
+      Call 34(STMT_SEL_DUP, 2, %fact_off, %fact_len)
+      %rc = Call sqlitx::step(STMT_SEL_DUP)
+      $f44_drow = CmpEq %rc SQLITE_ROW
+      If $f44_drow
+        %dup_id = Call sqlitx::column_int64(STMT_SEL_DUP, 0)
+        Call sqlitx::reset(STMT_SEL_DUP)
+      Else
+        Call sqlitx::reset(STMT_SEL_DUP)
+        $f44_dmiss = CmpEq %rc SQLITE_DONE
+        $f44_derr = MaskNot $f44_dmiss
+        If $f44_derr
+          Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+          Call 31(500, ERR_DB, 0)
+          Return -500
+        End
+      End
+    End
+    $f44_isdup = CmpGt %dup_id 0
+    If $f44_isdup
+      $f44_dib = Add BT_PAY_OFF 24
+      $f44_dis = Mul %tot_cnt 8
+      $f44_dio = Add $f44_dib $f44_dis
+      Call 30($f44_dio, %dup_id)
+      %tot_cnt = Add %tot_cnt 1
+    End
+    BrIf $f44_isdup 0
+
     # Normalize fact_text into nep.scratch_b[0..norm_len]
     %ei = 0
     Block
@@ -1727,6 +1772,7 @@ Block
         %ei = Add %ei 1
         Br 0
       End
+    End
     End
 
     %fi = Add %fi 1

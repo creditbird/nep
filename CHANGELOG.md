@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Without an LLM, `content` saved with no `facts` is now stored as `episodic` fact(s), recallable at once, instead of only an episode; text over 8192 bytes is split, identical content is not stored twice (#29).
 - Recall across entities: `entity_id` `"*"` on `POST /v1/recall`, MCP `memory_recall` and `nepd recall` (also `--all-entities`); every hit reports its real `entity_id` (#28).
 - `nepd import --entity <id>` stores every record under one entity (#27).
 - `nepd import` imports agentmemory `lessons`, and prints per-type counts (`counts`), every skipped record with its reason (`skipped_records`) and the record types it does not import (`not_imported`). PII rejections name the record id and the rule, never the text (#27).
@@ -25,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Imported sessions are stored as an episode plus a linked `episodic` memory, so `recall` and `export` return them; each is counted once, under `sessions` (#27).
 - A second import of the same file creates no duplicates, and closes records that were superseded since the first run (#27).
 - `nepd import` exits 1 with `"status":"error"` when the database refuses a write (#27).
+- `nepd recall --limit N` was ignored and always returned up to 8 results (#34). The MCP schema, `--help` and READMEs now state the real cap: 30 results without an embedder, 60 with one.
 
 ## [0.2.0] - 2026-12-24
 
