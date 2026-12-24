@@ -12,10 +12,8 @@ const { VectorIndex } = await load("vector-index.ts");
 const { HybridSearch } = await load("hybrid-search.ts");
 const version = JSON.parse(readFileSync(join(src, "package.json"), "utf8")).version;
 
-const rows: Row[] = [];
-let ingestMs = 0;
-let indexBytes = 0;
-for (const qid of questionIds()) {
+// Builds the same per-question indexes for both passes, so the size pass serializes what the timed pass searched.
+function build(qid: string) {
   const q = loadQuestion(qid);
   const vectors = new Map<string, Float32Array>([[sha(q.question), decode(q.qvec)]]);
   const embed = async (t: string) => vectors.get(sha(t))!;
@@ -31,14 +29,31 @@ for (const qid of questionIds()) {
     vector?.add(obs.id, s.id, decode(s.vecs[0]));
     store.set(`mem:obs:${s.id}\0${obs.id}`, obs);
   }
-  ingestMs += performance.now() - t0;
+  return { q, bm25, vector, store, kv, provider, ingestMs: performance.now() - t0 };
+}
+
+const rows: Row[] = [];
+let ingestMs = 0;
+for (const qid of questionIds()) {
+  const built = build(qid);
+  const { q, bm25, vector, kv, provider } = built;
+  ingestMs += built.ingestMs;
   const hybrid = vector ? new HybridSearch(bm25, vector, provider, kv, 0.4, 0.6, 0.0, false) : null;
   const t1 = performance.now();
   const found: any[] = hybrid ? await hybrid.search(q.question, 20) : bm25.search(q.question, 20);
   const ms = performance.now() - t1;
   const ranked = found.map((r) => String(r.observation?.id ?? r.obsId).replace(/^obs_/, ""));
   rows.push(score(q, ranked, ms));
-  // In-memory engine: "DB size" is what it would persist (both indexes serialized + observations).
+}
+
+// Peak RSS is read here, before anything is serialized: nepd's RSS does not include a size measurement either.
+const peak = Number(readFileSync("/proc/self/status", "utf8").match(/VmHWM:\s+(\d+)/)?.[1] ?? 0);
+
+// In-memory engine: "DB size" is what it would persist (both indexes serialized + observations).
+// Measured in a second pass because serializing raises the process's peak RSS.
+let indexBytes = 0;
+for (const qid of questionIds()) {
+  const { bm25, vector, store } = build(qid);
   indexBytes += Buffer.byteLength(JSON.stringify([...store.values()]));
   for (const index of [bm25, vector]) {
     if (!index) continue;
@@ -46,7 +61,7 @@ for (const qid of questionIds()) {
     indexBytes += Buffer.byteLength(typeof data === "string" ? data : JSON.stringify(data));
   }
 }
-const peak = Number(readFileSync("/proc/self/status", "utf8").match(/VmHWM:\s+(\d+)/)?.[1] ?? 0);
+
 const name = `agentmemory-${mode}`;
 const result = { config: name, version, ...summarize(rows), peak_rss_mb: peak / 1024, db_mb: indexBytes / 1048576, ingest_s: ingestMs / 1000, embed_chars: EMBED_CHARS };
 mkdirSync(OUT, { recursive: true });

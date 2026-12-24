@@ -1,10 +1,15 @@
 // Renders out/*.json into the Markdown tables used by ../LONGMEMEVAL.md.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { OUT } from "./lib";
+import { OUT, questionIds } from "./lib";
 
 const names = ["nep-fts5", "nep-hybrid-f32", "nep-hybrid-sq8", "nep-hybrid-sq8-fast-scan", "nep-hybrid-f32-first-chunk", "agentmemory-bm25", "agentmemory-hybrid"];
-const all = names.filter((n) => existsSync(join(OUT, `${n}.json`))).map((n) => JSON.parse(readFileSync(join(OUT, `${n}.json`), "utf8")));
+// Skip results left over from a run with a different question count (e.g. a full run before LIMIT=5).
+const n = questionIds().length;
+const found = names.filter((n) => existsSync(join(OUT, `${n}.json`))).map((n) => JSON.parse(readFileSync(join(OUT, `${n}.json`), "utf8")));
+const all = found.filter((a) => a.n === n);
+for (const a of found) if (a.n !== n) console.error(`skipping ${a.config}: n=${a.n}, this run has n=${n}`);
+if (!all.length) throw new Error(`no results with n=${n} in ${OUT}`);
 const pc = (x: number) => (x * 100).toFixed(1);
 const table = (head: string[], body: string[][]) => [head, head.map(() => "---"), ...body].map((r) => `| ${r.join(" | ")} |`).join("\n");
 const md = [

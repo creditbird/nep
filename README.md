@@ -167,7 +167,7 @@ NEP_LLM_API_KEY="$OPENAI_API_KEY" nepd serve \
 ```
 
 - **Providers**: LLM supports `openai` (OpenAI-compatible) and `gemini`; embeddings support `ollama`, `openai`, and `gemini` with `--embed-codec f32|sq8|f64`.
-- **Sq8 fast-scan is opt-in**: recall uses the scalar scan by default because it is currently faster; enable fast-scan with `--sq8-fast-scan-threshold <n>` or `NEP_SQ8_FAST_SCAN_THRESHOLD` (`0` = off).
+- **Sq8 fast-scan is opt-in**: recall uses the scalar scan by default because fast-scan has not shown a reliable speedup; enable fast-scan with `--sq8-fast-scan-threshold <n>` or `NEP_SQ8_FAST_SCAN_THRESHOLD` (`0` = off).
 - **Multi-tenancy**: Pass `--data-dir <dir>` (`NEP_DATA_DIR`) and route tenants via `X-Tenant-Id` or JSON `tenant_id` (`^[A-Za-z0-9_-]{1,64}$`). Single-file `--db` remains the default.
 - **Linux Btrfs tip**: Run `chattr +C ./data` before creating SQLite WAL files to prevent Copy-on-Write write-amplification spikes.
 

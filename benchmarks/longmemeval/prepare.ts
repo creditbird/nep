@@ -1,23 +1,43 @@
 // Downloads LongMemEval-S, chunks sessions and embeds them once (cache keyed by SHA-256 of the input text).
-import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { finished } from "node:stream/promises";
 import { env, pipeline } from "@xenova/transformers";
 import { DATA, EMBED_CHARS, PREPARED, chunk, sha, type Question } from "./lib";
 
 const URL_ = "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json";
+const SHA256 = "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442";
 const FILE = join(DATA, "longmemeval_s_cleaned.json");
 const CACHE = join(DATA, "embeddings.tsv");
 
-mkdirSync(PREPARED, { recursive: true });
-if (!existsSync(FILE)) {
-  const res = await fetch(URL_);
-  if (!res.ok) throw new Error(`download failed: ${res.status}`);
-  await Bun.write(`${FILE}.part`, res);
-  renameSync(`${FILE}.part`, FILE);
+// Fails the run (non-zero exit) when the server sends nothing for a minute, instead of hanging forever.
+async function download(url: string, dest: string) {
+  const abort = new AbortController();
+  let idle = setTimeout(() => abort.abort(new Error("download stalled for 60 s")), 60_000);
+  const res = await fetch(url, { signal: abort.signal });
+  if (!res.ok || !res.body) throw new Error(`download failed: ${res.status}`);
+  const file = createWriteStream(`${dest}.part`);
+  let bytes = 0;
+  let logged = 0;
+  for await (const part of res.body) {
+    idle.refresh();
+    bytes += part.length;
+    if (!file.write(part)) await new Promise((ok) => file.once("drain", ok));
+    if (bytes - logged >= 25e6) { logged = bytes; console.log(`downloaded ${(bytes / 1e6).toFixed(0)} MB`); }
+  }
+  clearTimeout(idle);
+  file.end();
+  await finished(file);
+  renameSync(`${dest}.part`, dest);
 }
+
+mkdirSync(PREPARED, { recursive: true });
+if (!existsSync(FILE)) await download(URL_, FILE);
 const raw: any[] = JSON.parse(readFileSync(FILE, "utf8"));
-console.log(`dataset sha256 ${sha(readFileSync(FILE, "utf8"))}`);
+const digest = sha(readFileSync(FILE, "utf8"));
+console.log(`dataset sha256 ${digest}`);
+if (digest !== SHA256) throw new Error(`dataset sha256 mismatch, expected ${SHA256}; delete ${FILE} and rerun`);
 
 const cache = new Map<string, string>();
 if (existsSync(CACHE)) {
@@ -29,6 +49,8 @@ if (existsSync(CACHE)) {
 
 env.cacheDir = join(DATA, "models");
 const extractor = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2");
+// `bun prepare.ts --fetch-only` does all the network work (dataset + model), so it can run outside a job queue.
+if (process.argv.includes("--fetch-only")) process.exit(0);
 let computed = 0;
 async function embed(text: string): Promise<string> {
   const key = sha(text);
