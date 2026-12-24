@@ -177,7 +177,7 @@ Run `nepd --help` for the complete list of CLI flags and environment variables.
 
 `nepd import` reads files up to 512 KiB each; split larger exports into several files. Imported `agentmemory` sessions are stored as an episode plus an `episodic` memory, so `recall` finds them.
 
-`--format agentmemory --pii-allow-ids <file>` lets reviewed records pass the PII rules: one source `id` per line (`[A-Za-z0-9._:-]`, file up to 64 KiB), exact match only, counted as `pii_allowed`. Records without a string `id` cannot be approved. **Warning:** approved text is stored and recallable as written. Read each record first, and replace any real secret with `[REDACTED]` in the source file before listing its id.
+`--format agentmemory --pii-allow-ids <file>` lets reviewed records pass the PII rules: one source `id` per line (`[A-Za-z0-9._:-]`, file up to 64 KiB), exact match only, counted as `pii_allowed`. Records without a string `id` cannot be approved. **Warning:** approved text is stored and recallable as written. Read each record first, and replace any real secret with `[REDACTED]` in the source file before listing its id. One approved id covers a memory, a lesson and a session that share it. Text of 32,000 bytes or more is reported as `too_long`. A superseded record and its replacement with the same entity, text and creation second are told apart only within one file: split across two imports, the superseded one can close the current one. Keep them in one file (importing such a file also repairs the database).
 
 <details>
 <summary><strong>LLM extraction, local embeddings &amp; multi-tenant pool</strong></summary>

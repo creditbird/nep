@@ -4212,6 +4212,59 @@ refused(2, "--format", "nep", "--pii-allow-ids", ok_list)
 refused(2, "--format", "agentmemory", "--pii-allow-ids", ok_list, "--pii-allow-ids", ok_list)
 refused(2, "--format", "agentmemory", "--pii-allow-ids")
 refused(2, "--format", "agentmemory", "--entity", "*")
+TWIN_OLD = {"id": "m-old", "content": "okapi rule", "concepts": ["ent"], "createdAt": "2026-01-05T08:30:00.100Z",
+            "updatedAt": "2026-01-05T08:30:00.700Z", "isLatest": False}
+TWIN_NEW = {"id": "m-new", "content": "okapi rule", "concepts": ["ent"], "createdAt": "2026-01-05T08:30:00.700Z",
+            "updatedAt": "2026-01-05T08:30:00.700Z", "isLatest": True}
+
+def mem_file(name, *records):
+    return write_json(name, {"version": "0.9.16", "memories": list(records)})
+
+def okapi(db, entity="ent"):
+    return len(json.loads(run_cli("recall", entity, "okapi", "--json", "--db", db).stdout)["hits"])
+
+def rows(db):
+    return sql(db, "select count(*), count(valid_until) from memories")
+
+# 6d. a superseded record and its replacement with the same text and second: the current one wins
+for name, pair in (("old_first", (TWIN_OLD, TWIN_NEW)), ("new_first", (TWIN_NEW, TWIN_OLD))):
+    doc = mem_file("twins_%s.json" % name, *pair)
+    db = os.path.join(w5, "twins_%s.db" % name)
+    _, first = import_report(doc, "--db", db)
+    assert first["counts"]["memories"]["imported"] == 2 and okapi(db) == 1 and rows(db) == [(2, 1)], (name, first, rows(db))
+    _, second = import_report(doc, "--db", db)
+    assert second["counts"]["memories"]["duplicate"] == 2 and okapi(db) == 1 and rows(db) == [(2, 1)], (name, second, rows(db))
+
+# a later export holding only the closed record still closes it, and alone it never comes back
+later = mem_file("twins_later.json", dict(TWIN_OLD, id="m-new", updatedAt="2026-02-01T00:00:00Z"))
+_, closed = import_report(later, "--db", db)
+assert closed["counts"]["memories"]["updated"] == 1 and okapi(db) == 0, (closed, rows(db))
+import_report(later, "--db", db)
+assert okapi(db) == 0
+
+# one file per command: split across two commands the closed record closes the open one (documented);
+# importing a file that holds both repairs it
+split_db = os.path.join(w5, "twins_split.db")
+import_report(mem_file("twins_part1.json", TWIN_NEW), "--db", split_db)
+import_report(mem_file("twins_part2.json", TWIN_OLD), "--db", split_db)
+assert okapi(split_db) == 0 and rows(split_db) == [(1, 1)]
+_, fixed = import_report(mem_file("twins_both.json", TWIN_OLD, TWIN_NEW), "--db", split_db)
+assert fixed["counts"]["memories"]["imported"] == 1 and okapi(split_db) == 1 and rows(split_db) == [(2, 1)], (fixed, rows(split_db))
+
+# --entity merges twins that came from different source entities
+cross = mem_file("twins_cross.json", dict(TWIN_NEW, concepts=["ent_a"]), dict(TWIN_OLD, concepts=["ent_b"]))
+cross_db = os.path.join(w5, "twins_cross.db")
+import_report(cross, "--db", cross_db, "--entity", "ent")
+assert okapi(cross_db) == 1 and rows(cross_db) == [(2, 1)], rows(cross_db)
+_, cross_again = import_report(cross, "--db", cross_db, "--entity", "ent")
+assert cross_again["counts"]["memories"]["duplicate"] == 2 and okapi(cross_db) == 1, cross_again
+
+# --dry-run reports what the real run does and writes nothing
+dry_db = os.path.join(w5, "twins_dry.db")
+_, twin_dry = import_report(cross, "--db", dry_db, "--entity", "ent", "--dry-run")
+assert twin_dry["counts"]["memories"]["imported"] == 2 and not os.path.exists(dry_db), twin_dry
+print("    PASS: #27 superseded twin never hides the current record (both orders, re-import, repair, --entity, later close)")
+
 print("    PASS: import --pii-allow-ids (exact ids only, pii_allowed count, dry-run, rerun adds 0, bad list writes nothing, \"*\" refused)")
 
 # 7. scripts/install.sh local verification against built binary + SHA256SUMS + tamper rejection

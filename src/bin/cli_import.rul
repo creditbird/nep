@@ -62,6 +62,7 @@ const G_ENTOPT = 105
 const G_RULES = 106
 const G_ALLOWN = 107
 const G_APPROVED = 108
+const G_SCAN = 109
 const N_SLOTS = 112
 
 const CLOCK_REALTIME = 0
@@ -88,6 +89,8 @@ const ST_SAME = 47
 const ST_CLOSE = 48
 const ST_DUP_CLOSED = 49
 const ST_SESS_MEM = 50
+const ST_TWIN_ADD = 51
+const ST_TWIN_HAS = 52
 
 import region json.src 0
 import region json.tape 1
@@ -440,6 +443,9 @@ data seg 0 {
   J_FAIL = "},\"status\":\"error\"}\n"
 
   SQL_BEGIN = "BEGIN IMMEDIATE"
+  SQL_TWIN = "CREATE TEMP TABLE twin(entity_id TEXT,fact_text TEXT,created_at INTEGER,closed INTEGER,UNIQUE(entity_id,fact_text,created_at,closed))"
+  Q_TWIN_ADD = "INSERT OR IGNORE INTO twin VALUES(?1,?2,?3,?4)"
+  Q_TWIN_HAS = "SELECT 1 FROM twin WHERE entity_id=?1 AND fact_text=?2 AND created_at=?3 GROUP BY entity_id HAVING count(*)=2"
   SQL_COMMIT = "COMMIT"
   SQL_ROLLBACK = "ROLLBACK"
   Q_DEDUP = "SELECT id FROM memories WHERE entity_id=?1 AND fact_text=?2 AND ((?3 IS NULL AND valid_until IS NULL) OR valid_until=?3) LIMIT 1"
@@ -1594,7 +1600,37 @@ End
 # Same source record seen before (same entity, text and creation time)
 $me_kn = CmpEq %known 1
 $me_match = MaskAnd $me_kn $me_am
+
+# The scan pass only notes which keys the input holds as current and as closed
+$me_sv = RegionLoad i64x1 2 G_SCAN
+$me_scan = CmpEq $me_sv 1
+If $me_scan
+  If $me_match
+    %rc = 0
+    $me_isc = CmpGt %vulen -1
+    If $me_isc
+      %rc = 1
+    End
+    $me_w0 = Call 44(ST_TWIN_ADD)
+    $me_w1 = Call 40(ST_TWIN_ADD, 1, OFF_ENT, %elen)
+    $me_w2 = Call 40(ST_TWIN_ADD, 2, OFF_TEXT, %tlen)
+    $me_w3 = Call sqlitx::bind_int64(ST_TWIN_ADD, 3, %created)
+    $me_w4 = Call sqlitx::bind_int64(ST_TWIN_ADD, 4, %rc)
+    $me_w5 = Call sqlitx::step(ST_TWIN_ADD)
+  End
+  Return COL_DUPLICATE
+End
+
 If $me_match
+  # A twin pair (superseded record and its replacement, same key): neither may close or hide the other
+  $me_h0 = Call 44(ST_TWIN_HAS)
+  $me_h1 = Call 40(ST_TWIN_HAS, 1, OFF_ENT, %elen)
+  $me_h2 = Call 40(ST_TWIN_HAS, 2, OFF_TEXT, %tlen)
+  $me_h3 = Call sqlitx::bind_int64(ST_TWIN_HAS, 3, %created)
+  %rc = Call sqlitx::step(ST_TWIN_HAS)
+  $me_twin = CmpEq %rc SQLITE_ROW
+  $me_solo = MaskNot $me_twin
+  $me_h4 = Call sqlitx::reset(ST_TWIN_HAS)
   $me_q0 = Call 44(ST_SAME)
   $me_q1 = Call 40(ST_SAME, 1, OFF_ENT, %elen)
   $me_q2 = Call 40(ST_SAME, 2, OFF_TEXT, %tlen)
@@ -1605,7 +1641,8 @@ If $me_match
     $me_act = Call sqlitx::column_int64(ST_SAME, 0)
     $me_a1 = CmpEq $me_act 1
     $me_c3 = CmpEq %closed 1
-    $me_upd = MaskAnd $me_a1 $me_c3
+    $me_upd0 = MaskAnd $me_a1 $me_c3
+    $me_upd = MaskAnd $me_upd0 $me_solo
     $me_rs = Call sqlitx::reset(ST_SAME)
     If $me_upd
       $me_u0 = Call 44(ST_CLOSE)
@@ -1620,7 +1657,15 @@ If $me_match
       End
       Return COL_DB_ERROR
     End
-    Return COL_DUPLICATE
+    If $me_solo
+      Return COL_DUPLICATE
+    End
+    # in a pair, a current record already open is a repeat; anything else is settled by valid_until
+    $me_cur = CmpEq %closed 0
+    $me_open2 = MaskAnd $me_a1 $me_cur
+    If $me_open2
+      Return COL_DUPLICATE
+    End
   End
 End
 
@@ -2081,7 +2126,11 @@ Block
     If $sc_pa
       %col = COL_PII_ALLOWED
     End
-    $sc_t = Call 56(%kind, %col, %item, %i)
+    $sc_sv = RegionLoad i64x1 2 G_SCAN
+    $sc_count = CmpEq $sc_sv 0
+    If $sc_count
+      $sc_t = Call 56(%kind, %col, %item, %i)
+    End
     %i = Add %i 1
     Br 0
   End
@@ -3010,6 +3059,18 @@ $rn_p9 = Call 43(Q_CLOSE.off, Q_CLOSE.len, ST_CLOSE)
 $rn_p10 = Call 43(Q_DUP_CLOSED.off, Q_DUP_CLOSED.len, ST_DUP_CLOSED)
 $rn_p11 = Call 43(Q_SESS_MEM.off, Q_SESS_MEM.len, ST_SESS_MEM)
 
+%rc = Call 42(SQL_TWIN.off, SQL_TWIN.len)
+$rn_p12 = Call 43(Q_TWIN_ADD.off, Q_TWIN_ADD.len, ST_TWIN_ADD)
+$rn_p13 = Call 43(Q_TWIN_HAS.off, Q_TWIN_HAS.len, ST_TWIN_HAS)
+$rn_amv = RegionLoad i64x1 2 G_AM
+$rn_scan = CmpEq $rn_amv 1
+If $rn_scan
+  RegionStore i64x1 2 G_SCAN 1
+  $rn_y1 = Call 63(KIND_MEM, K_MEMORIES.off, K_MEMORIES.len)
+  $rn_y2 = Call 63(KIND_LESSON, K_LESSONS.off, K_LESSONS.len)
+  RegionStore i64x1 2 G_SCAN 0
+End
+
 $rn_o = Call 31(J_OPEN.off, J_OPEN.len)
 $rn_am3 = RegionLoad i64x1 2 G_AM
 $rn_nep3 = CmpEq $rn_am3 0
@@ -3024,7 +3085,7 @@ $rn_x5 = Call 63(KIND_EDGE, K_EDGES.off, K_EDGES.len)
 %i = ST_DEDUP
 Block
   Loop
-    $rn_ff = CmpGt %i ST_SESS_MEM
+    $rn_ff = CmpGt %i ST_TWIN_HAS
     BrIf $rn_ff 1
     $rn_fz = Call sqlitx::finalize(%i)
     %i = Add %i 1

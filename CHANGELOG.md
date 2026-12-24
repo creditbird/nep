@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nepd import` of agentmemory 0.9.16 exports keeps `createdAt`; records with `isLatest: false` are stored as closed (`valid_until`) instead of coming back as current; every session is imported, falling back to `firstPrompt` (#27).
 - Imported sessions are stored as an episode plus a linked `episodic` memory, so `recall` and `export` return them; each is counted once, under `sessions` (#27).
 - A second import of the same file creates no duplicates, and closes records that were superseded since the first run (#27).
+- `nepd import` no longer lets a superseded record hide its replacement when both have the same entity, text and creation second and are in the same file (#27).
 - `nepd import` exits 1 with `"status":"error"` when the database refuses a write (#27).
 - `nepd recall --limit N` was ignored and always returned up to 8 results (#34). The MCP schema, `--help` and READMEs now state the real cap: 30 results without an embedder, 60 with one.
 
