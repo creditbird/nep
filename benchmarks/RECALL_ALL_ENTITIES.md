@@ -1,6 +1,6 @@
 # Recall across entities (`entity_id` `"*"`): latency
 
-Synthetic store: 3,400 facts with 768-dimension vectors in 300 entities (one entity holds 566 facts, the rest 9 or 10 each). 500 requests per row over one keep-alive HTTP connection, `top_k = 8`, client-side timing, query vectors sent in the request (no embedder time included). Linux x86_64, release build with Rul 1.3.2, on a shared developer machine (load average about 5-8).
+Synthetic store: 3,400 facts with 768-dimension vectors in 300 entities (one entity holds 566 facts, the rest 9 or 10 each). 500 requests per row over one keep-alive HTTP connection, `top_k = 8`, client-side timing, query vectors sent in the request (no embedder time included). Linux x86_64, release build with Rul 1.3.2, on a shared developer machine (load average about 5-8). Measured while [#28](https://github.com/creditbird/nep/issues/28) was being developed (merged as `520776a`, before 0.2.1); not re-run for this release.
 
 ```bash
 python3 benchmarks/recall_all_entities.py build/nepd --baseline <older nepd> [--codec sq8] [--fast-scan 1]

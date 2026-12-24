@@ -30,7 +30,7 @@
 
 NEP gives AI assistants and customer-facing bots long-term memory that stays fast, accurate, and private on your own machine.
 
-It ships as one `~420 KB` native binary (`nepd`) backed by a single SQLite (`WAL` + `FTS5`) database — no Docker, no graph database, and zero LLM calls on the read path.
+It ships as one `~570 kB` native binary (`nepd`) backed by a single SQLite (`WAL` + `FTS5`) database — no Docker, no graph database, and zero LLM calls on the read path.
 
 ## Why NEP
 
@@ -216,7 +216,7 @@ NEP_LLM_API_KEY="$OPENAI_API_KEY" nepd serve \
 <details>
 <summary><strong>C-ABI shared library (<code>libnep_core.so</code> + <code>nep_core.h</code>)</strong></summary>
 
-Build the `CAP_NONE` core as an embeddable `RLFX v1` shared library (`9` static regions, `49.8 KB`):
+Build the `CAP_NONE` core as an embeddable `RLFX v1` shared library (`9` static regions, `53.9 kB`):
 
 ```bash
 ./scripts/build.sh shared
@@ -229,18 +229,18 @@ Exports 9 functions returning `rul_abi_result_t` (fail-closed boundary codes `-1
 
 ## Benchmarks
 
-Measured on Linux `x86_64` (release `build/nepd`, `426.8 KB` native AVX2 binary, `54 / 64` static Rul regions):
+Measured with the `nepd 0.2.1` `x86_64` binary built by CI (Rul `1.3.1`, `570.2 kB` = 570,224 bytes, `54 / 64` static Rul regions) on an Intel Core i7-1195G7 @ 2.90 GHz (8 threads, 23 GiB RAM, Linux 7.3.8). The machine was not idle (1-minute load average `7`–`11`). Each value is the median of 5 complete runs of the E2E suite (per run: 100 context, 50 recall and 50 ingest requests, 120 runs of each hook). Median server `VmRSS` after the HTTP tests was `49,240 kB` (about `48 MiB`).
 
 | Workload | p50 | p95 | Notes |
 | :--- | ---: | ---: | :--- |
-| `GET /v1/context/{entity_id}` | `0.09 ms` | `0.15 ms` | `O(1)` Tier 0 hot summary + top core facts |
-| `POST /v1/recall` (500 memories, hybrid) | `0.68 ms` | `1.81 ms` | Zero LLM calls; `0.6–0.7 ms` when embed breaker is open |
-| `POST /v1/ingest` | `0.16 ms` | `0.33 ms` | `202 Accepted`; `0% SQLITE_BUSY` under 16-thread mixed R+W load |
-| `nepd hook session-start` (cold start, seeded DB) | `1.82 ms` | `2.09 ms` | Full `fork` + `exec` + SQLite read (120 runs) |
-| `nepd hook pre-invocation` (cold start, seeded DB) | `2.36 ms` | `2.72 ms` | Full `fork` + `exec` + hybrid recall (120 runs) |
-| `nepd hook on-stop` (cold start, 2 steps) | `2.69 ms` | `3.53 ms` | Full `fork` + `exec` + PII check + SQLite write |
+| `GET /v1/context/{entity_id}` | `0.24 ms` | `0.41 ms` | `O(1)` Tier 0 hot summary + top core facts |
+| `POST /v1/recall` (500 memories, hybrid) | `2.87 ms` | `4.43 ms` | Zero LLM calls; `1.2 ms` when embed breaker is open (one probe per run) |
+| `POST /v1/ingest` | `0.46 ms` | `0.80 ms` | `202 Accepted`; `0% SQLITE_BUSY` under 12-thread mixed R+W load |
+| `nepd hook session-start` (cold start, seeded DB) | `6.04 ms` | `8.07 ms` | Full `fork` + `exec` + SQLite read (120 runs) |
+| `nepd hook pre-invocation` (cold start, seeded DB) | `6.76 ms` | `7.95 ms` | Full `fork` + `exec` + hybrid recall (120 runs) |
+| `nepd hook on-stop` (cold start, 2 steps) | `6.19 ms` | `8.88 ms` | Full `fork` + `exec` + PII check + SQLite write |
 
-Verification suite: `21/21` static `O(N)` module checks, `102/102` bit-exact `Tier 0 == Native AOT` differential assertions, `83/83` C-ABI checks, and full HTTP/MCP/Hook E2E tests.
+Verification suite: `24/24` static `O(N)` module checks, `104/104` bit-exact `Tier 0 == Native AOT` differential assertions, `83/83` C-ABI checks, and full HTTP/MCP/Hook E2E tests.
 
 ### LongMemEval-S Retrieval (`n = 470`, `$0` API cost)
 
@@ -256,7 +256,7 @@ Pure session-level retrieval evaluated locally on [LongMemEval-S](benchmarks/LON
 | `agentmemory-bm25` (`v0.9.16`, in-process) | `88.3%` | `95.1%` | `98.5%` | `74.1%` | `72.5%` | `244.6 MB` |
 | `agentmemory-hybrid` (`v0.9.16`, in-process) | `95.3%` | `98.5%` | `99.4%` | `88.1%` | `88.2%` | `290.6 MB` |
 
-See [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md) for full methodology, per-question-type breakdown, PII guardrail accounting (`1.24%` chunks rejected), latency/DB telemetry, and reproduction steps. *(Measures retrieval recall only, not end-to-end LLM QA accuracy. All rows are the median of 5 runs. Peak RSS is not like-for-like: NEP rows count only the `nepd` server process, `agentmemory` rows count the whole Bun harness process, including the runtime and question data. Sq8 fast-scan is off by default (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`): QA measured it `~11–25%` slower at p50; this benchmark shows no reliable latency difference. See the benchmark page.)*
+See [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md) for full methodology, per-question-type breakdown, PII guardrail accounting (`1.24%` chunks rejected), latency/DB telemetry, and reproduction steps. *(Measured with `nepd v0.1.0` (`b950c92`), not re-run for this release. Measures retrieval recall only, not end-to-end LLM QA accuracy. All rows are the median of 5 runs. Peak RSS is not like-for-like: NEP rows count only the `nepd` server process, `agentmemory` rows count the whole Bun harness process, including the runtime and question data. Sq8 fast-scan is off by default (`NEP_SQ8_FAST_SCAN_THRESHOLD=0`): QA measured it `~11–25%` slower at p50; this benchmark shows no reliable latency difference. See the benchmark page.)*
 
 ## Build from Source
 

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
 ### Added
 - Without an LLM, `content` saved with no `facts` is now stored as `episodic` fact(s), recallable at once, instead of only an episode; text over 8192 bytes is split, identical content is not stored twice (#29).
 - Recall across entities: `entity_id` `"*"` on `POST /v1/recall`, MCP `memory_recall` and `nepd recall` (also `--all-entities`); every hit reports its real `entity_id` (#28).
@@ -28,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nepd import` no longer lets a superseded record hide its replacement when both have the same entity, text and creation second and are in the same file (#27).
 - `nepd import` exits 1 with `"status":"error"` when the database refuses a write (#27).
 - `nepd recall --limit N` was ignored and always returned up to 8 results (#34). The MCP schema, `--help` and READMEs now state the real cap: 30 results without an embedder, 60 with one.
+
+### Known limitations
+- Content-only saves slow down as one entity grows, because the duplicate lookup scans its active facts (#35).
+- MCP `memory_recall` can return `response_too_large` for long stored content; a lower limit or `POST /v1/recall` works (#36).
+- With an embedder configured, memories saved through `/mcp` are not embedded; they are recallable by full text only (#37).
+- Importing another agentmemory export into a database that already has data can close a current record (#39). Importing that same file again usually restores it; the exception is a session memory with the same entity, content and creation second as a superseded memory.
 
 ## [0.2.0] - 2026-12-24
 
@@ -68,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Async Extraction & Multi-Tenancy**: Sliding-window debounce queue (`30 s` / `6` messages / `session_end`), 1-call structured LLM extractor (OpenAI-compatible & Gemini), HTTP/TLS embedding client (Ollama / OpenAI / Gemini) with SSRF guards, secret zeroization, circuit breaker & offline FTS5 fallback, and multi-tenant LRU SQLite WAL pool (`--data-dir`, `X-Tenant-Id`).
 - **MCP Server, CLI Hooks, Qdrant & C-ABI**: Dual-transport MCP server (`nepd mcp` over `stdio` and `POST /mcp` Streamable HTTP, 5 tools), CLI lifecycle hooks (`nepd hook session-start|pre-invocation|on-stop`) with ready-made plugin in `plugins/nep/`, optional Qdrant REST adapter, `RLFX v1` C-ABI shared library (`libnep_core.so` + `nep_core.h`, `83/83` boundary checks), and 4-target AOT release binaries (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`).
 
-[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/creditbird/nep/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/creditbird/nep/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/creditbird/nep/releases/tag/v0.1.0

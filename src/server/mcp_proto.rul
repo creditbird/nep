@@ -129,7 +129,7 @@ data seg 0 {
   S_E_INTERNAL = "-32603,\"message\":\"Internal error\"}}"
   S_NULL = "null"
   S_INIT_A = "{\"protocolVersion\":\""
-  S_INIT_B = "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"nep\",\"version\":\"0.2.0\"}}}"
+  S_INIT_B = "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"nep\",\"version\":\"0.2.1\"}}}"
   S_RPC_END = "}"
   S_WRAP_A = ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\""
   S_WRAP_OK = "\"}],\"isError\":false}}"
