@@ -396,6 +396,13 @@ proof auto rule=func_sig target=70 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=71 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=72 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=73 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=74 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=75 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=76 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=77 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=78 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=79 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=80 lo=2 hi=i64,i64 witness=i64
 
 # Imported function region effects
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -474,6 +481,13 @@ func_region_effect func=70 slot=0 pre=owned post=owned
 func_region_effect func=71 slot=0 pre=owned post=owned
 func_region_effect func=72 slot=0 pre=owned post=owned
 func_region_effect func=73 slot=0 pre=owned post=owned
+func_region_effect func=74 slot=0 pre=owned post=owned
+func_region_effect func=75 slot=0 pre=owned post=owned
+func_region_effect func=76 slot=0 pre=owned post=owned
+func_region_effect func=77 slot=0 pre=owned post=owned
+func_region_effect func=78 slot=0 pre=owned post=owned
+func_region_effect func=79 slot=0 pre=owned post=owned
+func_region_effect func=80 slot=0 pre=owned post=owned
 
 # Func 33: sext32(v)
 Func 33
@@ -3172,6 +3186,9 @@ local %found = 22
 local %end = 23
 local %cend = 24
 local %mng = 25
+local %chg = 26
+local %i = 27
+local %aend = 28
 
 %end = 0
 %cend = 0
@@ -3274,16 +3291,18 @@ Else
       %a_off = Call json::node_off(%n2)
       %a_len = Call json::node_len(%n2)
       %a_sz = Call json::node_size(%n2)
-      # Scan the array for a hook invocation matching "nepd" + spaces + "hook" + spaces + <mode>.
-      # Managed commands (optionally with a binary path prefix like /usr/local/bin/nepd, extra spaces,
-      # redirections, or trailing shell chains) are upgraded in place. Other custom mentions are left
-      # unchanged and reported as 1 so the caller surfaces "unchanged".
-      $f62_aend = Add %a_off %a_len
-      %lim = Sub $f62_aend %nlen
+      # Scan the array for every hook invocation matching "nepd" + spaces + "hook" + spaces + <mode>.
+      # All managed commands (optionally with a binary path prefix like /usr/local/bin/nepd, extra spaces,
+      # redirections, or trailing shell chains) are upgraded in place. Other custom invocations are left
+      # unchanged and reported as 1 so the caller surfaces "unchanged". Text that only mentions the hook
+      # (an echo argument, a comment, a quoted string) is not a hook.
+      %aend = Add %a_off %a_len
+      %lim = Sub %aend %nlen
       $f62_moff = Add %noff 10
       $f62_mlen = Sub %nlen 10
       %si = Add %a_off 1
       %found = 0
+      %chg = 0
       Block
         Loop
           $f62_past = CmpGt %si %lim
@@ -3292,7 +3311,7 @@ Else
           $f62_c0 = Cast $f62_b0
           $f62_isn = CmpEq $f62_c0 110
           If $f62_isn
-            %sj = Call 71(%si, $f62_aend, $f62_moff, $f62_mlen)
+            %sj = Call 71(%si, %aend, $f62_moff, $f62_mlen)
             $f62_hit = CmpGt %sj 0
             If $f62_hit
               # Verify the byte before "nepd" is a shell/JSON word boundary (reject e.g. "mynepd")
@@ -3321,17 +3340,45 @@ Else
               $f62_wcd = MaskOr $f62_wc $f62_wd2
               $f62_wef = MaskOr $f62_we $f62_wf2
               $f62_wabcd = MaskOr $f62_wab $f62_wcd
-              $f62_wbnd = MaskOr $f62_wabcd $f62_wef
+              $f62_wbnd0 = MaskOr $f62_wabcd $f62_wef
+              # or a quote / tab spelled as a JSON escape (\u0022, \u0027, \t)
+              $f62_edq = Call 77(%a_off, $f62_pp, 34)
+              $f62_esq = Call 77(%a_off, $f62_pp, 39)
+              $f62_tbp = Sub %si 2
+              $f62_tbd = Call 74($f62_tbp)
+              $f62_tbc = BitAnd $f62_tbd 65535
+              $f62_w14 = CmpGt $f62_edq 0
+              $f62_w15 = CmpGt $f62_esq 0
+              $f62_w16 = CmpEq $f62_tbc 9
+              $f62_w145 = MaskOr $f62_w14 $f62_w15
+              $f62_wesc = MaskOr $f62_w145 $f62_w16
+              $f62_wbnd = MaskOr $f62_wbnd0 $f62_wesc
               If $f62_wbnd
-                %found = 1
                 %mng = Call 72(%a_off, %si)
+                $f62_m1 = CmpEq %mng 1
+                If $f62_m1
+                  # quotes spelled \u0022 / \u0027 in the arguments cannot be rewritten safely
+                  $f62_uq = Call 78(%sj, %aend)
+                  $f62_huq = CmpEq $f62_uq 1
+                  If $f62_huq
+                    %mng = 0
+                  End
+                End
+                $f62_cust = CmpEq %mng 0
+                If $f62_cust
+                  $f62_run = Call 80(%a_off, %si)
+                  $f62_isrun = CmpEq $f62_run 1
+                  If $f62_isrun
+                    %found = 1
+                  End
+                End
                 $f62_do = CmpEq %mng 1
                 If $f62_do
                   # End of the old JSON string
                   %end = %sj
                   Block
                     Loop
-                      $f62_el = CmpLt %end $f62_aend
+                      $f62_el = CmpLt %end %aend
                       $f62_ed = MaskNot $f62_el
                       BrIf $f62_ed 1
                       $f62_eb = RegionLoad u8x1 0 %end
@@ -3341,7 +3388,7 @@ Else
                       %end = Add %end 1
                       $f62_ebs = CmpEq $f62_ec 92
                       If $f62_ebs
-                        $f62_er = CmpLt %end $f62_aend
+                        $f62_er = CmpLt %end %aend
                         If $f62_er
                           %end = Add %end 1
                         End
@@ -3385,15 +3432,36 @@ Else
                   %pos = Call 67(%sj, %end, %pos)
                   $f62_rest = Sub %flen %end
                   %pos = Call 48(%end, $f62_rest, %pos)
-                  $f62_wd = CmpEq %dry 0
-                  If $f62_wd
-                    %rc = Call 46(OFF_TARGET, %plen, %pos, MODE_PRIVATE)
-                    $f62_wf = CmpLt %rc 0
-                    If $f62_wf
-                      Return -1
+                  $f62_big = CmpGt %pos MAX_JSON_FILE
+                  If $f62_big
+                    Return -1
+                  End
+                  # Keep scanning the rewritten document: copy it back over the source
+                  $f62_slen = RegionLen 0
+                  $f62_short = CmpLt $f62_slen %pos
+                  If $f62_short
+                    $f62_grow = Sub %pos $f62_slen
+                    RegionGrow 0 $f62_grow
+                  End
+                  %i = 0
+                  Block
+                    Loop
+                      $f62_kl = CmpLt %i %pos
+                      $f62_kd = MaskNot $f62_kl
+                      BrIf $f62_kd 1
+                      $f62_kb = RegionLoad u8x1 5 %i
+                      RegionStore u8x1 0 %i $f62_kb
+                      %i = Add %i 1
+                      Br 0
                     End
                   End
-                  Return 0
+                  $f62_delta = Sub %pos %flen
+                  %flen = %pos
+                  %aend = Add %aend $f62_delta
+                  %lim = Add %lim $f62_delta
+                  $f62_nend = Add %end $f62_delta
+                  %si = Sub $f62_nend 1
+                  %chg = 1
                 End
               End
             End
@@ -3402,12 +3470,24 @@ Else
           Br 0
         End
       End
+      $f62_changed = CmpEq %chg 1
+      If $f62_changed
+        $f62_wd = CmpEq %dry 0
+        If $f62_wd
+          %rc = Call 46(OFF_TARGET, %plen, %flen, MODE_PRIVATE)
+          $f62_wf = CmpLt %rc 0
+          If $f62_wf
+            Return -1
+          End
+        End
+        Return %found
+      End
       $f62_seen = CmpEq %found 1
       If $f62_seen
         Return 1
       End
       # Append NEP hook entry right before closing ']'
-      %endp = Sub $f62_aend 1
+      %endp = Sub %aend 1
       %pos = Call 48(0, %endp, 0)
       $f62_ne4 = CmpGt %a_sz 0
       If $f62_ne4
@@ -3909,8 +3989,8 @@ Block
         Else
           $f67_dbo0 = Add V_CL_DB.off 1
           $f67_fmo0 = Add V_CL_FMT.off 1
-          $f67_isdb0 = Call 68(%ws, %wl, $f67_dbo0, 4)
-          $f67_isfm0 = Call 68(%ws, %wl, $f67_fmo0, 8)
+          $f67_isdb0 = Call 79(%ws, %wl, $f67_dbo0, 4)
+          $f67_isfm0 = Call 79(%ws, %wl, $f67_fmo0, 8)
           $f67_own0 = Add $f67_isdb0 $f67_isfm0
           $f67_no0 = CmpEq $f67_own0 0
           If $f67_no0
@@ -3950,8 +4030,8 @@ Block
           Else
             $f67_dbo = Add V_CL_DB.off 1
             $f67_fmo = Add V_CL_FMT.off 1
-            $f67_isdb = Call 68(%ws, %wl, $f67_dbo, 4)
-            $f67_isfm = Call 68(%ws, %wl, $f67_fmo, 8)
+            $f67_isdb = Call 79(%ws, %wl, $f67_dbo, 4)
+            $f67_isfm = Call 79(%ws, %wl, $f67_fmo, 8)
             $f67_own = Add $f67_isdb $f67_isfm
             $f67_o = CmpGt $f67_own 0
             If $f67_o
@@ -4173,7 +4253,6 @@ local %aend = 1
 local %moff = 2
 local %mlen = 3
 local %k = 4
-local %sp = 5
 # "nepd" (first 4 bytes of N_HK_SS)
 $f71_e1 = Add %p 4
 $f71_o1 = CmpGt $f71_e1 %aend
@@ -4189,71 +4268,32 @@ End
 # optional closing quote of a quoted path; Func 72 checks that it has a matching opener
 $f71_cq = Call 73(%p)
 %p = Add %p $f71_cq
-# 1+ spaces
-%sp = 0
-Block
-  Loop
-    $f71_l1 = CmpLt %p %aend
-    $f71_d1 = MaskNot $f71_l1
-    BrIf $f71_d1 1
-    $f71_b1 = RegionLoad u8x1 0 %p
-    $f71_c1 = Cast $f71_b1
-    $f71_is1 = CmpEq $f71_c1 32
-    $f71_ns1 = MaskNot $f71_is1
-    BrIf $f71_ns1 1
-    %p = Add %p 1
-    %sp = Add %sp 1
-    Br 0
-  End
-End
-$f71_z1 = CmpEq %sp 0
+# 1+ blanks, "hook" (bytes 5..9 of N_HK_SS), 1+ blanks, <mode>; each word may be quoted
+$f71_w1 = Call 75(%p, %aend, 1)
+$f71_z1 = CmpLt $f71_w1 0
 If $f71_z1
   Return -1
 End
-# "hook" (bytes 5..9 of N_HK_SS)
-$f71_e2 = Add %p 4
-$f71_o2 = CmpGt $f71_e2 %aend
-If $f71_o2
-  Return -1
-End
 $f71_hoff = Add N_HK_SS.off 5
-$f71_m2 = Call 68(%p, 4, $f71_hoff, 4)
-$f71_nm2 = CmpEq $f71_m2 0
-If $f71_nm2
-  Return -1
-End
-%p = $f71_e2
-# 1+ spaces
-%sp = 0
-Block
-  Loop
-    $f71_l2 = CmpLt %p %aend
-    $f71_d2 = MaskNot $f71_l2
-    BrIf $f71_d2 1
-    $f71_b2 = RegionLoad u8x1 0 %p
-    $f71_c2 = Cast $f71_b2
-    $f71_is2 = CmpEq $f71_c2 32
-    $f71_ns2 = MaskNot $f71_is2
-    BrIf $f71_ns2 1
-    %p = Add %p 1
-    %sp = Add %sp 1
-    Br 0
-  End
-End
-$f71_z2 = CmpEq %sp 0
+$f71_h = Call 76($f71_w1, %aend, $f71_hoff, 4)
+$f71_z2 = CmpLt $f71_h 0
 If $f71_z2
   Return -1
 End
-# <mode> + at least 1 trailing boundary byte inside json.src[..aend)
-%k = Add %p %mlen
+$f71_w2 = Call 75($f71_h, %aend, 1)
+$f71_z3 = CmpLt $f71_w2 0
+If $f71_z3
+  Return -1
+End
+%k = Call 76($f71_w2, %aend, %moff, %mlen)
+$f71_z4 = CmpLt %k 0
+If $f71_z4
+  Return -1
+End
+# at least 1 trailing boundary byte inside json.src[..aend)
 $f71_o3 = CmpLt %k %aend
 $f71_no3 = MaskNot $f71_o3
 If $f71_no3
-  Return -1
-End
-$f71_m3 = Call 68(%p, %mlen, %moff, %mlen)
-$f71_nm3 = CmpEq $f71_m3 0
-If $f71_nm3
   Return -1
 End
 $f71_bb = RegionLoad u8x1 0 %k
@@ -4302,13 +4342,15 @@ End
 %q = 0
 $f72_after = Add %si 4
 $f72_cq = Call 73($f72_after)
-$f72_sqc = CmpEq $f72_cq 1
-If $f72_sqc
-  %q = 39
-End
-$f72_dqc = CmpEq $f72_cq 2
-If $f72_dqc
-  %q = 34
+$f72_hasq = CmpGt $f72_cq 0
+If $f72_hasq
+  $f72_qd = Call 74($f72_after)
+  %q = BitAnd $f72_qd 65535
+  # a shell-escaped quote (\') is not a quote: leave the command alone
+  $f72_shbs = CmpEq %q 92
+  If $f72_shbs
+    Return 0
+  End
 End
 $f72_b0 = RegionLoad u8x1 0 %p
 %ch = Cast $f72_b0
@@ -4316,7 +4358,8 @@ $f72_quoted = CmpGt %q 0
 If $f72_quoted
   # "nepd" must be the whole file name: preceded by '/' or by the opening quote itself
   $f72_n0 = CmpEq %ch 47
-  $f72_n1 = CmpEq %ch %q
+  $f72_ol = Call 77(%a_off, %p, %q)
+  $f72_n1 = CmpGt $f72_ol 0
   $f72_nok = MaskOr $f72_n0 $f72_n1
   $f72_nbad = MaskNot $f72_nok
   If $f72_nbad
@@ -4328,10 +4371,15 @@ If $f72_quoted
       If $f72_qlo
         Return 0
       End
+      $f72_len = Call 77(%a_off, %p, %q)
+      $f72_open = CmpGt $f72_len 0
+      If $f72_open
+        # step before the opening quote
+        %p = Sub %p $f72_len
+        Br 2
+      End
       $f72_qp = RegionLoad u8x1 0 %p
       %ch = Cast $f72_qp
-      $f72_open = CmpEq %ch %q
-      BrIf $f72_open 1
       $f72_x0 = CmpLt %ch 32
       $f72_x1 = CmpEq %ch 34
       $f72_x2 = CmpEq %ch 39
@@ -4345,23 +4393,6 @@ If $f72_quoted
       %p = Sub %p 1
       Br 0
     End
-  End
-  # step before the opening quote; a double quote is written \" inside the JSON string
-  %p = Sub %p 1
-  $f72_isdq = CmpEq %q 34
-  If $f72_isdq
-    $f72_dlo = CmpLt %p %a_off
-    If $f72_dlo
-      Return 0
-    End
-    $f72_dbb = RegionLoad u8x1 0 %p
-    $f72_dbc = Cast $f72_dbb
-    $f72_deq = CmpEq $f72_dbc 92
-    $f72_dne = MaskNot $f72_deq
-    If $f72_dne
-      Return 0
-    End
-    %p = Sub %p 1
   End
 End
 $f72_plain = CmpEq %q 0
@@ -4450,23 +4481,569 @@ If $f72_hp
 End
 End 1
 
-# Func 73: closing_quote_len(p) -> 1 for ' | 2 for \" (JSON-escaped) | 0, at json.src[p..]
+# Func 73: quote_len(p) -> length of the shell quote starting at json.src[p]: ' or \" or \u0022 / \u0027,
+# optionally after a shell backslash; 0 when there is none. A raw '"' ends the JSON string and is not one.
 Func 73
 local %p = 0
-$f73_b0 = RegionLoad u8x1 0 %p
-$f73_c0 = Cast $f73_b0
-$f73_sq = CmpEq $f73_c0 39
+local %d = 1
+local %ch = 2
+local %len = 3
+%d = Call 74(%p)
+%ch = BitAnd %d 65535
+%len = ShrU %d 16
+$f73_sq = CmpEq %ch 39
 If $f73_sq
+  Return %len
+End
+$f73_dq0 = CmpEq %ch 34
+$f73_esc = CmpGt %len 1
+$f73_dq = MaskAnd $f73_dq0 $f73_esc
+If $f73_dq
+  Return %len
+End
+$f73_bs = CmpEq %ch 92
+If $f73_bs
+  $f73_p2 = Add %p %len
+  $f73_d2 = Call 74($f73_p2)
+  $f73_c2 = BitAnd $f73_d2 65535
+  $f73_l2 = ShrU $f73_d2 16
+  $f73_s2 = CmpEq $f73_c2 39
+  $f73_t0 = CmpEq $f73_c2 34
+  $f73_t1 = CmpGt $f73_l2 1
+  $f73_t2 = MaskAnd $f73_t0 $f73_t1
+  $f73_q2 = MaskOr $f73_s2 $f73_t2
+  If $f73_q2
+    $f73_sum = Add %len $f73_l2
+    Return $f73_sum
+  End
+End
+End 0
+
+# Func 74: json_char(p) -> (encoded_len << 16) | code unit of the JSON string character at json.src[p]
+Func 74
+local %p = 0
+local %c = 1
+local %n = 2
+$f74_b0 = RegionLoad u8x1 0 %p
+%c = Cast $f74_b0
+$f74_bs = CmpEq %c 92
+$f74_nbs = MaskNot $f74_bs
+If $f74_nbs
+  $f74_one = BitOr 65536 %c
+  Return $f74_one
+End
+$f74_p1 = Add %p 1
+$f74_b1 = RegionLoad u8x1 0 $f74_p1
+%n = Cast $f74_b1
+$f74_isu = CmpEq %n 117
+If $f74_isu
+  $f74_p2 = Add %p 2
+  $f74_end = Add %p 6
+  $f74_v = Call 70($f74_p2, $f74_end, 4)
+  $f74_ok = CmpGt $f74_v -1
+  If $f74_ok
+    $f74_u = BitOr 393216 $f74_v
+    Return $f74_u
+  End
+End
+$f74_t = CmpEq %n 116
+If $f74_t
+  %n = 9
+End
+$f74_nl = CmpEq %n 110
+If $f74_nl
+  %n = 10
+End
+$f74_cr = CmpEq %n 114
+If $f74_cr
+  %n = 13
+End
+$f74_two = BitOr 131072 %n
+End $f74_two
+
+# Func 75: skip_blanks(p, aend, min) -> position after spaces / tabs, -1 when fewer than min were found
+Func 75
+local %p = 0
+local %aend = 1
+local %min = 2
+local %cnt = 3
+local %d = 4
+%cnt = 0
+Block
+  Loop
+    $f75_lt = CmpLt %p %aend
+    $f75_dn = MaskNot $f75_lt
+    BrIf $f75_dn 1
+    %d = Call 74(%p)
+    $f75_c = BitAnd %d 65535
+    $f75_sp = CmpEq $f75_c 32
+    $f75_tb = CmpEq $f75_c 9
+    $f75_ws = MaskOr $f75_sp $f75_tb
+    $f75_nws = MaskNot $f75_ws
+    BrIf $f75_nws 1
+    $f75_l = ShrU %d 16
+    %p = Add %p $f75_l
+    %cnt = Add %cnt 1
+    Br 0
+  End
+End
+$f75_few = CmpLt %cnt %min
+If $f75_few
+  Return -1
+End
+End %p
+
+# Func 76: match_word(p, aend, off, len) -> position after the word, optionally quoted, or -1
+Func 76
+local %p = 0
+local %aend = 1
+local %off = 2
+local %len = 3
+local %q = 4
+local %d = 5
+%q = 0
+$f76_oq = Call 73(%p)
+$f76_has = CmpGt $f76_oq 0
+If $f76_has
+  %d = Call 74(%p)
+  %q = BitAnd %d 65535
+  %p = Add %p $f76_oq
+End
+$f76_end = Add %p %len
+$f76_over = CmpGt $f76_end %aend
+If $f76_over
+  Return -1
+End
+$f76_m = Call 68(%p, %len, %off, %len)
+$f76_no = CmpEq $f76_m 0
+If $f76_no
+  Return -1
+End
+%p = $f76_end
+$f76_quoted = CmpGt %q 0
+If $f76_quoted
+  $f76_cq = Call 73(%p)
+  %d = Call 74(%p)
+  $f76_cc = BitAnd %d 65535
+  $f76_has2 = CmpGt $f76_cq 0
+  $f76_same = CmpEq $f76_cc %q
+  $f76_ok = MaskAnd $f76_has2 $f76_same
+  $f76_bad = MaskNot $f76_ok
+  If $f76_bad
+    Return -1
+  End
+  %p = Add %p $f76_cq
+End
+End %p
+
+# Func 77: quote_before(a_off, p, q) -> length of the quote q (34 or 39) that ends at json.src[p], else 0
+Func 77
+local %a_off = 0
+local %p = 1
+local %q = 2
+local %s = 3
+local %d = 4
+%s = Sub %p 5
+$f77_r6 = CmpLt %s %a_off
+$f77_h6 = MaskNot $f77_r6
+If $f77_h6
+  %d = Call 74(%s)
+  $f77_l6 = ShrU %d 16
+  $f77_c6 = BitAnd %d 65535
+  $f77_a6 = CmpEq $f77_l6 6
+  $f77_b6 = CmpEq $f77_c6 %q
+  $f77_m6 = MaskAnd $f77_a6 $f77_b6
+  If $f77_m6
+    Return 6
+  End
+End
+$f77_b0 = RegionLoad u8x1 0 %p
+$f77_c0 = Cast $f77_b0
+$f77_same = CmpEq $f77_c0 %q
+$f77_diff = MaskNot $f77_same
+If $f77_diff
+  Return 0
+End
+$f77_sq = CmpEq %q 39
+If $f77_sq
   Return 1
 End
-$f73_bs = CmpEq $f73_c0 92
-If $f73_bs
-  $f73_p1 = Add %p 1
-  $f73_b1 = RegionLoad u8x1 0 $f73_p1
-  $f73_c1 = Cast $f73_b1
-  $f73_dq = CmpEq $f73_c1 34
-  If $f73_dq
-    Return 2
+%s = Sub %p 1
+$f77_r2 = CmpLt %s %a_off
+If $f77_r2
+  Return 0
+End
+$f77_b1 = RegionLoad u8x1 0 %s
+$f77_c1 = Cast $f77_b1
+$f77_bs = CmpEq $f77_c1 92
+If $f77_bs
+  Return 2
+End
+End 0
+
+# Func 78: has_unicode_quote(p, end) -> 1 when the JSON string at p spells a quote as \u0022 or \u0027
+Func 78
+local %p = 0
+local %end = 1
+local %d = 2
+local %ch = 3
+local %len = 4
+Block
+  Loop
+    $f78_lt = CmpLt %p %end
+    $f78_dn = MaskNot $f78_lt
+    BrIf $f78_dn 1
+    %d = Call 74(%p)
+    %ch = BitAnd %d 65535
+    %len = ShrU %d 16
+    # raw '"' closes the JSON string
+    $f78_q = CmpEq %ch 34
+    $f78_raw = CmpEq %len 1
+    $f78_close = MaskAnd $f78_q $f78_raw
+    BrIf $f78_close 1
+    $f78_u = CmpEq %len 6
+    $f78_s = CmpEq %ch 39
+    $f78_any = MaskOr $f78_q $f78_s
+    $f78_hit = MaskAnd $f78_u $f78_any
+    If $f78_hit
+      Return 1
+    End
+    %p = Add %p %len
+    Br 0
+  End
+End
+End 0
+
+# Func 79: flag_word_eq(src_off, src_len, data_off, data_len) -> src_word_eq ignoring one pair of quotes
+Func 79
+local %so = 0
+local %sl = 1
+local %do = 2
+local %dl = 3
+local %q = 4
+%q = Call 73(%so)
+$f79_has = CmpGt %q 0
+If $f79_has
+  $f79_two = Add %q %q
+  $f79_long = CmpGt %sl $f79_two
+  If $f79_long
+    %so = Add %so %q
+    %sl = Sub %sl $f79_two
+  End
+End
+$f79_r = Call 68(%so, %sl, %do, %dl)
+End $f79_r
+
+# Func 80: runs_hook(a_off, si) -> 1 when the "nepd" at si is run by the shell, 0 when the command only
+# mentions it (echo / printf argument, comment, quoted string). Unsure shapes count as run.
+Func 80
+local %a_off = 0
+local %si = 1
+local %p = 2
+local %n = 3
+local %k = 4
+local %d = 5
+local %ch = 6
+local %len = 7
+local %q = 8
+local %cw = 9
+local %h = 10
+local %wl = 11
+local %eq = 12
+local %first = 13
+local %last = 14
+local %prevc = 15
+local %sh = 16
+local %scr = 17
+local %com = 18
+local %end = 19
+local %reset = 20
+local %add = 21
+local %res = 22
+# start of the JSON string: the nearest '"' preceded by an even number of backslashes
+%p = Sub %si 1
+Block
+  Loop
+    $f80_lo = CmpLt %p %a_off
+    BrIf $f80_lo 1
+    $f80_b = RegionLoad u8x1 0 %p
+    $f80_c = Cast $f80_b
+    $f80_isq = CmpEq $f80_c 34
+    If $f80_isq
+      %n = 0
+      %k = Sub %p 1
+      Block
+        Loop
+          $f80_klo = CmpLt %k %a_off
+          BrIf $f80_klo 1
+          $f80_kb = RegionLoad u8x1 0 %k
+          $f80_kc = Cast $f80_kb
+          $f80_kbs = CmpEq $f80_kc 92
+          $f80_knb = MaskNot $f80_kbs
+          BrIf $f80_knb 1
+          %n = Add %n 1
+          %k = Sub %k 1
+          Br 0
+        End
+      End
+      $f80_odd = BitAnd %n 1
+      $f80_even = CmpEq $f80_odd 0
+      BrIf $f80_even 2
+    End
+    %p = Sub %p 1
+    Br 0
+  End
+End
+%p = Add %p 1
+%q = 0
+%cw = 0
+%h = 0
+%wl = 0
+%eq = 0
+%first = 0
+%last = 0
+%prevc = 0
+%sh = 0
+%scr = 0
+%com = 0
+Block
+  Loop
+    $f80_lt = CmpLt %p %si
+    $f80_dn = MaskNot $f80_lt
+    BrIf $f80_dn 1
+    %d = Call 74(%p)
+    %ch = BitAnd %d 65535
+    %len = ShrU %d 16
+    %p = Add %p %len
+    %end = 0
+    %reset = 0
+    %add = 0
+    $f80_incom = CmpEq %com 1
+    If $f80_incom
+      $f80_cnl = CmpEq %ch 10
+      If $f80_cnl
+        %com = 0
+        %reset = 1
+      End
+    Else
+      $f80_inq = CmpGt %q 0
+      If $f80_inq
+        # "$( )" and backticks run inside double quotes
+        $f80_dq = CmpEq %q 34
+        $f80_bt = CmpEq %ch 96
+        $f80_dl = CmpEq %ch 36
+        $f80_nb = RegionLoad u8x1 0 %p
+        $f80_nc = Cast $f80_nb
+        $f80_par = CmpEq $f80_nc 40
+        $f80_sub0 = MaskAnd $f80_dl $f80_par
+        $f80_sub1 = MaskOr $f80_bt $f80_sub0
+        $f80_sub = MaskAnd $f80_dq $f80_sub1
+        If $f80_sub
+          Return 1
+        End
+        $f80_close = CmpEq %ch %q
+        If $f80_close
+          %q = 0
+        Else
+          $f80_bs0 = CmpEq %ch 92
+          $f80_bs = MaskAnd $f80_bs0 $f80_dq
+          If $f80_bs
+            %d = Call 74(%p)
+            $f80_sl = ShrU %d 16
+            %p = Add %p $f80_sl
+          Else
+            %add = 1
+          End
+        End
+      Else
+        $f80_scq = CmpEq %ch %scr
+        If $f80_scq
+          %scr = 0
+          %end = 1
+        Else
+          $f80_o0 = CmpEq %ch 34
+          $f80_o1 = CmpEq %ch 39
+          $f80_open = MaskOr $f80_o0 $f80_o1
+          If $f80_open
+            # the string given to sh -c / eval is itself a command line
+            $f80_w0 = CmpEq %wl 0
+            $f80_s0 = CmpEq %scr 0
+            $f80_shc0 = CmpEq %sh 1
+            $f80_shc1 = CmpEq %prevc 1
+            $f80_shc = MaskAnd $f80_shc0 $f80_shc1
+            $f80_ev = CmpEq %cw 3125404
+            $f80_se = MaskOr $f80_shc $f80_ev
+            $f80_s1 = MaskAnd $f80_w0 $f80_s0
+            $f80_isscr = MaskAnd $f80_s1 $f80_se
+            If $f80_isscr
+              %scr = %ch
+              %reset = 1
+            Else
+              %q = %ch
+            End
+          Else
+            $f80_esc = CmpEq %ch 92
+            If $f80_esc
+              %d = Call 74(%p)
+              %ch = BitAnd %d 65535
+              $f80_el = ShrU %d 16
+              %p = Add %p $f80_el
+              %add = 1
+            Else
+              $f80_sp = CmpEq %ch 32
+              $f80_tb = CmpEq %ch 9
+              $f80_ws = MaskOr $f80_sp $f80_tb
+              If $f80_ws
+                %end = 1
+              Else
+                $f80_r0 = CmpEq %ch 59
+                $f80_r1 = CmpEq %ch 124
+                $f80_r2 = CmpEq %ch 38
+                $f80_r3 = CmpEq %ch 10
+                $f80_r4 = CmpEq %ch 40
+                $f80_r5 = CmpEq %ch 41
+                $f80_r6 = CmpEq %ch 96
+                $f80_r01 = MaskOr $f80_r0 $f80_r1
+                $f80_r23 = MaskOr $f80_r2 $f80_r3
+                $f80_r45 = MaskOr $f80_r4 $f80_r5
+                $f80_r0123 = MaskOr $f80_r01 $f80_r23
+                $f80_r456 = MaskOr $f80_r45 $f80_r6
+                $f80_sep = MaskOr $f80_r0123 $f80_r456
+                If $f80_sep
+                  %reset = 1
+                Else
+                  $f80_hs = CmpEq %ch 35
+                  $f80_hw = CmpEq %wl 0
+                  $f80_hc = MaskAnd $f80_hs $f80_hw
+                  If $f80_hc
+                    %com = 1
+                  Else
+                    %add = 1
+                  End
+                End
+              End
+            End
+          End
+        End
+      End
+    End
+    # accumulate the current word: a hash of its base name, "=", first and last character
+    $f80_isadd = CmpEq %add 1
+    If $f80_isadd
+      $f80_w1 = CmpEq %wl 0
+      If $f80_w1
+        %first = %ch
+      End
+      %last = %ch
+      %wl = Add %wl 1
+      $f80_iseq = CmpEq %ch 61
+      If $f80_iseq
+        %eq = 1
+      End
+      $f80_sl2 = CmpEq %ch 47
+      If $f80_sl2
+        %h = 0
+      Else
+        $f80_m = Mul %h 31
+        $f80_a = Add $f80_m %ch
+        %h = BitAnd $f80_a 16777215
+      End
+    End
+    $f80_e1 = CmpEq %end 1
+    $f80_e2 = CmpEq %reset 1
+    $f80_eow = MaskOr $f80_e1 $f80_e2
+    If $f80_eow
+      $f80_has = CmpGt %wl 0
+      If $f80_has
+        $f80_n0 = CmpEq %h 3669
+        $f80_n1 = CmpEq %h 3016404
+        $f80_n2 = CmpEq %h 120911
+        $f80_n3 = CmpEq %h 3075986
+        $f80_n01 = MaskOr $f80_n0 $f80_n1
+        $f80_n23 = MaskOr $f80_n2 $f80_n3
+        $f80_isn = MaskOr $f80_n01 $f80_n23
+        If $f80_isn
+          %sh = 1
+        End
+        $f80_nocw = CmpEq %cw 0
+        $f80_noeq = CmpEq %eq 0
+        $f80_setcw = MaskAnd $f80_nocw $f80_noeq
+        If $f80_setcw
+          %cw = %h
+        End
+        %prevc = 0
+        $f80_fd = CmpEq %first 45
+        $f80_lc = CmpEq %last 99
+        $f80_dc = MaskAnd $f80_fd $f80_lc
+        If $f80_dc
+          %prevc = 1
+        End
+      End
+      %wl = 0
+      %h = 0
+      %eq = 0
+    End
+    If $f80_e2
+      %cw = 0
+      %sh = 0
+      %prevc = 0
+    End
+    Br 0
+  End
+End
+$f80_endcom = CmpEq %com 1
+If $f80_endcom
+  Return 0
+End
+$f80_echo = CmpEq %cw 3107365
+$f80_printf = CmpEq %cw 9872217
+$f80_text = MaskOr $f80_echo $f80_printf
+$f80_ntext = MaskNot $f80_text
+%res = 0
+If $f80_ntext
+  %res = 1
+End
+$f80_inq2 = CmpGt %q 0
+$f80_plain = MaskNot $f80_inq2
+If $f80_plain
+  Return %res
+End
+# inside quotes: run only as a quoted path ("…/nepd" hook) or when the quote never closes
+%p = Add %si 4
+%d = Call 74(%p)
+$f80_ac = BitAnd %d 65535
+$f80_aq = Call 73(%p)
+$f80_a1 = CmpGt $f80_aq 0
+$f80_a2 = CmpEq $f80_ac %q
+$f80_path = MaskAnd $f80_a1 $f80_a2
+If $f80_path
+  Return %res
+End
+Block
+  Loop
+    %d = Call 74(%p)
+    %ch = BitAnd %d 65535
+    %len = ShrU %d 16
+    $f80_tq = CmpEq %ch 34
+    $f80_tr = CmpEq %len 1
+    $f80_term = MaskAnd $f80_tq $f80_tr
+    If $f80_term
+      Return 1
+    End
+    $f80_shut = CmpEq %ch %q
+    If $f80_shut
+      Return 0
+    End
+    %p = Add %p %len
+    $f80_tbs = CmpEq %ch 92
+    $f80_tdq = CmpEq %q 34
+    $f80_tsk = MaskAnd $f80_tbs $f80_tdq
+    If $f80_tsk
+      %d = Call 74(%p)
+      $f80_tl = ShrU %d 16
+      %p = Add %p $f80_tl
+    End
+    Br 0
   End
 End
 End 0
