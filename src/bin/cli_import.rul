@@ -1,0 +1,2892 @@
+# NEP CLI import: `nepd import <file> [--db <path>] [--format nep|agentmemory] [--entity <id>] [--dry-run]`
+# Nothing is dropped silently: every record read is counted as imported, updated or skipped with a
+# reason, and record types with no destination are listed under "not_imported".
+# Capability: CLOCK|STDIO|FS_READ|FS_WRITE|FFI|DIVERGE (0 owned regions)
+
+cap CLOCK|STDIO|FS_READ|FS_WRITE|FFI|DIVERGE
+default fg=1 pol=simd
+
+const ARG_MAX = 4000
+const MAX_JSON_FILE = 524288
+const MAX_TEXT = 32000
+const FLUSH_AT = 65536
+
+# srv.rx layout
+const OFF_DB = 4096
+const OFF_FILE = 12288
+const OFF_TMP = 32768
+const OFF_ENVN = 36864
+const OFF_ENTOPT = 40960
+const OFF_ENT = 49152
+const OFF_TEXT = 53248
+const OFF_SHORT = 86016
+const OFF_VF = 86144
+const OFF_SESS = 86272
+const OFF_SUBJ = 90112
+const OFF_PRED = 91136
+const OFF_OBJ = 92160
+const OFF_VU = 93184
+const OFF_ID = 93440
+
+# Counters and run state (json.stack, i64[256]; free after json::parse)
+# counts[kind*16 + col]
+const COL_READ = 0
+const COL_IMPORTED = 1
+const COL_UPDATED = 2
+const COL_DUPLICATE = 3
+const COL_PII = 4
+const COL_EMPTY = 5
+const COL_TOO_LONG = 6
+const COL_BAD_ENTITY = 7
+const COL_DELETED = 8
+const COL_NOT_OBJECT = 9
+const COL_DB_ERROR = 10
+const N_COLS = 11
+const KIND_MEM = 0
+const KIND_SUM = 1
+const KIND_SESS = 2
+const KIND_EDGE = 3
+const KIND_LESSON = 4
+const N_KINDS = 5
+const G_POS = 100
+const G_LISTED = 101
+const G_DRY = 102
+const G_AM = 103
+const G_NOW = 104
+const G_ENTOPT = 105
+const G_RULES = 106
+const N_SLOTS = 112
+
+const CLOCK_REALTIME = 0
+const AT_FDCWD = -100
+const ERR_ENOENT = -2
+const ERR_EINTR = -4
+const O_RDONLY = 0
+const SQLITE_ROW = 100
+const SQLITE_DONE = 101
+
+const JK_NUMBER = 4
+const JK_STRING = 5
+const JK_ARRAY = 6
+const JK_OBJECT = 7
+
+const ST_DEDUP = 40
+const ST_INS_MEM = 41
+const ST_UPS_SUM = 42
+const ST_INS_EP = 43
+const ST_INS_EDGE = 44
+const ST_DEDUP_EP = 45
+const ST_DEDUP_EDGE = 46
+const ST_SAME = 47
+const ST_CLOSE = 48
+const ST_DUP_CLOSED = 49
+
+import region json.src 0
+import region json.tape 1
+import region json.stack 2
+import region json.out 3
+import region srv.rx 4
+import region srv.tx 5
+import region srv.req_meta 6
+import region nep.hit_text 7
+import region sqlitx.handles 8
+import region sqlitx.sql 9
+import region sqlitx.buf 10
+import region sqlitx.null 11
+import region nep.scratch_a 12
+import region nep.scratch_b 13
+import region time_iso.src 14
+import region time_iso.out 15
+import region time_iso.meta 16
+
+import func http_wire::init 0
+import func http_wire::tx_append_i64 1
+import func json::init 2
+import func json::parse 3
+import func json::node_kind 4
+import func json::node_size 5
+import func json::obj_find_key 6
+import func json::arr_get 7
+import func json::read_i64 8
+import func json::unescape_str 9
+import func json::node_next 10
+import func nep_repo::open_db 11
+import func nep_repo::close_db 12
+import func nep_vn::normalize 13
+import func nep_guard::scan_pii 14
+import func time_iso::init 15
+import func time_iso::format_sec 16
+import func time_iso::parse 17
+import func time_iso::parsed_sec 18
+import func sqlitx::exec 19
+import func sqlitx::prepare 20
+import func sqlitx::bind_text 21
+import func sqlitx::bind_int64 22
+import func sqlitx::bind_double 23
+import func sqlitx::bind_null 24
+import func sqlitx::step 25
+import func sqlitx::reset 26
+import func sqlitx::clear_bindings 27
+import func sqlitx::finalize 28
+import func sqlitx::column_int64 29
+
+export func cli_import::run 74
+
+ffi 0 lib="libc.so.6" sym="getenv" params=ptr_nul ret=i64 worker_safe=true
+ffi 1 lib="libc.so.6" sym="strlen" params=i64 ret=i64 worker_safe=true
+ffi 2 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
+ffi 3 lib="libc.so.6" sym="mkdir" params=ptr_nul,i64 ret=i64 worker_safe=true
+
+proof auto rule=region_decl target=0 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=1 lo=0 hi=4194304 witness=i64:plain
+proof auto rule=region_decl target=2 lo=0 hi=256 witness=i64:plain
+proof auto rule=region_decl target=3 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=4 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=5 lo=0 hi=4194304 witness=u8:plain
+proof auto rule=region_decl target=6 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=7 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=8 lo=0 hi=64 witness=i64:plain
+proof auto rule=region_decl target=9 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=10 lo=0 hi=67108864 witness=u8:plain
+proof auto rule=region_decl target=11 lo=0 hi=16 witness=u8:plain
+proof auto rule=region_decl target=12 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=13 lo=0 hi=1048576 witness=u8:plain
+proof auto rule=region_decl target=14 lo=0 hi=65536 witness=u8:plain
+proof auto rule=region_decl target=15 lo=0 hi=64 witness=u8:plain
+proof auto rule=region_decl target=16 lo=0 hi=16 witness=i64:plain
+proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=2 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=3 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=5 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=6 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=7 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=8 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=9 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=10 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=11 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=12 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=13 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=14 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=15 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=16 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=17 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=18 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=19 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=20 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=21 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=22 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=23 lo=3 hi=i64,i64,f64 witness=i64
+proof auto rule=func_sig target=24 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=25 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=26 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=27 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=28 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=29 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=30 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=31 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=32 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=33 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=34 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=35 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=36 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=37 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=38 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=39 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=40 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=41 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=42 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=43 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=44 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=45 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=46 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=47 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=48 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=49 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=50 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=51 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=52 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=53 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=54 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=55 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=56 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=57 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=58 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=59 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=60 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=61 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=62 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=63 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=64 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=65 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=66 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=67 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=68 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=69 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=70 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=71 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=72 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=73 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=cli_import::run lo=1 hi=i64 witness=i64
+# Function region effects
+func_region_effect func=0 slots=4..=6 pre=owned post=owned
+func_region_effect func=1 slot=5 pre=owned post=owned
+func_region_effect func=2 slots=0..=3 pre=owned post=owned
+func_region_effect func=3 slots=0..=2 pre=owned post=owned
+func_region_effect func=4 slot=1 pre=owned post=owned
+func_region_effect func=5 slot=1 pre=owned post=owned
+func_region_effect func=6 slots=0,1,3 pre=owned post=owned
+func_region_effect func=7 slot=1 pre=owned post=owned
+func_region_effect func=8 slots=0,1 pre=owned post=owned
+func_region_effect func=9 slots=0,1,3 pre=owned post=owned
+func_region_effect func=10 slot=1 pre=owned post=owned
+func_region_effect func=11 slots=7..=11 pre=owned post=owned
+func_region_effect func=12 slot=8 pre=owned post=owned
+func_region_effect func=13 slots=12,13 pre=owned post=owned
+func_region_effect func=14 slot=12 pre=owned post=owned
+func_region_effect func=15 slots=14..=16 pre=owned post=owned
+func_region_effect func=16 slots=14..=16 pre=owned post=owned
+func_region_effect func=17 slots=14..=16 pre=owned post=owned
+func_region_effect func=18 slot=16 pre=owned post=owned
+func_region_effect func=19 slots=8,9,11 pre=owned post=owned
+func_region_effect func=20 slots=8,9,11 pre=owned post=owned
+func_region_effect func=21 slots=8,10 pre=owned post=owned
+func_region_effect func=22 slot=8 pre=owned post=owned
+func_region_effect func=23 slot=8 pre=owned post=owned
+func_region_effect func=24 slot=8 pre=owned post=owned
+func_region_effect func=25 slot=8 pre=owned post=owned
+func_region_effect func=26 slot=8 pre=owned post=owned
+func_region_effect func=27 slot=8 pre=owned post=owned
+func_region_effect func=28 slot=8 pre=owned post=owned
+func_region_effect func=29 slot=8 pre=owned post=owned
+func_region_effect func=30 slots=0..=16 pre=owned post=owned
+func_region_effect func=31 slots=0..=16 pre=owned post=owned
+func_region_effect func=32 slots=0..=16 pre=owned post=owned
+func_region_effect func=33 slots=0..=16 pre=owned post=owned
+func_region_effect func=34 slots=0..=16 pre=owned post=owned
+func_region_effect func=35 slots=0..=16 pre=owned post=owned
+func_region_effect func=36 slots=0..=16 pre=owned post=owned
+func_region_effect func=37 slots=0..=16 pre=owned post=owned
+func_region_effect func=38 slots=0..=16 pre=owned post=owned
+func_region_effect func=39 slots=0..=16 pre=owned post=owned
+func_region_effect func=40 slots=0..=16 pre=owned post=owned
+func_region_effect func=41 slots=0..=16 pre=owned post=owned
+func_region_effect func=42 slots=0..=16 pre=owned post=owned
+func_region_effect func=43 slots=0..=16 pre=owned post=owned
+func_region_effect func=44 slots=0..=16 pre=owned post=owned
+func_region_effect func=45 slots=0..=16 pre=owned post=owned
+func_region_effect func=46 slots=0..=16 pre=owned post=owned
+func_region_effect func=47 slots=0..=16 pre=owned post=owned
+func_region_effect func=48 slots=0..=16 pre=owned post=owned
+func_region_effect func=49 slots=0..=16 pre=owned post=owned
+func_region_effect func=50 slots=0..=16 pre=owned post=owned
+func_region_effect func=51 slots=0..=16 pre=owned post=owned
+func_region_effect func=52 slots=0..=16 pre=owned post=owned
+func_region_effect func=53 slots=0..=16 pre=owned post=owned
+func_region_effect func=54 slots=0..=16 pre=owned post=owned
+func_region_effect func=55 slots=0..=16 pre=owned post=owned
+func_region_effect func=56 slots=0..=16 pre=owned post=owned
+func_region_effect func=57 slots=0..=16 pre=owned post=owned
+func_region_effect func=58 slots=0..=16 pre=owned post=owned
+func_region_effect func=59 slots=0..=16 pre=owned post=owned
+func_region_effect func=60 slots=0..=16 pre=owned post=owned
+func_region_effect func=61 slots=0..=16 pre=owned post=owned
+func_region_effect func=62 slots=0..=16 pre=owned post=owned
+func_region_effect func=63 slots=0..=16 pre=owned post=owned
+func_region_effect func=64 slots=0..=16 pre=owned post=owned
+func_region_effect func=65 slots=0..=16 pre=owned post=owned
+func_region_effect func=66 slots=0..=16 pre=owned post=owned
+func_region_effect func=67 slots=0..=16 pre=owned post=owned
+func_region_effect func=68 slots=0..=16 pre=owned post=owned
+func_region_effect func=69 slots=0..=16 pre=owned post=owned
+func_region_effect func=70 slots=0..=16 pre=owned post=owned
+func_region_effect func=71 slots=0..=16 pre=owned post=owned
+func_region_effect func=72 slots=0..=16 pre=owned post=owned
+func_region_effect func=73 slots=0..=16 pre=owned post=owned
+func_region_effect func=cli_import::run slots=0..=16 pre=owned post=owned
+
+data seg 0 {
+  SEG_HOMEDB = "/.local/share/nep/memory.db"
+  SEG_DEFDB = "./nep.db"
+  ENV_HOME = "HOME"
+  ENV_DB = "NEP_DB"
+  F_DB = "--db"
+  F_FORMAT = "--format"
+  F_DRY = "--dry-run"
+  F_ENTITY = "--entity"
+  F_DASHES = "--"
+  FMT_NEP = "nep"
+  FMT_AM = "agentmemory"
+  V_AM = "agentmemory"
+  V_DEF_SESS = "import"
+  V_MEMDB = ":memory:"
+  V_EPOCH = "1970-01-01T00:00:00Z"
+  V_CTX = "\nContext: "
+
+  K_FORMAT = "format"
+  K_VERSION = "version"
+  K_SUMMARIES = "summaries"
+  K_MEMORIES = "memories"
+  K_LESSONS = "lessons"
+  K_SESSIONS = "sessions"
+  K_EDGES = "edges"
+  K_ENTITY_ID = "entity_id"
+  K_ENTITY_TYPE = "entity_type"
+  K_SUMMARY_TEXT = "summary_text"
+  K_FACT_TEXT = "fact_text"
+  K_CONTENT = "content"
+  K_TEXT = "text"
+  K_CONTEXT = "context"
+  K_PROJECT = "project"
+  K_CONCEPTS = "concepts"
+  K_TIER = "tier"
+  K_TYPE = "type"
+  K_CATEGORY = "category"
+  K_VALID_FROM = "valid_from"
+  K_VALID_UNTIL = "valid_until"
+  K_CREATED_AT = "created_at"
+  K_CREATEDAT = "createdAt"
+  K_UPDATEDAT = "updatedAt"
+  K_STARTEDAT = "startedAt"
+  K_ISLATEST = "isLatest"
+  K_DELETED = "deleted"
+  K_SUMMARY = "summary"
+  K_TITLE = "title"
+  K_FIRSTPROMPT = "firstPrompt"
+  K_ID = "id"
+  K_SESSION_ID = "session_id"
+  K_SUBJECT = "subject"
+  K_PREDICATE = "predicate"
+  K_OBJECT = "object"
+
+  T_CORE = "core"
+  T_PREF = "preference"
+  T_WORK = "working"
+  T_EPIS = "episodic"
+  T_DECISION = "decision"
+  T_FACT = "fact"
+  T_CONV = "convention"
+  V_CUST = "customer"
+
+  N_MEM = "memory"
+  N_SUM = "summary"
+  N_SESS = "session"
+  N_EDGE = "edge"
+  N_LESSON = "lesson"
+  P_MEM = "memories"
+  P_SUM = "summaries"
+  P_SESS = "sessions"
+  P_EDGE = "edges"
+  P_LESSON = "lessons"
+
+  C_READ = "read"
+  C_IMPORTED = "imported"
+  C_UPDATED = "updated"
+  C_DUPLICATE = "duplicate"
+  C_PII = "pii"
+  C_EMPTY = "empty_text"
+  C_TOO_LONG = "too_long"
+  C_BAD_ENTITY = "invalid_entity"
+  C_DELETED = "deleted"
+  C_NOT_OBJECT = "not_object"
+  C_DB_ERROR = "db_error"
+
+  R_API = "api_key"
+  R_CARD = "card_number"
+  R_SECRET = "password_or_otp"
+  R_SCAN = "scan_error"
+
+  J_OPEN = "{\"skipped_records\":["
+  J_REC_TYPE = "{\"type\":\""
+  J_REC_ID = "\",\"id\":\""
+  J_REC_REASON = "\",\"reason\":\""
+  J_REC_RULES = "\",\"rules\":\""
+  J_REC_END = "\"}"
+  J_COMMA = ","
+  J_FORMAT = "],\"format\":\""
+  J_DRY = "\",\"dry_run\":"
+  J_TRUE = "true"
+  J_FALSE = "false"
+  J_MEM = ",\"memories_imported\":"
+  J_SUM = ",\"summaries_imported\":"
+  J_SESS = ",\"sessions_imported\":"
+  J_EDGE = ",\"edges_imported\":"
+  J_LESSON = ",\"lessons_imported\":"
+  J_SKIPPED = ",\"skipped\":"
+  J_PII = ",\"pii_blocked\":"
+  J_COUNTS = ",\"counts\":{"
+  J_Q = "\""
+  J_OBJ = "\":{"
+  J_COLON = "\":"
+  J_CLOSE = "}"
+  J_NOT = "},\"not_imported\":{"
+  J_OK = "},\"status\":\"ok\"}\n"
+  J_FAIL = "},\"status\":\"error\"}\n"
+
+  SQL_BEGIN = "BEGIN IMMEDIATE"
+  SQL_COMMIT = "COMMIT"
+  SQL_ROLLBACK = "ROLLBACK"
+  Q_DEDUP = "SELECT id FROM memories WHERE entity_id=?1 AND fact_text=?2 AND ((?3 IS NULL AND valid_until IS NULL) OR valid_until=?3) LIMIT 1"
+  Q_SAME = "SELECT valid_until IS NULL FROM memories WHERE entity_id=?1 AND fact_text=?2 AND created_at=?3 ORDER BY (valid_until IS NULL) DESC LIMIT 1"
+  Q_CLOSE = "UPDATE memories SET valid_until=?4 WHERE entity_id=?1 AND fact_text=?2 AND created_at=?3 AND valid_until IS NULL"
+  Q_DUP_CLOSED = "SELECT id FROM memories WHERE entity_id=?1 AND fact_text=?2 AND valid_until IS NOT NULL LIMIT 1"
+  Q_DEDUP_EP = "SELECT id FROM episodes WHERE entity_id=?1 AND session_id=?2 AND raw_content=?3 LIMIT 1"
+  Q_DEDUP_EDGE = "SELECT id FROM memory_edges WHERE entity_id=?1 AND subject_name=?2 AND predicate=?3 AND object_name=?4 AND ((?5 IS NULL AND valid_until IS NULL) OR valid_until=?5) LIMIT 1"
+  Q_IMP_MEM = "INSERT INTO memories(entity_id,fact_text,fact_normalized,tier,access_count,last_accessed_at,feedback_weight,created_at,valid_from,valid_until) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"
+  Q_IMP_SUM = "INSERT INTO entity_summaries(entity_id,entity_type,summary_text,last_summarized_memory_id,updated_at) VALUES(?1,?2,?3,0,?4) ON CONFLICT(entity_id) DO UPDATE SET entity_type=excluded.entity_type,summary_text=excluded.summary_text,updated_at=excluded.updated_at"
+  Q_IMP_EP = "INSERT INTO episodes(entity_id,session_id,source_type,raw_content,reference_time,created_at) VALUES(?1,?2,'agentmemory',?3,?4,?5)"
+  Q_IMP_EDGE = "INSERT INTO memory_edges(entity_id,subject_name,predicate,object_name,memory_id,valid_until) SELECT ?1,?2,?3,?4,id,?5 FROM memories WHERE entity_id=?1 ORDER BY id DESC LIMIT 1"
+
+  E_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
+  E_FILE = "nepd import: cannot read input file (missing or exceeds 512 KiB limit)\n"
+  E_JSON = "nepd import: input is not a JSON object\n"
+  E_DB = "nepd: failed to open SQLite database\n"
+  E_COMMIT = "nepd import: incomplete, the database refused a write or the commit (see status and db_error)\n"
+}
+
+# ---------------------------------------------------------------- output
+
+# cli_import::flush
+Func 30
+local %pos = 0
+local %sent = 1
+local %n = 2
+%pos = RegionLoad i64x1 2 G_POS
+%sent = 0
+Block
+  Loop
+    $fl_lt = CmpLt %sent %pos
+    $fl_dn = MaskNot $fl_lt
+    BrIf $fl_dn 1
+    $fl_rem = Sub %pos %sent
+    %n = SysWrite 1 5 %sent $fl_rem
+    $fl_bad = CmpLt %n 1
+    If $fl_bad
+      $fl_ei = CmpEq %n ERR_EINTR
+      $fl_nei = MaskNot $fl_ei
+      If $fl_nei
+        RegionStore i64x1 2 G_POS 0
+        Return -1
+      End
+    Else
+      %sent = Add %sent %n
+    End
+    Br 0
+  End
+End
+RegionStore i64x1 2 G_POS 0
+End 0
+
+# put(seg_off, len): append a constant to stdout buffer
+# cli_import::put
+Func 31
+local %soff = 0
+local %slen = 1
+local %i = 2
+local %pos = 3
+%pos = RegionLoad i64x1 2 G_POS
+%i = 0
+Block
+  Loop
+    $pu_lt = CmpLt %i %slen
+    $pu_dn = MaskNot $pu_lt
+    BrIf $pu_dn 1
+    $pu_sp = Add %soff %i
+    $pu_b = ConstDataLoad u8x1 0 $pu_sp
+    RegionStore u8x1 5 %pos $pu_b
+    %pos = Add %pos 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+RegionStore i64x1 2 G_POS %pos
+End 0
+
+# cli_import::put_int
+Func 32
+local %v = 0
+$pi_pos = RegionLoad i64x1 2 G_POS
+$pi_new = Call http_wire::tx_append_i64(%v, $pi_pos)
+RegionStore i64x1 2 G_POS $pi_new
+End 0
+
+# cli_import::put_byte
+Func 33
+local %c = 0
+$pb_pos = RegionLoad i64x1 2 G_POS
+$pb_b = Cast u8x1 %c
+RegionStore u8x1 5 $pb_pos $pb_b
+$pb_new = Add $pb_pos 1
+RegionStore i64x1 2 G_POS $pb_new
+End 0
+
+# die(seg_off, len): constant message to stderr
+# cli_import::die
+Func 34
+local %soff = 0
+local %slen = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $di_lt = CmpLt %i %slen
+    $di_dn = MaskNot $di_lt
+    BrIf $di_dn 1
+    $di_sp = Add %soff %i
+    $di_b = ConstDataLoad u8x1 0 $di_sp
+    RegionStore u8x1 5 %i $di_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$di_n = SysWrite 2 5 0 %slen
+End 0
+
+# ---------------------------------------------------------------- buffers
+
+# cli_import::seg_to_rx
+Func 35
+local %soff = 0
+local %slen = 1
+local %dst = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $sr_lt = CmpLt %i %slen
+    $sr_dn = MaskNot $sr_lt
+    BrIf $sr_dn 1
+    $sr_sp = Add %soff %i
+    $sr_b = ConstDataLoad u8x1 0 $sr_sp
+    $sr_dp = Add %dst %i
+    RegionStore u8x1 4 $sr_dp $sr_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %slen
+
+# rx_is(off, len, seg_off, seg_len) -> 1 if equal
+# cli_import::rx_is
+Func 36
+local %off = 0
+local %len = 1
+local %soff = 2
+local %slen = 3
+local %i = 4
+$ri_ne = CmpEq %len %slen
+$ri_nne = MaskNot $ri_ne
+If $ri_nne
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $ri_lt = CmpLt %i %slen
+    $ri_dn = MaskNot $ri_lt
+    BrIf $ri_dn 1
+    $ri_p = Add %off %i
+    $ri_a = RegionLoad u8x1 4 $ri_p
+    $ri_sp = Add %soff %i
+    $ri_b = ConstDataLoad u8x1 0 $ri_sp
+    $ri_ac = Cast $ri_a
+    $ri_bc = Cast $ri_b
+    $ri_eq = CmpEq $ri_ac $ri_bc
+    $ri_df = MaskNot $ri_eq
+    If $ri_df
+      Return 0
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# key(obj, seg_off, len) -> node | -1
+# cli_import::key
+Func 37
+local %obj = 0
+local %soff = 1
+local %slen = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $ky_lt = CmpLt %i %slen
+    $ky_dn = MaskNot $ky_lt
+    BrIf $ky_dn 1
+    $ky_sp = Add %soff %i
+    $ky_b = ConstDataLoad u8x1 0 $ky_sp
+    RegionStore u8x1 3 %i $ky_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$ky_n = Call json::obj_find_key(%obj, 0, %slen)
+End $ky_n
+
+# str(node, dst, max) -> len (copied to srv.rx[dst..]) | 0 (absent, not a string, empty) | -1 (len >= max)
+# cli_import::str
+Func 38
+local %node = 0
+local %dst = 1
+local %max = 2
+local %len = 3
+local %i = 4
+$st_neg = CmpLt %node 0
+If $st_neg
+  Return 0
+End
+$st_k = Call json::node_kind(%node)
+$st_s = CmpEq $st_k JK_STRING
+$st_ns = MaskNot $st_s
+If $st_ns
+  Return 0
+End
+%len = Call json::unescape_str(%node, 0)
+$st_z = CmpLt %len 1
+If $st_z
+  Return 0
+End
+$st_fit = CmpLt %len %max
+$st_big = MaskNot $st_fit
+If $st_big
+  Return -1
+End
+%i = 0
+Block
+  Loop
+    $st_lt = CmpLt %i %len
+    $st_dn = MaskNot $st_lt
+    BrIf $st_dn 1
+    $st_b = RegionLoad u8x1 3 %i
+    $st_dp = Add %dst %i
+    RegionStore u8x1 4 $st_dp $st_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %len
+
+# field(obj, seg_off, seg_len) -> node of that key, or <0; read it with str()
+# cli_import::field
+Func 39
+local %obj = 0
+local %soff = 1
+local %slen = 2
+$fd_n = Call 37(%obj, %soff, %slen)
+End $fd_n
+
+# ---------------------------------------------------------------- sqlite
+
+# cli_import::bind_rx
+Func 40
+local %slot = 0
+local %idx = 1
+local %off = 2
+local %len = 3
+local %i = 4
+$br_neg = CmpLt %len 0
+If $br_neg
+  $br_r0 = Call sqlitx::bind_null(%slot, %idx)
+  Return $br_r0
+End
+$br_cap = RegionLen 10
+$br_short = CmpLt $br_cap %len
+If $br_short
+  $br_gd = Sub %len $br_cap
+  RegionGrow 10 $br_gd
+End
+%i = 0
+Block
+  Loop
+    $br_lt = CmpLt %i %len
+    $br_dn = MaskNot $br_lt
+    BrIf $br_dn 1
+    $br_sp = Add %off %i
+    $br_b = RegionLoad u8x1 4 $br_sp
+    RegionStore u8x1 10 %i $br_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$br_r = Call sqlitx::bind_text(%slot, %idx, %len)
+End $br_r
+
+# cli_import::sql_put
+Func 41
+local %soff = 0
+local %slen = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $sq_lt = CmpLt %i %slen
+    $sq_dn = MaskNot $sq_lt
+    BrIf $sq_dn 1
+    $sq_sp = Add %soff %i
+    $sq_b = ConstDataLoad u8x1 0 $sq_sp
+    RegionStore u8x1 9 %i $sq_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# cli_import::exec
+Func 42
+local %soff = 0
+local %slen = 1
+$ex_a = Call 41(%soff, %slen)
+$ex_r = Call sqlitx::exec(%slen)
+End $ex_r
+
+# cli_import::prep
+Func 43
+local %soff = 0
+local %slen = 1
+local %slot = 2
+$pr_a = Call 41(%soff, %slen)
+$pr_r = Call sqlitx::prepare(%slen, %slot)
+End $pr_r
+
+# cli_import::start
+Func 44
+local %slot = 0
+$sa_a = Call sqlitx::reset(%slot)
+$sa_b = Call sqlitx::clear_bindings(%slot)
+End 0
+
+# ---------------------------------------------------------------- record fields
+
+# valid_entity(off, len) -> 1 if 1..256 bytes, no '/', '\', control bytes, "." or ".."
+# cli_import::valid_entity
+Func 45
+local %off = 0
+local %len = 1
+local %i = 2
+local %ch = 3
+local %dots = 4
+$ve_lo = CmpLt %len 1
+$ve_hi = CmpGt %len 256
+$ve_bad = MaskOr $ve_lo $ve_hi
+If $ve_bad
+  Return 0
+End
+%i = 0
+%dots = 0
+Block
+  Loop
+    $ve_lt = CmpLt %i %len
+    $ve_dn = MaskNot $ve_lt
+    BrIf $ve_dn 1
+    $ve_p = Add %off %i
+    $ve_b = RegionLoad u8x1 4 $ve_p
+    %ch = Cast $ve_b
+    $ve_c1 = CmpLt %ch 32
+    $ve_c2 = CmpEq %ch 47
+    $ve_c3 = CmpEq %ch 92
+    $ve_c4 = CmpEq %ch 127
+    $ve_o1 = MaskOr $ve_c1 $ve_c2
+    $ve_o2 = MaskOr $ve_c3 $ve_c4
+    $ve_o = MaskOr $ve_o1 $ve_o2
+    If $ve_o
+      Return 0
+    End
+    $ve_dot = CmpEq %ch 46
+    If $ve_dot
+      %dots = Add %dots 1
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$ve_all = CmpEq %dots %len
+$ve_few = CmpLt %len 3
+$ve_nav = MaskAnd $ve_all $ve_few
+If $ve_nav
+  Return 0
+End
+End 1
+
+# is_word(ch) -> 1 for [A-Za-z0-9._-]
+# cli_import::is_word
+Func 46
+local %ch = 0
+$iw_d0 = CmpGt %ch 47
+$iw_d1 = CmpLt %ch 58
+$iw_d = MaskAnd $iw_d0 $iw_d1
+$iw_u0 = CmpGt %ch 64
+$iw_u1 = CmpLt %ch 91
+$iw_u = MaskAnd $iw_u0 $iw_u1
+$iw_l0 = CmpGt %ch 96
+$iw_l1 = CmpLt %ch 123
+$iw_l = MaskAnd $iw_l0 $iw_l1
+$iw_dot = CmpEq %ch 46
+$iw_dsh = CmpEq %ch 45
+$iw_und = CmpEq %ch 95
+$iw_a = MaskOr $iw_d $iw_u
+$iw_b = MaskOr $iw_l $iw_dot
+$iw_c = MaskOr $iw_dsh $iw_und
+$iw_ab = MaskOr $iw_a $iw_b
+$iw_ok = MaskOr $iw_ab $iw_c
+If $iw_ok
+  Return 1
+End
+End 0
+
+# sanitize(off, len): replace bytes outside [A-Za-z0-9._-] with '_'
+# cli_import::sanitize
+Func 47
+local %off = 0
+local %len = 1
+local %i = 2
+local %ch = 3
+%i = 0
+Block
+  Loop
+    $sn_lt = CmpLt %i %len
+    $sn_dn = MaskNot $sn_lt
+    BrIf $sn_dn 1
+    $sn_p = Add %off %i
+    $sn_b = RegionLoad u8x1 4 $sn_p
+    %ch = Cast $sn_b
+    $sn_w = Call 46(%ch)
+    $sn_no = CmpEq $sn_w 0
+    If $sn_no
+      $sn_u = Cast u8x1 95
+      RegionStore u8x1 4 $sn_p $sn_u
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# entity(item, use_concepts) -> len of srv.rx[OFF_ENT..] | -1 (supplied but invalid)
+# --entity wins; else entity_id, project, concepts[0] (memories), "agentmemory".
+# cli_import::entity
+Func 48
+local %item = 0
+local %concepts = 1
+local %node = 2
+local %len = 3
+local %i = 4
+$en_opt = RegionLoad i64x1 2 G_ENTOPT
+$en_has = CmpGt $en_opt 0
+If $en_has
+  %i = 0
+  Block
+    Loop
+      $en_lt = CmpLt %i $en_opt
+      $en_dn = MaskNot $en_lt
+      BrIf $en_dn 1
+      $en_sp = Add OFF_ENTOPT %i
+      $en_b = RegionLoad u8x1 4 $en_sp
+      $en_dp = Add OFF_ENT %i
+      RegionStore u8x1 4 $en_dp $en_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return $en_opt
+End
+%node = Call 37(%item, K_ENTITY_ID.off, K_ENTITY_ID.len)
+$en_m1 = CmpLt %node 0
+If $en_m1
+  %node = Call 37(%item, K_PROJECT.off, K_PROJECT.len)
+End
+# an empty project string counts as absent
+$en_p0 = CmpLt %node 0
+$en_p1 = MaskNot $en_p0
+If $en_p1
+  $en_k = Call json::node_kind(%node)
+  $en_ks = CmpEq $en_k JK_STRING
+  If $en_ks
+    $en_l = Call json::unescape_str(%node, 0)
+    $en_e = CmpEq $en_l 0
+    If $en_e
+      %node = -1
+    End
+  End
+End
+$en_m2 = CmpLt %node 0
+$en_uc = CmpEq %concepts 1
+$en_try = MaskAnd $en_m2 $en_uc
+If $en_try
+  $en_arr = Call 37(%item, K_CONCEPTS.off, K_CONCEPTS.len)
+  $en_a0 = CmpLt $en_arr 0
+  $en_a1 = MaskNot $en_a0
+  If $en_a1
+    $en_ak = Call json::node_kind($en_arr)
+    $en_aa = CmpEq $en_ak JK_ARRAY
+    If $en_aa
+      $en_an = Call json::node_size($en_arr)
+      $en_ag = CmpGt $en_an 0
+      If $en_ag
+        %node = Call json::arr_get($en_arr, 0)
+      End
+    End
+  End
+End
+$en_none = CmpLt %node 0
+If $en_none
+  $en_def = Call 35(V_AM.off, V_AM.len, OFF_ENT)
+  Return $en_def
+End
+%len = Call 38(%node, OFF_ENT, 129)
+$en_bad = CmpLt %len 1
+If $en_bad
+  Return -1
+End
+$en_v = Call 45(OFF_ENT, %len)
+$en_nv = CmpEq $en_v 0
+If $en_nv
+  Return -1
+End
+$en_s = Call 47(OFF_ENT, %len)
+End %len
+
+# pii(off, len) -> 0 clean | rule bitmask (1 api key, 2 card, 4 password/OTP, 8 scan error)
+# cli_import::pii
+Func 49
+local %off = 0
+local %len = 1
+local %i = 2
+local %rc = 3
+%i = 0
+Block
+  Loop
+    $pn_lt = CmpLt %i %len
+    $pn_dn = MaskNot $pn_lt
+    BrIf $pn_dn 1
+    $pn_sp = Add %off %i
+    $pn_b = RegionLoad u8x1 4 $pn_sp
+    RegionStore u8x1 12 %i $pn_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call nep_guard::scan_pii(0, %len)
+$pn_err = CmpLt %rc 0
+If $pn_err
+  %rc = 8
+End
+End %rc
+
+# ts(obj, seg_off, seg_len) -> epoch seconds | -1. Accepts a number (s or ms) or an ISO-8601 string.
+# cli_import::ts
+Func 50
+local %obj = 0
+local %soff = 1
+local %slen = 2
+local %node = 3
+local %len = 4
+local %i = 5
+local %v = 6
+%node = Call 37(%obj, %soff, %slen)
+$ts_m = CmpLt %node 0
+If $ts_m
+  Return -1
+End
+$ts_k = Call json::node_kind(%node)
+$ts_num = CmpEq $ts_k JK_NUMBER
+If $ts_num
+  %v = Call json::read_i64(%node)
+  $ts_ms = CmpGt %v 100000000000
+  If $ts_ms
+    %v = Div %v 1000
+  End
+  $ts_pos = CmpGt %v 0
+  If $ts_pos
+    Return %v
+  End
+  Return -1
+End
+$ts_str = CmpEq $ts_k JK_STRING
+$ts_nstr = MaskNot $ts_str
+If $ts_nstr
+  Return -1
+End
+%len = Call json::unescape_str(%node, 0)
+$ts_s0 = CmpLt %len 20
+$ts_s1 = CmpGt %len 40
+$ts_sz = MaskOr $ts_s0 $ts_s1
+If $ts_sz
+  Return -1
+End
+%i = 0
+Block
+  Loop
+    $ts_lt = CmpLt %i %len
+    $ts_dn = MaskNot $ts_lt
+    BrIf $ts_dn 1
+    $ts_b = RegionLoad u8x1 3 %i
+    RegionStore u8x1 14 %i $ts_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$ts_rc = Call time_iso::parse(0, %len)
+$ts_fail = CmpLt $ts_rc 0
+If $ts_fail
+  Return -1
+End
+$ts_sec = Call time_iso::parsed_sec()
+End $ts_sec
+
+# fmt_ts(epoch, dst) -> 20: write "YYYY-MM-DDTHH:MM:SSZ" to srv.rx[dst..]
+# cli_import::fmt_ts
+Func 51
+local %sec = 0
+local %dst = 1
+local %i = 2
+$ft_r = Call time_iso::format_sec(%sec)
+%i = 0
+Block
+  Loop
+    $ft_lt = CmpLt %i 20
+    $ft_dn = MaskNot $ft_lt
+    BrIf $ft_dn 1
+    $ft_b = RegionLoad u8x1 15 %i
+    $ft_dp = Add %dst %i
+    RegionStore u8x1 4 $ft_dp $ft_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 20
+
+# ---------------------------------------------------------------- skip report
+
+# cli_import::put_kind_name
+Func 52
+local %kind = 0
+local %plural = 1
+$kn_pl = CmpEq %plural 1
+$kn_0 = CmpEq %kind KIND_MEM
+If $kn_0
+  If $kn_pl
+    $kn_a = Call 31(P_MEM.off, P_MEM.len)
+  Else
+    $kn_b = Call 31(N_MEM.off, N_MEM.len)
+  End
+  Return 0
+End
+$kn_1 = CmpEq %kind KIND_SUM
+If $kn_1
+  If $kn_pl
+    $kn_c = Call 31(P_SUM.off, P_SUM.len)
+  Else
+    $kn_d = Call 31(N_SUM.off, N_SUM.len)
+  End
+  Return 0
+End
+$kn_2 = CmpEq %kind KIND_SESS
+If $kn_2
+  If $kn_pl
+    $kn_e = Call 31(P_SESS.off, P_SESS.len)
+  Else
+    $kn_f = Call 31(N_SESS.off, N_SESS.len)
+  End
+  Return 0
+End
+$kn_3 = CmpEq %kind KIND_EDGE
+If $kn_3
+  If $kn_pl
+    $kn_g = Call 31(P_EDGE.off, P_EDGE.len)
+  Else
+    $kn_h = Call 31(N_EDGE.off, N_EDGE.len)
+  End
+  Return 0
+End
+If $kn_pl
+  $kn_i = Call 31(P_LESSON.off, P_LESSON.len)
+Else
+  $kn_j = Call 31(N_LESSON.off, N_LESSON.len)
+End
+End 0
+
+# cli_import::put_col_name
+Func 53
+local %col = 0
+$cn_0 = CmpEq %col COL_READ
+If $cn_0
+  $cn_a = Call 31(C_READ.off, C_READ.len)
+  Return 0
+End
+$cn_1 = CmpEq %col COL_IMPORTED
+If $cn_1
+  $cn_b = Call 31(C_IMPORTED.off, C_IMPORTED.len)
+  Return 0
+End
+$cn_2 = CmpEq %col COL_UPDATED
+If $cn_2
+  $cn_c = Call 31(C_UPDATED.off, C_UPDATED.len)
+  Return 0
+End
+$cn_3 = CmpEq %col COL_DUPLICATE
+If $cn_3
+  $cn_d = Call 31(C_DUPLICATE.off, C_DUPLICATE.len)
+  Return 0
+End
+$cn_4 = CmpEq %col COL_PII
+If $cn_4
+  $cn_e = Call 31(C_PII.off, C_PII.len)
+  Return 0
+End
+$cn_5 = CmpEq %col COL_EMPTY
+If $cn_5
+  $cn_f = Call 31(C_EMPTY.off, C_EMPTY.len)
+  Return 0
+End
+$cn_6 = CmpEq %col COL_TOO_LONG
+If $cn_6
+  $cn_g = Call 31(C_TOO_LONG.off, C_TOO_LONG.len)
+  Return 0
+End
+$cn_7 = CmpEq %col COL_BAD_ENTITY
+If $cn_7
+  $cn_h = Call 31(C_BAD_ENTITY.off, C_BAD_ENTITY.len)
+  Return 0
+End
+$cn_8 = CmpEq %col COL_DELETED
+If $cn_8
+  $cn_i = Call 31(C_DELETED.off, C_DELETED.len)
+  Return 0
+End
+$cn_9 = CmpEq %col COL_NOT_OBJECT
+If $cn_9
+  $cn_j = Call 31(C_NOT_OBJECT.off, C_NOT_OBJECT.len)
+  Return 0
+End
+$cn_k = Call 31(C_DB_ERROR.off, C_DB_ERROR.len)
+End 0
+
+# put_id(item, index): record id restricted to [A-Za-z0-9._:-], else "#<index>". Never record text.
+# cli_import::put_id
+Func 54
+local %item = 0
+local %index = 1
+local %node = 2
+local %len = 3
+local %i = 4
+local %ch = 5
+$id_k0 = Call json::node_kind(%item)
+$id_obj = CmpEq $id_k0 JK_OBJECT
+%node = -1
+If $id_obj
+  %node = Call 37(%item, K_ID.off, K_ID.len)
+  $id_m = CmpLt %node 0
+  If $id_m
+    %node = Call 37(%item, K_SESSION_ID.off, K_SESSION_ID.len)
+  End
+End
+$id_n0 = CmpLt %node 0
+$id_n1 = MaskNot $id_n0
+If $id_n1
+  $id_k = Call json::node_kind(%node)
+  $id_num = CmpEq $id_k JK_NUMBER
+  If $id_num
+    $id_v = Call json::read_i64(%node)
+    $id_a = Call 32($id_v)
+    Return 0
+  End
+  %len = Call 38(%node, OFF_ID, 129)
+  $id_has = CmpGt %len 0
+  If $id_has
+    %i = 0
+    Block
+      Loop
+        $id_lt = CmpLt %i %len
+        $id_dn = MaskNot $id_lt
+        BrIf $id_dn 1
+        $id_p = Add OFF_ID %i
+        $id_b = RegionLoad u8x1 4 $id_p
+        %ch = Cast $id_b
+        $id_w = Call 46(%ch)
+        $id_col = CmpEq %ch 58
+        $id_isw = CmpEq $id_w 1
+        $id_ok = MaskOr $id_col $id_isw
+        $id_no = MaskNot $id_ok
+        If $id_no
+          %ch = 95
+        End
+        $id_c = Call 33(%ch)
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    Return 0
+  End
+End
+$id_h = Call 33(35)
+$id_x = Call 32(%index)
+End 0
+
+# cli_import::put_rules
+Func 55
+local %mask = 0
+local %any = 1
+%any = 0
+$ru_a0 = BitAnd %mask 1
+$ru_a = CmpEq $ru_a0 1
+If $ru_a
+  $ru_p1 = Call 31(R_API.off, R_API.len)
+  %any = 1
+End
+$ru_b0 = BitAnd %mask 2
+$ru_b = CmpEq $ru_b0 2
+If $ru_b
+  $ru_s2 = CmpEq %any 1
+  If $ru_s2
+    $ru_c2 = Call 33(43)
+  End
+  $ru_p2 = Call 31(R_CARD.off, R_CARD.len)
+  %any = 1
+End
+$ru_d0 = BitAnd %mask 4
+$ru_d = CmpEq $ru_d0 4
+If $ru_d
+  $ru_s3 = CmpEq %any 1
+  If $ru_s3
+    $ru_c3 = Call 33(43)
+  End
+  $ru_p3 = Call 31(R_SECRET.off, R_SECRET.len)
+  %any = 1
+End
+$ru_z = CmpEq %any 0
+If $ru_z
+  $ru_p4 = Call 31(R_SCAN.off, R_SCAN.len)
+End
+End 0
+
+# tally(kind, col, item, index): count one record; list it unless it was written or merely a repeat.
+# cli_import::tally
+Func 56
+local %kind = 0
+local %col = 1
+local %item = 2
+local %index = 3
+local %base = 4
+$ta_k = Mul %kind 16
+$ta_r = Add $ta_k COL_READ
+$ta_rv = RegionLoad i64x1 2 $ta_r
+$ta_rn = Add $ta_rv 1
+RegionStore i64x1 2 $ta_r $ta_rn
+$ta_c = Add $ta_k %col
+$ta_cv = RegionLoad i64x1 2 $ta_c
+$ta_cn = Add $ta_cv 1
+RegionStore i64x1 2 $ta_c $ta_cn
+$ta_q1 = CmpLt %col COL_PII
+$ta_q2 = CmpEq %col COL_DELETED
+$ta_quiet = MaskOr $ta_q1 $ta_q2
+If $ta_quiet
+  Return 0
+End
+$ta_n = RegionLoad i64x1 2 G_LISTED
+$ta_more = CmpGt $ta_n 0
+If $ta_more
+  $ta_cm = Call 31(J_COMMA.off, J_COMMA.len)
+End
+$ta_nn = Add $ta_n 1
+RegionStore i64x1 2 G_LISTED $ta_nn
+$ta_a = Call 31(J_REC_TYPE.off, J_REC_TYPE.len)
+$ta_b = Call 52(%kind, 0)
+$ta_d = Call 31(J_REC_ID.off, J_REC_ID.len)
+$ta_e = Call 54(%item, %index)
+$ta_f = Call 31(J_REC_REASON.off, J_REC_REASON.len)
+$ta_g = Call 53(%col)
+$ta_pii = CmpEq %col COL_PII
+If $ta_pii
+  $ta_h = Call 31(J_REC_RULES.off, J_REC_RULES.len)
+  $ta_m = RegionLoad i64x1 2 G_RULES
+  $ta_i = Call 55($ta_m)
+End
+$ta_j = Call 31(J_REC_END.off, J_REC_END.len)
+$ta_pos = RegionLoad i64x1 2 G_POS
+$ta_full = CmpGt $ta_pos FLUSH_AT
+If $ta_full
+  $ta_fl = Call 30()
+End
+End 0
+
+# ---------------------------------------------------------------- memories and lessons
+
+# tier(item) -> data seg offset; tier_len follows from the offset
+# cli_import::tier
+Func 57
+local %item = 0
+local %node = 1
+local %len = 2
+%node = Call 37(%item, K_TIER.off, K_TIER.len)
+$ti_m1 = CmpLt %node 0
+If $ti_m1
+  %node = Call 37(%item, K_TYPE.off, K_TYPE.len)
+End
+$ti_m2 = CmpLt %node 0
+If $ti_m2
+  %node = Call 37(%item, K_CATEGORY.off, K_CATEGORY.len)
+End
+%len = Call 38(%node, OFF_SHORT, 32)
+$ti_no = CmpLt %len 1
+If $ti_no
+  Return 0
+End
+$ti_c0 = Call 36(OFF_SHORT, %len, T_CORE.off, T_CORE.len)
+$ti_c1 = Call 36(OFF_SHORT, %len, T_DECISION.off, T_DECISION.len)
+$ti_c2 = Call 36(OFF_SHORT, %len, T_FACT.off, T_FACT.len)
+$ti_c3 = Call 36(OFF_SHORT, %len, T_CONV.off, T_CONV.len)
+$ti_o1 = Add $ti_c0 $ti_c1
+$ti_o2 = Add $ti_c2 $ti_c3
+$ti_o = Add $ti_o1 $ti_o2
+$ti_core = CmpGt $ti_o 0
+If $ti_core
+  Return 1
+End
+$ti_p = Call 36(OFF_SHORT, %len, T_PREF.off, T_PREF.len)
+$ti_pp = CmpEq $ti_p 1
+If $ti_pp
+  Return 2
+End
+$ti_w = Call 36(OFF_SHORT, %len, T_WORK.off, T_WORK.len)
+$ti_ww = CmpEq $ti_w 1
+If $ti_ww
+  Return 3
+End
+End 0
+
+# tier_to_rx(code) -> len written at OFF_SHORT
+# cli_import::tier_to_rx
+Func 58
+local %code = 0
+$tr_1 = CmpEq %code 1
+If $tr_1
+  $tr_a = Call 35(T_CORE.off, T_CORE.len, OFF_SHORT)
+  Return $tr_a
+End
+$tr_2 = CmpEq %code 2
+If $tr_2
+  $tr_b = Call 35(T_PREF.off, T_PREF.len, OFF_SHORT)
+  Return $tr_b
+End
+$tr_3 = CmpEq %code 3
+If $tr_3
+  $tr_c = Call 35(T_WORK.off, T_WORK.len, OFF_SHORT)
+  Return $tr_c
+End
+$tr_d = Call 35(T_EPIS.off, T_EPIS.len, OFF_SHORT)
+End $tr_d
+
+# memory(item, lesson) -> counter column
+# cli_import::memory
+Func 59
+local %item = 0
+local %lesson = 1
+local %tlen = 2
+local %ctx = 3
+local %i = 4
+local %elen = 5
+local %created = 6
+local %known = 7
+local %vflen = 8
+local %vulen = 9
+local %closed = 10
+local %rc = 11
+local %nlen = 12
+local %tier = 13
+local %src = 14
+local %node = 15
+local %stamp = 16
+$me_k = Call json::node_kind(%item)
+$me_obj = CmpEq $me_k JK_OBJECT
+$me_nobj = MaskNot $me_obj
+If $me_nobj
+  Return COL_NOT_OBJECT
+End
+$me_les = CmpEq %lesson 1
+If $me_les
+  $me_del = Call 37(%item, K_DELETED.off, K_DELETED.len)
+  $me_d0 = CmpLt $me_del 0
+  $me_d1 = MaskNot $me_d0
+  If $me_d1
+    $me_dk = Call json::node_kind($me_del)
+    # JSON kinds: 2 = false, 3 = true
+    $me_dt = CmpEq $me_dk 3
+    If $me_dt
+      Return COL_DELETED
+    End
+  End
+End
+%node = Call 37(%item, K_FACT_TEXT.off, K_FACT_TEXT.len)
+$me_t1 = CmpLt %node 0
+If $me_t1
+  %node = Call 37(%item, K_CONTENT.off, K_CONTENT.len)
+End
+$me_t2 = CmpLt %node 0
+If $me_t2
+  %node = Call 37(%item, K_TEXT.off, K_TEXT.len)
+End
+%tlen = Call 38(%node, OFF_TEXT, MAX_TEXT)
+$me_big = CmpLt %tlen 0
+If $me_big
+  Return COL_TOO_LONG
+End
+$me_emp = CmpEq %tlen 0
+If $me_emp
+  Return COL_EMPTY
+End
+If $me_les
+  %node = Call 37(%item, K_CONTEXT.off, K_CONTEXT.len)
+  $me_cdst = Add OFF_TEXT %tlen
+  $me_cdst2 = Add $me_cdst V_CTX.len
+  $me_room0 = Sub MAX_TEXT %tlen
+  $me_room = Sub $me_room0 V_CTX.len
+  $me_fit = CmpGt $me_room 1
+  If $me_fit
+    %ctx = Call 38(%node, $me_cdst2, $me_room)
+    $me_cbig = CmpLt %ctx 0
+    If $me_cbig
+      Return COL_TOO_LONG
+    End
+    $me_chas = CmpGt %ctx 0
+    If $me_chas
+      $me_sep = Call 35(V_CTX.off, V_CTX.len, $me_cdst)
+      $me_nl = Add %tlen V_CTX.len
+      %tlen = Add $me_nl %ctx
+    End
+  Else
+    $me_has = Call 38(%node, OFF_TMP, 2)
+    $me_drop = CmpEq $me_has 0
+    $me_over = MaskNot $me_drop
+    If $me_over
+      Return COL_TOO_LONG
+    End
+  End
+End
+%elen = Call 48(%item, 1)
+$me_eb = CmpLt %elen 1
+If $me_eb
+  Return COL_BAD_ENTITY
+End
+$me_pii = Call 49(OFF_TEXT, %tlen)
+$me_hit = CmpGt $me_pii 0
+If $me_hit
+  RegionStore i64x1 2 G_RULES $me_pii
+  Return COL_PII
+End
+
+# creation time: created_at, else createdAt, else now
+%created = Call 50(%item, K_CREATED_AT.off, K_CREATED_AT.len)
+$me_c1 = CmpLt %created 0
+If $me_c1
+  %created = Call 50(%item, K_CREATEDAT.off, K_CREATEDAT.len)
+End
+%known = 1
+$me_c2 = CmpLt %created 0
+If $me_c2
+  %known = 0
+  %created = RegionLoad i64x1 2 G_NOW
+End
+%tier = Call 57(%item)
+%src = RegionLoad i64x1 2 G_AM
+$me_am = CmpEq %src 1
+$me_lam = MaskAnd $me_am $me_les
+If $me_lam
+  %tier = 1
+End
+
+# valid_from: explicit string kept verbatim, else the creation time
+$fn1 = Call 39(%item, K_VALID_FROM.off, K_VALID_FROM.len)
+%vflen = Call 38($fn1, OFF_VF, 64)
+$me_vf = CmpLt %vflen 8
+If $me_vf
+  %vflen = Call 51(%created, OFF_VF)
+End
+
+# valid_until: explicit string; else a superseded agentmemory record (isLatest:false) is closed
+$fn2 = Call 39(%item, K_VALID_UNTIL.off, K_VALID_UNTIL.len)
+%vulen = Call 38($fn2, OFF_VU, 64)
+$me_vu = CmpLt %vulen 8
+If $me_vu
+  %vulen = -1
+End
+%closed = 0
+$me_il = Call 37(%item, K_ISLATEST.off, K_ISLATEST.len)
+$me_il0 = CmpLt $me_il 0
+$me_il1 = MaskNot $me_il0
+If $me_il1
+  $me_ik = Call json::node_kind($me_il)
+  $me_if = CmpEq $me_ik 2
+  $me_open = CmpLt %vulen 0
+  $me_cl = MaskAnd $me_if $me_open
+  If $me_cl
+    %closed = 1
+    %stamp = Call 50(%item, K_UPDATEDAT.off, K_UPDATEDAT.len)
+    $me_s0 = CmpLt %stamp 0
+    $me_k1 = CmpEq %known 1
+    $me_useC = MaskAnd $me_s0 $me_k1
+    If $me_useC
+      %stamp = %created
+    End
+    $me_s1 = CmpLt %stamp 0
+    If $me_s1
+      %vulen = Call 35(V_EPOCH.off, V_EPOCH.len, OFF_VU)
+    Else
+      %vulen = Call 51(%stamp, OFF_VU)
+    End
+  End
+End
+
+# Same source record seen before (same entity, text and creation time)
+$me_kn = CmpEq %known 1
+$me_match = MaskAnd $me_kn $me_am
+If $me_match
+  $me_q0 = Call 44(ST_SAME)
+  $me_q1 = Call 40(ST_SAME, 1, OFF_ENT, %elen)
+  $me_q2 = Call 40(ST_SAME, 2, OFF_TEXT, %tlen)
+  $me_q3 = Call sqlitx::bind_int64(ST_SAME, 3, %created)
+  %rc = Call sqlitx::step(ST_SAME)
+  $me_row = CmpEq %rc SQLITE_ROW
+  If $me_row
+    $me_act = Call sqlitx::column_int64(ST_SAME, 0)
+    $me_a1 = CmpEq $me_act 1
+    $me_c3 = CmpEq %closed 1
+    $me_upd = MaskAnd $me_a1 $me_c3
+    $me_rs = Call sqlitx::reset(ST_SAME)
+    If $me_upd
+      $me_u0 = Call 44(ST_CLOSE)
+      $me_u1 = Call 40(ST_CLOSE, 1, OFF_ENT, %elen)
+      $me_u2 = Call 40(ST_CLOSE, 2, OFF_TEXT, %tlen)
+      $me_u3 = Call sqlitx::bind_int64(ST_CLOSE, 3, %created)
+      $me_u4 = Call 40(ST_CLOSE, 4, OFF_VU, %vulen)
+      $me_u5 = Call sqlitx::step(ST_CLOSE)
+      $me_uok = CmpEq $me_u5 SQLITE_DONE
+      If $me_uok
+        Return COL_UPDATED
+      End
+      Return COL_DB_ERROR
+    End
+    Return COL_DUPLICATE
+  End
+End
+
+# Exact repeat (same entity, text and valid_until)
+$me_d2 = Call 44(ST_DEDUP)
+$me_d3 = Call 40(ST_DEDUP, 1, OFF_ENT, %elen)
+$me_d4 = Call 40(ST_DEDUP, 2, OFF_TEXT, %tlen)
+$me_d5 = Call 40(ST_DEDUP, 3, OFF_VU, %vulen)
+%rc = Call sqlitx::step(ST_DEDUP)
+$me_dup = CmpEq %rc SQLITE_ROW
+$me_d6 = Call sqlitx::reset(ST_DEDUP)
+If $me_dup
+  Return COL_DUPLICATE
+End
+# A superseded record without a creation time has no stable valid_until: any closed copy counts
+$me_k0 = CmpEq %known 0
+$me_c4 = CmpEq %closed 1
+$me_loose = MaskAnd $me_k0 $me_c4
+If $me_loose
+  $me_e0 = Call 44(ST_DUP_CLOSED)
+  $me_e1 = Call 40(ST_DUP_CLOSED, 1, OFF_ENT, %elen)
+  $me_e2 = Call 40(ST_DUP_CLOSED, 2, OFF_TEXT, %tlen)
+  %rc = Call sqlitx::step(ST_DUP_CLOSED)
+  $me_edup = CmpEq %rc SQLITE_ROW
+  $me_e3 = Call sqlitx::reset(ST_DUP_CLOSED)
+  If $me_edup
+    Return COL_DUPLICATE
+  End
+End
+
+# normalize() reads nep.scratch_a (filled by pii()) and writes nep.scratch_b
+%nlen = Call nep_vn::normalize(0, %tlen, 0)
+$me_nb = CmpLt %nlen 0
+If $me_nb
+  %nlen = 0
+End
+%i = 0
+Block
+  Loop
+    $me_lt = CmpLt %i %nlen
+    $me_dn = MaskNot $me_lt
+    BrIf $me_dn 1
+    $me_nbyte = RegionLoad u8x1 13 %i
+    RegionStore u8x1 10 %i $me_nbyte
+    %i = Add %i 1
+    Br 0
+  End
+End
+$me_i0 = Call 44(ST_INS_MEM)
+$me_i3 = Call sqlitx::bind_text(ST_INS_MEM, 3, %nlen)
+$me_i1 = Call 40(ST_INS_MEM, 1, OFF_ENT, %elen)
+$me_i2 = Call 40(ST_INS_MEM, 2, OFF_TEXT, %tlen)
+$me_tl = Call 58(%tier)
+$me_i4 = Call 40(ST_INS_MEM, 4, OFF_SHORT, $me_tl)
+$me_i5 = Call sqlitx::bind_int64(ST_INS_MEM, 5, 1)
+$me_now = RegionLoad i64x1 2 G_NOW
+$me_i6 = Call sqlitx::bind_int64(ST_INS_MEM, 6, $me_now)
+$me_fw = ConstF64 f64x1 const=0.5
+$me_i7 = Call sqlitx::bind_double(ST_INS_MEM, 7, $me_fw)
+$me_i8 = Call sqlitx::bind_int64(ST_INS_MEM, 8, %created)
+$me_i9 = Call 40(ST_INS_MEM, 9, OFF_VF, %vflen)
+$me_i10 = Call 40(ST_INS_MEM, 10, OFF_VU, %vulen)
+%rc = Call sqlitx::step(ST_INS_MEM)
+$me_ok = CmpEq %rc SQLITE_DONE
+If $me_ok
+  Return COL_IMPORTED
+End
+End COL_DB_ERROR
+
+# ---------------------------------------------------------------- sessions
+
+# cli_import::session
+Func 60
+local %item = 0
+local %tlen = 1
+local %elen = 2
+local %slen = 3
+local %when = 4
+local %rc = 5
+local %reflen = 6
+$se_k = Call json::node_kind(%item)
+$se_obj = CmpEq $se_k JK_OBJECT
+$se_nobj = MaskNot $se_obj
+If $se_nobj
+  Return COL_NOT_OBJECT
+End
+# text: summary, content, title, firstPrompt (first non-empty string)
+$fn3 = Call 39(%item, K_SUMMARY.off, K_SUMMARY.len)
+%tlen = Call 38($fn3, OFF_TEXT, MAX_TEXT)
+$se_1 = CmpEq %tlen 0
+If $se_1
+  $fn4 = Call 39(%item, K_CONTENT.off, K_CONTENT.len)
+  %tlen = Call 38($fn4, OFF_TEXT, MAX_TEXT)
+End
+$se_2 = CmpEq %tlen 0
+If $se_2
+  $fn5 = Call 39(%item, K_TITLE.off, K_TITLE.len)
+  %tlen = Call 38($fn5, OFF_TEXT, MAX_TEXT)
+End
+$se_3 = CmpEq %tlen 0
+If $se_3
+  $fn6 = Call 39(%item, K_FIRSTPROMPT.off, K_FIRSTPROMPT.len)
+  %tlen = Call 38($fn6, OFF_TEXT, MAX_TEXT)
+End
+$se_big = CmpLt %tlen 0
+If $se_big
+  Return COL_TOO_LONG
+End
+$se_emp = CmpEq %tlen 0
+If $se_emp
+  Return COL_EMPTY
+End
+%elen = Call 48(%item, 0)
+$se_eb = CmpLt %elen 1
+If $se_eb
+  Return COL_BAD_ENTITY
+End
+$se_pii = Call 49(OFF_TEXT, %tlen)
+$se_hit = CmpGt $se_pii 0
+If $se_hit
+  RegionStore i64x1 2 G_RULES $se_pii
+  Return COL_PII
+End
+$fn7 = Call 39(%item, K_ID.off, K_ID.len)
+%slen = Call 38($fn7, OFF_SESS, 129)
+$se_i1 = CmpLt %slen 1
+If $se_i1
+  $fn8 = Call 39(%item, K_SESSION_ID.off, K_SESSION_ID.len)
+  %slen = Call 38($fn8, OFF_SESS, 129)
+End
+$se_i2 = CmpLt %slen 1
+If $se_i2
+  %slen = Call 35(V_DEF_SESS.off, V_DEF_SESS.len, OFF_SESS)
+End
+%when = Call 50(%item, K_STARTEDAT.off, K_STARTEDAT.len)
+$se_w1 = CmpLt %when 0
+If $se_w1
+  %when = Call 50(%item, K_CREATEDAT.off, K_CREATEDAT.len)
+End
+$se_w2 = CmpLt %when 0
+If $se_w2
+  %when = Call 50(%item, K_CREATED_AT.off, K_CREATED_AT.len)
+End
+$se_w3 = CmpLt %when 0
+If $se_w3
+  %when = RegionLoad i64x1 2 G_NOW
+End
+$se_d0 = Call 44(ST_DEDUP_EP)
+$se_d1 = Call 40(ST_DEDUP_EP, 1, OFF_ENT, %elen)
+$se_d2 = Call 40(ST_DEDUP_EP, 2, OFF_SESS, %slen)
+$se_d3 = Call 40(ST_DEDUP_EP, 3, OFF_TEXT, %tlen)
+%rc = Call sqlitx::step(ST_DEDUP_EP)
+$se_dup = CmpEq %rc SQLITE_ROW
+$se_d4 = Call sqlitx::reset(ST_DEDUP_EP)
+If $se_dup
+  Return COL_DUPLICATE
+End
+%reflen = Call 51(%when, OFF_VF)
+$se_i0 = Call 44(ST_INS_EP)
+$se_a1 = Call 40(ST_INS_EP, 1, OFF_ENT, %elen)
+$se_a2 = Call 40(ST_INS_EP, 2, OFF_SESS, %slen)
+$se_a3 = Call 40(ST_INS_EP, 3, OFF_TEXT, %tlen)
+$se_a4 = Call 40(ST_INS_EP, 4, OFF_VF, %reflen)
+$se_a5 = Call sqlitx::bind_int64(ST_INS_EP, 5, %when)
+%rc = Call sqlitx::step(ST_INS_EP)
+$se_ok = CmpEq %rc SQLITE_DONE
+If $se_ok
+  Return COL_IMPORTED
+End
+End COL_DB_ERROR
+
+# ---------------------------------------------------------------- NEP summaries and edges
+
+# cli_import::summary
+Func 61
+local %item = 0
+local %elen = 1
+local %tlen = 2
+local %ylen = 3
+local %rc = 4
+local %node = 5
+local %opt = 6
+$su_k = Call json::node_kind(%item)
+$su_obj = CmpEq $su_k JK_OBJECT
+$su_nobj = MaskNot $su_obj
+If $su_nobj
+  Return COL_NOT_OBJECT
+End
+$fn9 = Call 39(%item, K_SUMMARY_TEXT.off, K_SUMMARY_TEXT.len)
+%tlen = Call 38($fn9, OFF_TEXT, MAX_TEXT)
+$su_big = CmpLt %tlen 0
+If $su_big
+  Return COL_TOO_LONG
+End
+$su_emp = CmpEq %tlen 0
+If $su_emp
+  Return COL_EMPTY
+End
+# a summary belongs to one entity: it is never guessed
+%opt = RegionLoad i64x1 2 G_ENTOPT
+$su_o = CmpGt %opt 0
+%node = Call 37(%item, K_ENTITY_ID.off, K_ENTITY_ID.len)
+$su_nk = CmpLt %node 0
+$su_no = MaskNot $su_o
+$su_miss = MaskAnd $su_nk $su_no
+If $su_miss
+  Return COL_BAD_ENTITY
+End
+%elen = Call 48(%item, 0)
+$su_eb = CmpLt %elen 1
+If $su_eb
+  Return COL_BAD_ENTITY
+End
+$su_pii = Call 49(OFF_TEXT, %tlen)
+$su_hit = CmpGt $su_pii 0
+If $su_hit
+  RegionStore i64x1 2 G_RULES $su_pii
+  Return COL_PII
+End
+$fn10 = Call 39(%item, K_ENTITY_TYPE.off, K_ENTITY_TYPE.len)
+%ylen = Call 38($fn10, OFF_SHORT, 64)
+$su_y = CmpLt %ylen 1
+If $su_y
+  %ylen = Call 35(V_CUST.off, V_CUST.len, OFF_SHORT)
+End
+$su_i0 = Call 44(ST_UPS_SUM)
+$su_i1 = Call 40(ST_UPS_SUM, 1, OFF_ENT, %elen)
+$su_i2 = Call 40(ST_UPS_SUM, 2, OFF_SHORT, %ylen)
+$su_i3 = Call 40(ST_UPS_SUM, 3, OFF_TEXT, %tlen)
+$su_now = RegionLoad i64x1 2 G_NOW
+$su_i4 = Call sqlitx::bind_int64(ST_UPS_SUM, 4, $su_now)
+%rc = Call sqlitx::step(ST_UPS_SUM)
+$su_ok = CmpEq %rc SQLITE_DONE
+If $su_ok
+  Return COL_IMPORTED
+End
+End COL_DB_ERROR
+
+# cli_import::edge
+Func 62
+local %item = 0
+local %elen = 1
+local %slen = 2
+local %plen = 3
+local %olen = 4
+local %vulen = 5
+local %rc = 6
+local %node = 7
+local %opt = 8
+local %mask = 9
+$ed_k = Call json::node_kind(%item)
+$ed_obj = CmpEq $ed_k JK_OBJECT
+$ed_nobj = MaskNot $ed_obj
+If $ed_nobj
+  Return COL_NOT_OBJECT
+End
+$fn11 = Call 39(%item, K_SUBJECT.off, K_SUBJECT.len)
+%slen = Call 38($fn11, OFF_SUBJ, 512)
+$fn12 = Call 39(%item, K_PREDICATE.off, K_PREDICATE.len)
+%plen = Call 38($fn12, OFF_PRED, 256)
+$fn13 = Call 39(%item, K_OBJECT.off, K_OBJECT.len)
+%olen = Call 38($fn13, OFF_OBJ, 512)
+$ed_s0 = CmpLt %slen 0
+$ed_p0 = CmpLt %plen 0
+$ed_o0 = CmpLt %olen 0
+$ed_b0 = MaskOr $ed_s0 $ed_p0
+$ed_big = MaskOr $ed_b0 $ed_o0
+If $ed_big
+  Return COL_TOO_LONG
+End
+$ed_s1 = CmpEq %slen 0
+$ed_p1 = CmpEq %plen 0
+$ed_o1 = CmpEq %olen 0
+$ed_e0 = MaskOr $ed_s1 $ed_p1
+$ed_emp = MaskOr $ed_e0 $ed_o1
+If $ed_emp
+  Return COL_EMPTY
+End
+%opt = RegionLoad i64x1 2 G_ENTOPT
+$ed_o = CmpGt %opt 0
+%node = Call 37(%item, K_ENTITY_ID.off, K_ENTITY_ID.len)
+$ed_nk = CmpLt %node 0
+$ed_no = MaskNot $ed_o
+$ed_miss = MaskAnd $ed_nk $ed_no
+If $ed_miss
+  Return COL_BAD_ENTITY
+End
+%elen = Call 48(%item, 0)
+$ed_eb = CmpLt %elen 1
+If $ed_eb
+  Return COL_BAD_ENTITY
+End
+%mask = Call 49(OFF_SUBJ, %slen)
+$ed_m1 = CmpEq %mask 0
+If $ed_m1
+  %mask = Call 49(OFF_PRED, %plen)
+End
+$ed_m2 = CmpEq %mask 0
+If $ed_m2
+  %mask = Call 49(OFF_OBJ, %olen)
+End
+$ed_hit = CmpGt %mask 0
+If $ed_hit
+  RegionStore i64x1 2 G_RULES %mask
+  Return COL_PII
+End
+$fn14 = Call 39(%item, K_VALID_UNTIL.off, K_VALID_UNTIL.len)
+%vulen = Call 38($fn14, OFF_VU, 64)
+$ed_v = CmpLt %vulen 8
+If $ed_v
+  %vulen = -1
+End
+$ed_d0 = Call 44(ST_DEDUP_EDGE)
+$ed_d1 = Call 40(ST_DEDUP_EDGE, 1, OFF_ENT, %elen)
+$ed_d2 = Call 40(ST_DEDUP_EDGE, 2, OFF_SUBJ, %slen)
+$ed_d3 = Call 40(ST_DEDUP_EDGE, 3, OFF_PRED, %plen)
+$ed_d4 = Call 40(ST_DEDUP_EDGE, 4, OFF_OBJ, %olen)
+$ed_d5 = Call 40(ST_DEDUP_EDGE, 5, OFF_VU, %vulen)
+%rc = Call sqlitx::step(ST_DEDUP_EDGE)
+$ed_dup = CmpEq %rc SQLITE_ROW
+$ed_d6 = Call sqlitx::reset(ST_DEDUP_EDGE)
+If $ed_dup
+  Return COL_DUPLICATE
+End
+$ed_i0 = Call 44(ST_INS_EDGE)
+$ed_i1 = Call 40(ST_INS_EDGE, 1, OFF_ENT, %elen)
+$ed_i2 = Call 40(ST_INS_EDGE, 2, OFF_SUBJ, %slen)
+$ed_i3 = Call 40(ST_INS_EDGE, 3, OFF_PRED, %plen)
+$ed_i4 = Call 40(ST_INS_EDGE, 4, OFF_OBJ, %olen)
+$ed_i5 = Call 40(ST_INS_EDGE, 5, OFF_VU, %vulen)
+%rc = Call sqlitx::step(ST_INS_EDGE)
+$ed_ok = CmpEq %rc SQLITE_DONE
+If $ed_ok
+  Return COL_IMPORTED
+End
+End COL_DB_ERROR
+
+# ---------------------------------------------------------------- driver
+
+# section(kind, seg_off, seg_len): import every element of a top-level array
+# cli_import::section
+Func 63
+local %kind = 0
+local %soff = 1
+local %slen = 2
+local %arr = 3
+local %n = 4
+local %i = 5
+local %item = 6
+local %col = 7
+%arr = Call 37(0, %soff, %slen)
+$sc_m = CmpLt %arr 0
+If $sc_m
+  Return 0
+End
+$sc_k = Call json::node_kind(%arr)
+$sc_a = CmpEq $sc_k JK_ARRAY
+$sc_na = MaskNot $sc_a
+If $sc_na
+  Return 0
+End
+%n = Call json::node_size(%arr)
+%i = 0
+Block
+  Loop
+    $sc_lt = CmpLt %i %n
+    $sc_dn = MaskNot $sc_lt
+    BrIf $sc_dn 1
+    %item = Call json::arr_get(%arr, %i)
+    %col = COL_DB_ERROR
+    $sc_0 = CmpEq %kind KIND_MEM
+    If $sc_0
+      %col = Call 59(%item, 0)
+    End
+    $sc_1 = CmpEq %kind KIND_LESSON
+    If $sc_1
+      %col = Call 59(%item, 1)
+    End
+    $sc_2 = CmpEq %kind KIND_SESS
+    If $sc_2
+      %col = Call 60(%item)
+    End
+    $sc_3 = CmpEq %kind KIND_SUM
+    If $sc_3
+      %col = Call 61(%item)
+    End
+    $sc_4 = CmpEq %kind KIND_EDGE
+    If $sc_4
+      %col = Call 62(%item)
+    End
+    $sc_t = Call 56(%kind, %col, %item, %i)
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# handled(len, am) -> 1 if the top-level array named in json.out is imported by a section
+# cli_import::handled
+Func 64
+local %len = 0
+local %am = 1
+local %i = 2
+local %hit = 3
+%i = 0
+Block
+  Loop
+    $hd_lt = CmpLt %i %len
+    $hd_dn = MaskNot $hd_lt
+    BrIf $hd_dn 1
+    $hd_b = RegionLoad u8x1 3 %i
+    $hd_dp = Add OFF_SHORT %i
+    RegionStore u8x1 4 $hd_dp $hd_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$hd_m = Call 36(OFF_SHORT, %len, K_MEMORIES.off, K_MEMORIES.len)
+$hd_l = Call 36(OFF_SHORT, %len, K_LESSONS.off, K_LESSONS.len)
+$hd_s = Call 36(OFF_SHORT, %len, K_SESSIONS.off, K_SESSIONS.len)
+$hd_e = Call 36(OFF_SHORT, %len, K_EDGES.off, K_EDGES.len)
+$hd_u = Call 36(OFF_SHORT, %len, K_SUMMARIES.off, K_SUMMARIES.len)
+%hit = Add $hd_m $hd_l
+%hit = Add %hit $hd_s
+%hit = Add %hit $hd_e
+# agentmemory "summaries" are per-session digests, not NEP entity summaries
+$hd_nep = CmpEq %am 0
+If $hd_nep
+  %hit = Add %hit $hd_u
+End
+End %hit
+
+# rest(): list every top-level collection that has no destination, with its record count
+# cli_import::rest
+Func 65
+local %n = 0
+local %k = 1
+local %v = 2
+local %i = 3
+local %klen = 4
+local %cnt = 5
+local %listed = 6
+local %am = 7
+local %vk = 8
+local %j = 9
+local %c = 10
+local %m = 11
+local %t = 12
+local %ch = 13
+%am = RegionLoad i64x1 2 G_AM
+%n = Call json::node_size(0)
+%k = 1
+%i = 0
+%listed = 0
+Block
+  Loop
+    $rs_lt = CmpLt %i %n
+    $rs_dn = MaskNot $rs_lt
+    BrIf $rs_dn 1
+    %v = Call json::node_next(%k)
+    %vk = Call json::node_kind(%v)
+    %cnt = -1
+    $rs_a = CmpEq %vk JK_ARRAY
+    If $rs_a
+      %cnt = Call json::node_size(%v)
+    End
+    # an object of arrays (observations keyed by session) counts its elements
+    $rs_o = CmpEq %vk JK_OBJECT
+    If $rs_o
+      %cnt = 0
+      %m = Call json::node_size(%v)
+      %c = Add %v 1
+      %j = 0
+      Block
+        Loop
+          $rs_jl = CmpLt %j %m
+          $rs_jd = MaskNot $rs_jl
+          BrIf $rs_jd 1
+          %t = Call json::node_next(%c)
+          $rs_tk = Call json::node_kind(%t)
+          $rs_ta = CmpEq $rs_tk JK_ARRAY
+          If $rs_ta
+            $rs_ts = Call json::node_size(%t)
+            %cnt = Add %cnt $rs_ts
+          Else
+            %cnt = Add %cnt 1
+          End
+          %c = Call json::node_next(%t)
+          %j = Add %j 1
+          Br 0
+        End
+      End
+    End
+    $rs_some = CmpGt %cnt 0
+    If $rs_some
+      %klen = Call json::unescape_str(%k, 0)
+      $rs_short = CmpLt %klen 64
+      %t = 0
+      $rs_ar = CmpEq %vk JK_ARRAY
+      $rs_chk = MaskAnd $rs_short $rs_ar
+      If $rs_chk
+        %t = Call 64(%klen, %am)
+      End
+      $rs_un = CmpEq %t 0
+      $rs_show = MaskAnd $rs_un $rs_short
+      If $rs_show
+        $rs_c0 = CmpGt %listed 0
+        If $rs_c0
+          $rs_cm = Call 31(J_COMMA.off, J_COMMA.len)
+        End
+        %listed = 1
+        $rs_q = Call 31(J_Q.off, J_Q.len)
+        %klen = Call json::unescape_str(%k, 0)
+        %j = 0
+        Block
+          Loop
+            $rs_kl = CmpLt %j %klen
+            $rs_kd = MaskNot $rs_kl
+            BrIf $rs_kd 1
+            $rs_b = RegionLoad u8x1 3 %j
+            %ch = Cast $rs_b
+            $rs_w = Call 46(%ch)
+            $rs_nw = CmpEq $rs_w 0
+            If $rs_nw
+              %ch = 95
+            End
+            $rs_pb = Call 33(%ch)
+            %j = Add %j 1
+            Br 0
+          End
+        End
+        $rs_col = Call 31(J_COLON.off, J_COLON.len)
+        $rs_num = Call 32(%cnt)
+      End
+    End
+    %k = Call json::node_next(%v)
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# cli_import::count
+Func 66
+local %kind = 0
+local %col = 1
+$co_k = Mul %kind 16
+$co_s = Add $co_k %col
+$co_v = RegionLoad i64x1 2 $co_s
+End $co_v
+
+# report(): counters. The same table is printed by --dry-run and by the real import.
+# cli_import::report
+Func 67
+local %kind = 0
+local %col = 1
+local %skip = 2
+local %pii = 3
+local %shown = 4
+$rp_a = Call 31(J_FORMAT.off, J_FORMAT.len)
+$rp_am = RegionLoad i64x1 2 G_AM
+$rp_isam = CmpEq $rp_am 1
+If $rp_isam
+  $rp_f1 = Call 31(FMT_AM.off, FMT_AM.len)
+Else
+  $rp_f2 = Call 31(FMT_NEP.off, FMT_NEP.len)
+End
+$rp_b = Call 31(J_DRY.off, J_DRY.len)
+$rp_dry = RegionLoad i64x1 2 G_DRY
+$rp_isd = CmpEq $rp_dry 1
+If $rp_isd
+  $rp_t = Call 31(J_TRUE.off, J_TRUE.len)
+Else
+  $rp_f = Call 31(J_FALSE.off, J_FALSE.len)
+End
+$rp_m0 = Call 31(J_MEM.off, J_MEM.len)
+$rp_m1 = Call 66(KIND_MEM, COL_IMPORTED)
+$rp_m2 = Call 32($rp_m1)
+$rp_s0 = Call 31(J_SUM.off, J_SUM.len)
+$rp_s1 = Call 66(KIND_SUM, COL_IMPORTED)
+$rp_s2 = Call 32($rp_s1)
+$rp_e0 = Call 31(J_SESS.off, J_SESS.len)
+$rp_e1 = Call 66(KIND_SESS, COL_IMPORTED)
+$rp_e2 = Call 32($rp_e1)
+$rp_g0 = Call 31(J_EDGE.off, J_EDGE.len)
+$rp_g1 = Call 66(KIND_EDGE, COL_IMPORTED)
+$rp_g2 = Call 32($rp_g1)
+$rp_l0 = Call 31(J_LESSON.off, J_LESSON.len)
+$rp_l1 = Call 66(KIND_LESSON, COL_IMPORTED)
+$rp_l2 = Call 32($rp_l1)
+# totals: "skipped" covers every reason except PII
+%skip = 0
+%pii = 0
+%kind = 0
+Block
+  Loop
+    $rp_kl = CmpLt %kind N_KINDS
+    $rp_kd = MaskNot $rp_kl
+    BrIf $rp_kd 1
+    $rp_p = Call 66(%kind, COL_PII)
+    %pii = Add %pii $rp_p
+    $rp_r = Call 66(%kind, COL_READ)
+    $rp_i = Call 66(%kind, COL_IMPORTED)
+    $rp_u = Call 66(%kind, COL_UPDATED)
+    $rp_x1 = Sub $rp_r $rp_i
+    $rp_x2 = Sub $rp_x1 $rp_u
+    $rp_x3 = Sub $rp_x2 $rp_p
+    %skip = Add %skip $rp_x3
+    %kind = Add %kind 1
+    Br 0
+  End
+End
+$rp_k0 = Call 31(J_SKIPPED.off, J_SKIPPED.len)
+$rp_k1 = Call 32(%skip)
+$rp_p0 = Call 31(J_PII.off, J_PII.len)
+$rp_p1 = Call 32(%pii)
+$rp_c = Call 31(J_COUNTS.off, J_COUNTS.len)
+%kind = 0
+%shown = 0
+Block
+  Loop
+    $rp_tl = CmpLt %kind N_KINDS
+    $rp_td = MaskNot $rp_tl
+    BrIf $rp_td 1
+    $rp_n = Call 66(%kind, COL_READ)
+    $rp_any = CmpGt $rp_n 0
+    If $rp_any
+      $rp_c0 = CmpGt %shown 0
+      If $rp_c0
+        $rp_cm = Call 31(J_COMMA.off, J_COMMA.len)
+      End
+      %shown = 1
+      $rp_q = Call 31(J_Q.off, J_Q.len)
+      $rp_kn = Call 52(%kind, 1)
+      $rp_ob = Call 31(J_OBJ.off, J_OBJ.len)
+      %col = 0
+      Block
+        Loop
+          $rp_cl = CmpLt %col N_COLS
+          $rp_cd = MaskNot $rp_cl
+          BrIf $rp_cd 1
+          $rp_c1 = CmpGt %col 0
+          If $rp_c1
+            $rp_cm2 = Call 31(J_COMMA.off, J_COMMA.len)
+          End
+          $rp_q2 = Call 31(J_Q.off, J_Q.len)
+          $rp_nm = Call 53(%col)
+          $rp_co = Call 31(J_COLON.off, J_COLON.len)
+          $rp_v = Call 66(%kind, %col)
+          $rp_vv = Call 32($rp_v)
+          %col = Add %col 1
+          Br 0
+        End
+      End
+      $rp_cl2 = Call 31(J_CLOSE.off, J_CLOSE.len)
+    End
+    %kind = Add %kind 1
+    Br 0
+  End
+End
+$rp_nt = Call 31(J_NOT.off, J_NOT.len)
+$rp_rs = Call 65()
+End 0
+
+# read_file(path_len) -> bytes read into json.src | -1 | -2. Path at srv.rx[OFF_FILE..].
+# cli_import::read_file
+Func 68
+local %poff = 0
+local %plen = 1
+local %fd = 2
+local %tot = 3
+local %n = 4
+$rf_atcwd = ConstI64 AT_FDCWD
+$rf_po = LocalGet 0
+$rf_pl = LocalGet 1
+$rf_fl = ConstI64 O_RDONLY
+$rf_md = ConstI64 0
+CallArg i64x1 a=$rf_po b=$rf_pl c=$rf_fl d=$rf_md
+%fd = SysOpenAt i64x1 a=$rf_atcwd b=4
+$rf_eno = CmpLt %fd 0
+If $rf_eno
+  Return -1
+End
+$rf_nf = CmpLt %fd 3
+If $rf_nf
+  SysClose %fd
+  Return -2
+End
+$rf_jl = RegionLen 0
+$rf_need = Add MAX_JSON_FILE 16
+$rf_sm = CmpLt $rf_jl $rf_need
+If $rf_sm
+  $rf_gd = Sub $rf_need $rf_jl
+  RegionGrow 0 $rf_gd
+End
+%tot = 0
+Block
+  Loop
+    $rf_rem = Sub MAX_JSON_FILE %tot
+    $rf_full = CmpLt $rf_rem 1
+    If $rf_full
+      %n = SysRead %fd 0 MAX_JSON_FILE 1
+      SysClose %fd
+      $rf_ovf = CmpGt %n 0
+      If $rf_ovf
+        Return -2
+      End
+      Return %tot
+    End
+    %n = SysRead %fd 0 %tot $rf_rem
+    $rf_eof = CmpEq %n 0
+    If $rf_eof
+      Br 2
+    End
+    $rf_err = CmpLt %n 0
+    If $rf_err
+      $rf_ei = CmpEq %n ERR_EINTR
+      If $rf_ei
+        Br 1
+      End
+      SysClose %fd
+      Return -2
+    End
+    %tot = Add %tot %n
+    Br 0
+  End
+End
+SysClose %fd
+End %tot
+
+# exists(path_off, path_len) -> 1 if the file can be opened for reading
+# cli_import::exists
+Func 69
+local %poff = 0
+local %plen = 1
+local %fd = 2
+$xs_atcwd = ConstI64 AT_FDCWD
+$xs_po = LocalGet 0
+$xs_pl = LocalGet 1
+$xs_fl = ConstI64 O_RDONLY
+$xs_md = ConstI64 0
+CallArg i64x1 a=$xs_po b=$xs_pl c=$xs_fl d=$xs_md
+%fd = SysOpenAt i64x1 a=$xs_atcwd b=4
+$xs_no = CmpLt %fd 0
+If $xs_no
+  Return 0
+End
+SysClose %fd
+End 1
+
+# expand_tilde(off, len, max) -> new len: replaces a leading "~/" (or a lone "~") with $HOME
+# cli_import::getenv_rx
+Func 70
+local %noff = 0
+local %nlen = 1
+local %doff = 2
+local %mout = 3
+local %i = 4
+local %ptr = 5
+local %vlen = 6
+%i = 0
+Block
+  Loop
+    $ge_lt = CmpLt %i %nlen
+    $ge_dn = MaskNot $ge_lt
+    BrIf $ge_dn 1
+    $ge_sp = Add %noff %i
+    $ge_b = ConstDataLoad u8x1 0 $ge_sp
+    $ge_dp = Add OFF_ENVN %i
+    RegionStore u8x1 4 $ge_dp $ge_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$ge_np = Add OFF_ENVN %nlen
+$ge_z = Cast u8x1 0
+RegionStore u8x1 4 $ge_np $ge_z
+$ge_eo = ConstI64 OFF_ENVN
+$ge_el = Add %nlen 1
+RegionLease u8x1 a=4 b=0
+$ge_nb = FfiBuf i64x1 a=4 b=ptr_nul c=$ge_eo d=$ge_el
+%ptr = FfiCall i64x1 a=0 b=$ge_nb c=none d=none
+RegionEndLease u8x1 a=4 b=0
+$ge_u = CmpEq %ptr 0
+If $ge_u
+  Return -1
+End
+%vlen = FfiCall i64x1 a=1 b=%ptr c=none d=none
+$ge_v0 = CmpLt %vlen 1
+$ge_v1 = CmpGt %vlen %mout
+$ge_vb = MaskOr $ge_v0 $ge_v1
+If $ge_vb
+  Return -1
+End
+$ge_dp2 = LocalGet 2
+$ge_vb2 = FfiBuf i64x1 a=4 b=ptr_mut c=$ge_dp2 d=%vlen
+_ = FfiCall i64x1 a=2 b=$ge_vb2 c=%ptr d=%vlen
+End %vlen
+
+# cli_import::expand_tilde
+Func 71
+local %off = 0
+local %len = 1
+local %mout = 2
+local %tlen = 3
+local %hlen = 4
+local %i = 5
+$xt_l0 = CmpLt %len 1
+If $xt_l0
+  Return %len
+End
+$xt_b0 = RegionLoad u8x1 4 %off
+$xt_c0 = Cast $xt_b0
+$xt_ist = CmpEq $xt_c0 126
+$xt_nt = MaskNot $xt_ist
+If $xt_nt
+  Return %len
+End
+$xt_g1 = CmpGt %len 1
+If $xt_g1
+  $xt_p1 = Add %off 1
+  $xt_b1 = RegionLoad u8x1 4 $xt_p1
+  $xt_c1 = Cast $xt_b1
+  $xt_iss = CmpEq $xt_c1 47
+  $xt_ns = MaskNot $xt_iss
+  If $xt_ns
+    Return %len
+  End
+End
+%tlen = Sub %len 1
+%i = 0
+Block
+  Loop
+    $xt_lt1 = CmpLt %i %tlen
+    $xt_dn1 = MaskNot $xt_lt1
+    BrIf $xt_dn1 1
+    $xt_s0 = Add %off 1
+    $xt_s1 = Add $xt_s0 %i
+    $xt_bx = RegionLoad u8x1 4 $xt_s1
+    $xt_d1 = Add OFF_TMP %i
+    RegionStore u8x1 4 $xt_d1 $xt_bx
+    %i = Add %i 1
+    Br 0
+  End
+End
+%hlen = Call 70(ENV_HOME.off, ENV_HOME.len, %off, %mout)
+$xt_tot = Add %hlen %tlen
+$xt_hb = CmpLt %hlen 1
+$xt_ov = CmpGt $xt_tot %mout
+$xt_bad = MaskOr $xt_hb $xt_ov
+If $xt_bad
+  $xt_tb = Cast u8x1 126
+  RegionStore u8x1 4 %off $xt_tb
+  %i = 0
+  Block
+    Loop
+      $xt_lt2 = CmpLt %i %tlen
+      $xt_dn2 = MaskNot $xt_lt2
+      BrIf $xt_dn2 1
+      $xt_s2 = Add OFF_TMP %i
+      $xt_by = RegionLoad u8x1 4 $xt_s2
+      $xt_d0 = Add %off 1
+      $xt_d2 = Add $xt_d0 %i
+      RegionStore u8x1 4 $xt_d2 $xt_by
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Return %len
+End
+%i = 0
+Block
+  Loop
+    $xt_lt3 = CmpLt %i %tlen
+    $xt_dn3 = MaskNot $xt_lt3
+    BrIf $xt_dn3 1
+    $xt_s3 = Add OFF_TMP %i
+    $xt_bz = RegionLoad u8x1 4 $xt_s3
+    $xt_d0b = Add %off %hlen
+    $xt_d3 = Add $xt_d0b %i
+    RegionStore u8x1 4 $xt_d3 $xt_bz
+    %i = Add %i 1
+    Br 0
+  End
+End
+End $xt_tot
+
+# cli_import::ensure_parent
+Func 72
+local %poff = 0
+local %plen = 1
+local %last_sl = 2
+local %i = 3
+local %ch = 4
+%last_sl = -1
+%i = 0
+Block
+  Loop
+    $mk_lt = CmpLt %i %plen
+    $mk_dn = MaskNot $mk_lt
+    BrIf $mk_dn 1
+    $mk_p = Add %poff %i
+    $mk_b = RegionLoad u8x1 4 $mk_p
+    %ch = Cast $mk_b
+    $mk_is = CmpEq %ch 47
+    If $mk_is
+      %last_sl = %i
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$mk_ns = CmpLt %last_sl 1
+If $mk_ns
+  Return 0
+End
+%i = 0
+Block
+  Loop
+    $mk_lt2 = CmpLt %i %last_sl
+    $mk_dn2 = MaskNot $mk_lt2
+    BrIf $mk_dn2 1
+    $mk_sp = Add %poff %i
+    $mk_b2 = RegionLoad u8x1 4 $mk_sp
+    $mk_dp = Add OFF_TMP %i
+    RegionStore u8x1 4 $mk_dp $mk_b2
+    %ch = Cast $mk_b2
+    $mk_sl = CmpEq %ch 47
+    $mk_gt0 = CmpGt %i 0
+    $mk_mk = MaskAnd $mk_sl $mk_gt0
+    If $mk_mk
+      $mk_z = Cast u8x1 0
+      RegionStore u8x1 4 $mk_dp $mk_z
+      $mk_to = ConstI64 OFF_TMP
+      $mk_tl = Add %i 1
+      $mk_md = ConstI64 493
+      RegionLease u8x1 a=4 b=0
+      $mk_pb = FfiBuf i64x1 a=4 b=ptr_nul c=$mk_to d=$mk_tl
+      _ = FfiCall i64x1 a=3 b=$mk_pb c=$mk_md d=none
+      RegionEndLease u8x1 a=4 b=0
+      $mk_sb = Cast u8x1 47
+      RegionStore u8x1 4 $mk_dp $mk_sb
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$mk_ep = Add OFF_TMP %last_sl
+$mk_z2 = Cast u8x1 0
+RegionStore u8x1 4 $mk_ep $mk_z2
+$mk_to2 = ConstI64 OFF_TMP
+$mk_tl2 = Add %last_sl 1
+$mk_md2 = ConstI64 493
+RegionLease u8x1 a=4 b=0
+$mk_pb2 = FfiBuf i64x1 a=4 b=ptr_nul c=$mk_to2 d=$mk_tl2
+_ = FfiCall i64x1 a=3 b=$mk_pb2 c=$mk_md2 d=none
+RegionEndLease u8x1 a=4 b=0
+End %last_sl
+
+# cli_import::db_default
+Func 73
+local %len = 0
+local %i = 1
+%len = Call 70(ENV_DB.off, ENV_DB.len, OFF_DB, 3900)
+$dd_h1 = CmpGt %len 0
+If $dd_h1
+  %len = Call 71(OFF_DB, %len, 3900)
+  Return %len
+End
+%len = Call 70(ENV_HOME.off, ENV_HOME.len, OFF_DB, 3800)
+$dd_h2 = CmpGt %len 0
+If $dd_h2
+  %i = 0
+  Block
+    Loop
+      $dd_lt = CmpLt %i SEG_HOMEDB.len
+      $dd_dn = MaskNot $dd_lt
+      BrIf $dd_dn 1
+      $dd_sp = Add SEG_HOMEDB.off %i
+      $dd_b = ConstDataLoad u8x1 0 $dd_sp
+      $dd_d0 = Add OFF_DB %len
+      $dd_dp = Add $dd_d0 %i
+      RegionStore u8x1 4 $dd_dp $dd_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  %len = Add %len SEG_HOMEDB.len
+  Return %len
+End
+%i = 0
+Block
+  Loop
+    $dd_lt2 = CmpLt %i SEG_DEFDB.len
+    $dd_dn2 = MaskNot $dd_lt2
+    BrIf $dd_dn2 1
+    $dd_sp2 = Add SEG_DEFDB.off %i
+    $dd_b2 = ConstDataLoad u8x1 0 $dd_sp2
+    $dd_dp2 = Add OFF_DB %i
+    RegionStore u8x1 4 $dd_dp2 $dd_b2
+    %i = Add %i 1
+    Br 0
+  End
+End
+End SEG_DEFDB.len
+
+# cli_import::run
+Func 74
+local %argc = 0
+local %idx = 1
+local %alen = 2
+local %dblen = 3
+local %flen = 4
+local %fmt = 5
+local %dry = 6
+local %size = 7
+local %rc = 8
+local %i = 9
+local %node = 10
+local %now = 11
+local %elen = 12
+local %openlen = 13
+$rn_h = Call http_wire::init()
+$rn_j = Call json::init()
+%dblen = Call 73()
+%flen = 0
+%elen = 0
+%fmt = 0
+%dry = 0
+%idx = 1
+Block
+  Loop
+    $rn_lt = CmpLt %idx %argc
+    $rn_dn = MaskNot $rn_lt
+    BrIf $rn_dn 1
+    %alen = SysArgv %idx 4 0 ARG_MAX
+    $rn_a0 = CmpLt %alen 1
+    If $rn_a0
+      $rn_e0 = Call 34(E_ARGS.off, E_ARGS.len)
+      Return 2
+    End
+    $rn_db = Call 36(0, %alen, F_DB.off, F_DB.len)
+    $rn_fm = Call 36(0, %alen, F_FORMAT.off, F_FORMAT.len)
+    $rn_dr = Call 36(0, %alen, F_DRY.off, F_DRY.len)
+    $rn_en = Call 36(0, %alen, F_ENTITY.off, F_ENTITY.len)
+    $rn_v1 = Add $rn_db $rn_fm
+    $rn_v = Add $rn_v1 $rn_en
+    $rn_hasv = CmpEq $rn_v 1
+    If $rn_hasv
+      %idx = Add %idx 1
+      $rn_more = CmpLt %idx %argc
+      $rn_miss = MaskNot $rn_more
+      If $rn_miss
+        $rn_e1 = Call 34(E_ARGS.off, E_ARGS.len)
+        Return 2
+      End
+    End
+    $rn_isdb = CmpEq $rn_db 1
+    $rn_isfm = CmpEq $rn_fm 1
+    $rn_isen = CmpEq $rn_en 1
+    $rn_isdr = CmpEq $rn_dr 1
+    If $rn_isdb
+      %alen = SysArgv %idx 4 OFF_DB 3900
+      $rn_b1 = CmpLt %alen 1
+      If $rn_b1
+        $rn_e2 = Call 34(E_ARGS.off, E_ARGS.len)
+        Return 2
+      End
+      %dblen = Call 71(OFF_DB, %alen, 3900)
+    End
+    If $rn_isfm
+      %alen = SysArgv %idx 4 0 32
+      $rn_nep = Call 36(0, %alen, FMT_NEP.off, FMT_NEP.len)
+      $rn_am = Call 36(0, %alen, FMT_AM.off, FMT_AM.len)
+      $rn_isnep = CmpEq $rn_nep 1
+      $rn_isam = CmpEq $rn_am 1
+      If $rn_isnep
+        %fmt = 1
+      End
+      If $rn_isam
+        %fmt = 2
+      End
+      $rn_okf = MaskOr $rn_isnep $rn_isam
+      $rn_nokf = MaskNot $rn_okf
+      If $rn_nokf
+        $rn_e3 = Call 34(E_ARGS.off, E_ARGS.len)
+        Return 2
+      End
+    End
+    If $rn_isen
+      %alen = SysArgv %idx 4 OFF_ENTOPT 129
+      $rn_el0 = CmpLt %alen 1
+      $rn_el1 = CmpGt %alen 128
+      $rn_elb = MaskOr $rn_el0 $rn_el1
+      If $rn_elb
+        $rn_e4 = Call 34(E_ARGS.off, E_ARGS.len)
+        Return 2
+      End
+      %node = 0
+      $rn_two = CmpGt %alen 1
+      If $rn_two
+        %node = Call 36(OFF_ENTOPT, 2, F_DASHES.off, F_DASHES.len)
+      End
+      $rn_ve = Call 45(OFF_ENTOPT, %alen)
+      $rn_bad0 = CmpEq $rn_ve 0
+      $rn_bad1 = CmpEq %node 1
+      $rn_bad = MaskOr $rn_bad0 $rn_bad1
+      If $rn_bad
+        $rn_e5 = Call 34(E_ARGS.off, E_ARGS.len)
+        Return 2
+      End
+      $rn_sn = Call 47(OFF_ENTOPT, %alen)
+      %elen = %alen
+    End
+    If $rn_isdr
+      %dry = 1
+    End
+    $rn_opt1 = Add $rn_v $rn_dr
+    $rn_pos = CmpEq $rn_opt1 0
+    If $rn_pos
+      $rn_first = CmpEq %flen 0
+      $rn_second = MaskNot $rn_first
+      If $rn_second
+        $rn_e6 = Call 34(E_ARGS.off, E_ARGS.len)
+        Return 2
+      End
+      %i = 0
+      Block
+        Loop
+          $rn_fl = CmpLt %i %alen
+          $rn_fd = MaskNot $rn_fl
+          BrIf $rn_fd 1
+          $rn_fb = RegionLoad u8x1 4 %i
+          $rn_fp = Add OFF_FILE %i
+          RegionStore u8x1 4 $rn_fp $rn_fb
+          %i = Add %i 1
+          Br 0
+        End
+      End
+      %flen = Call 71(OFF_FILE, %alen, 3900)
+    End
+    %idx = Add %idx 1
+    Br 0
+  End
+End
+$rn_nofile = CmpLt %flen 1
+If $rn_nofile
+  $rn_e7 = Call 34(E_ARGS.off, E_ARGS.len)
+  Return 2
+End
+%size = Call 68(OFF_FILE, %flen)
+$rn_fbad = CmpLt %size 1
+If $rn_fbad
+  $rn_e8 = Call 34(E_FILE.off, E_FILE.len)
+  Return 1
+End
+%rc = Call json::parse(%size)
+$rn_pbad = CmpLt %rc 1
+If $rn_pbad
+  $rn_e9 = Call 34(E_JSON.off, E_JSON.len)
+  Return 1
+End
+$rn_rk = Call json::node_kind(0)
+$rn_ro = CmpEq $rn_rk JK_OBJECT
+$rn_nro = MaskNot $rn_ro
+If $rn_nro
+  $rn_e10 = Call 34(E_JSON.off, E_JSON.len)
+  Return 1
+End
+%i = 0
+Block
+  Loop
+    $rn_zl = CmpLt %i N_SLOTS
+    $rn_zd = MaskNot $rn_zl
+    BrIf $rn_zd 1
+    RegionStore i64x1 2 %i 0
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# auto-detect: "format" means NEP; "sessions" or "version" without it means agentmemory
+$rn_auto = CmpEq %fmt 0
+If $rn_auto
+  %fmt = 1
+  %node = Call 37(0, K_FORMAT.off, K_FORMAT.len)
+  $rn_nf = CmpLt %node 0
+  If $rn_nf
+    %node = Call 37(0, K_SESSIONS.off, K_SESSIONS.len)
+    $rn_s0 = CmpLt %node 0
+    $rn_s1 = MaskNot $rn_s0
+    If $rn_s1
+      %fmt = 2
+    End
+    %node = Call 37(0, K_VERSION.off, K_VERSION.len)
+    $rn_w0 = CmpLt %node 0
+    $rn_w1 = MaskNot $rn_w0
+    If $rn_w1
+      %fmt = 2
+    End
+  End
+End
+$rn_isam2 = CmpEq %fmt 2
+If $rn_isam2
+  RegionStore i64x1 2 G_AM 1
+End
+RegionStore i64x1 2 G_DRY %dry
+RegionStore i64x1 2 G_ENTOPT %elen
+$rn_ns = SysClockGettime CLOCK_REALTIME
+%now = Div $rn_ns 1000000000
+RegionStore i64x1 2 G_NOW %now
+$rn_ti = Call time_iso::init()
+
+# --dry-run runs the same statements and rolls back; a missing target is simulated in memory
+%openlen = %dblen
+$rn_isdry = CmpEq %dry 1
+If $rn_isdry
+  $rn_have = Call 69(OFF_DB, %dblen)
+  $rn_none = CmpEq $rn_have 0
+  If $rn_none
+    %openlen = Call 35(V_MEMDB.off, V_MEMDB.len, OFF_DB)
+  End
+Else
+  $rn_pd = Call 72(OFF_DB, %dblen)
+End
+%i = 0
+Block
+  Loop
+    $rn_cl = CmpLt %i %openlen
+    $rn_cd = MaskNot $rn_cl
+    BrIf $rn_cd 1
+    $rn_cp = Add OFF_DB %i
+    $rn_cb = RegionLoad u8x1 4 $rn_cp
+    RegionStore u8x1 7 %i $rn_cb
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call nep_repo::open_db(%openlen)
+$rn_ook = CmpEq %rc 0
+$rn_obad = MaskNot $rn_ook
+If $rn_obad
+  $rn_e11 = Call 34(E_DB.off, E_DB.len)
+  Return 1
+End
+%rc = Call 42(SQL_BEGIN.off, SQL_BEGIN.len)
+$rn_bok = CmpEq %rc 0
+$rn_bbad = MaskNot $rn_bok
+If $rn_bbad
+  $rn_e12 = Call 34(E_DB.off, E_DB.len)
+  Return 1
+End
+$rn_p1 = Call 43(Q_DEDUP.off, Q_DEDUP.len, ST_DEDUP)
+$rn_p2 = Call 43(Q_IMP_MEM.off, Q_IMP_MEM.len, ST_INS_MEM)
+$rn_p3 = Call 43(Q_IMP_SUM.off, Q_IMP_SUM.len, ST_UPS_SUM)
+$rn_p4 = Call 43(Q_IMP_EP.off, Q_IMP_EP.len, ST_INS_EP)
+$rn_p5 = Call 43(Q_IMP_EDGE.off, Q_IMP_EDGE.len, ST_INS_EDGE)
+$rn_p6 = Call 43(Q_DEDUP_EP.off, Q_DEDUP_EP.len, ST_DEDUP_EP)
+$rn_p7 = Call 43(Q_DEDUP_EDGE.off, Q_DEDUP_EDGE.len, ST_DEDUP_EDGE)
+$rn_p8 = Call 43(Q_SAME.off, Q_SAME.len, ST_SAME)
+$rn_p9 = Call 43(Q_CLOSE.off, Q_CLOSE.len, ST_CLOSE)
+$rn_p10 = Call 43(Q_DUP_CLOSED.off, Q_DUP_CLOSED.len, ST_DUP_CLOSED)
+
+$rn_o = Call 31(J_OPEN.off, J_OPEN.len)
+$rn_am3 = RegionLoad i64x1 2 G_AM
+$rn_nep3 = CmpEq $rn_am3 0
+If $rn_nep3
+  $rn_x1 = Call 63(KIND_SUM, K_SUMMARIES.off, K_SUMMARIES.len)
+End
+$rn_x2 = Call 63(KIND_MEM, K_MEMORIES.off, K_MEMORIES.len)
+$rn_x3 = Call 63(KIND_LESSON, K_LESSONS.off, K_LESSONS.len)
+$rn_x4 = Call 63(KIND_SESS, K_SESSIONS.off, K_SESSIONS.len)
+$rn_x5 = Call 63(KIND_EDGE, K_EDGES.off, K_EDGES.len)
+
+%i = ST_DEDUP
+Block
+  Loop
+    $rn_ff = CmpGt %i ST_DUP_CLOSED
+    BrIf $rn_ff 1
+    $rn_fz = Call sqlitx::finalize(%i)
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = 0
+$rn_isdry2 = CmpEq %dry 1
+If $rn_isdry2
+  $rn_rb = Call 42(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+Else
+  %rc = Call 42(SQL_COMMIT.off, SQL_COMMIT.len)
+End
+# a row the database refused is a failed import, even when the rest was committed
+%i = 0
+Block
+  Loop
+    $rn_kl = CmpLt %i N_KINDS
+    $rn_kd = MaskNot $rn_kl
+    BrIf $rn_kd 1
+    $rn_kb = Mul %i 16
+    $rn_ks = Add $rn_kb COL_DB_ERROR
+    $rn_kn = RegionLoad i64x1 2 $rn_ks
+    $rn_kbad = CmpGt $rn_kn 0
+    If $rn_kbad
+      %rc = 1
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$rn_cl2 = Call nep_repo::close_db()
+$rn_rp = Call 67()
+$rn_cok = CmpEq %rc 0
+If $rn_cok
+  $rn_ok = Call 31(J_OK.off, J_OK.len)
+  $rn_fl1 = Call 30()
+  Return 0
+End
+$rn_fail = Call 31(J_FAIL.off, J_FAIL.len)
+$rn_fl2 = Call 30()
+$rn_e13 = Call 34(E_COMMIT.off, E_COMMIT.len)
+End 1

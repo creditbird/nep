@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Recall across entities: `entity_id` `"*"` on `POST /v1/recall`, MCP `memory_recall` and `nepd recall` (also `--all-entities`); every hit reports its real `entity_id` (#28).
+- `nepd import --entity <id>` stores every record under one entity (#27).
+- `nepd import` imports agentmemory `lessons`, and prints per-type counts (`counts`), every skipped record with its reason (`skipped_records`) and the record types it does not import (`not_imported`). PII rejections name the record id and the rule, never the text (#27).
 
 ### Changed
 - Writes (ingest, save, feedback, invalidate, flush, import, hooks) now reject `entity_id` `"*"`; JSON recall hits include `entity_id` (#28).
@@ -18,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/install.sh` names the detected platform instead of reporting every unsupported one as Windows (#26).
 - `benchmarks/longmemeval/prepare.ts` checks the dataset sha256 before parsing it (#26).
 - READMEs list all 8 MCP tools, `install.sh` and the CLI subcommands, and state that the macOS and Windows build targets are compile checks only (#26).
+- `nepd import` of agentmemory 0.9.16 exports keeps `createdAt`; records with `isLatest: false` are stored as closed (`valid_until`) instead of coming back as current; every session is imported, falling back to `firstPrompt` (#27).
+- A second import of the same file creates no duplicates, and closes records that were superseded since the first run (#27).
+- `nepd import` exits 1 with `"status":"error"` when the database refuses a write (#27).
 
 ## [0.2.0] - 2026-12-24
 

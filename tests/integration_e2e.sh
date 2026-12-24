@@ -4015,6 +4015,102 @@ am_rec = json.loads(r_am_rec.stdout)
 assert any("shipping cutoff" in h["fact_text"] for h in am_rec["hits"]), am_rec
 print("    PASS: nepd export & nepd import (NEP + synthetic agentmemory, --dry-run, dedup, PII filtering)")
 
+# 6b. agentmemory 0.9.16 export shape (#27): every record type accounted for, synthetic data only
+def am_doc(old_is_latest):
+    return {
+        "version": "0.9.16",
+        "memories": [
+            {"id": "m-live", "type": "fact", "content": "Harbor pickup window closes at 4pm", "concepts": ["globex_ops", "pickup"],
+             "createdAt": "2026-01-05T08:30:00.000Z", "updatedAt": "2026-01-05T08:30:00.000Z", "isLatest": True},
+            {"id": "m-old", "type": "fact", "content": "Harbor pickup window closes at 2pm", "concepts": ["globex_ops"],
+             "createdAt": "2025-11-01T00:00:00.000Z",
+             "updatedAt": "2025-11-01T00:00:00.000Z" if old_is_latest else "2026-01-05T08:30:00.000Z",
+             "isLatest": old_is_latest},
+            {"id": "m-pii", "content": "card 4111 1111 1111 1111 on file", "concepts": ["globex_ops"]},
+            {"id": "m-empty", "content": "", "concepts": ["globex_ops"]},
+            "not-an-object",
+        ],
+        "lessons": [
+            {"id": "l-live", "content": "Rehearse the migration on a copy first", "context": "ops", "project": "globex",
+             "createdAt": "2026-02-01T10:00:00Z", "deleted": False},
+            {"id": "l-gone", "content": "Withdrawn lesson", "project": "globex", "deleted": True},
+        ],
+        "sessions": [
+            {"id": "s-sum", "project": "globex", "summary": "Wired the billing callback", "startedAt": "2026-03-01T09:00:00Z"},
+            {"id": "s-first", "project": "globex", "firstPrompt": "Investigate the slow report job", "startedAt": "2026-03-02T09:00:00Z"},
+            {"id": "s-none", "project": "globex", "startedAt": "2026-03-03T09:00:00Z"},
+        ],
+        "actions": [{"id": "a1"}, {"id": "a2"}],
+        "observations": {"s-sum": [{"id": "o1"}, {"id": "o2"}, {"id": "o3"}], "s-first": [{"id": "o4"}]},
+    }
+
+def write_json(name, doc):
+    path = os.path.join(w5, name)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(doc, f)
+    return path
+
+def sql(db, q):
+    con = sqlite3.connect(db)
+    try:
+        return con.execute(q).fetchall()
+    finally:
+        con.close()
+
+def import_report(*args, check=True):
+    r = run_cli("import", *args, check=check)
+    assert "4111" not in r.stdout + r.stderr, "PII text leaked into the import report"
+    rep = json.loads(r.stdout)
+    for kind, c in rep["counts"].items():
+        assert c["read"] == sum(v for k, v in c.items() if k != "read"), (kind, c)
+    return r, rep
+
+am_new = write_json("am_0916.json", am_doc(False))
+am16_db = os.path.join(w5, "am_0916.db")
+_, dry = import_report(am_new, "--db", am16_db, "--dry-run")
+assert not os.path.exists(am16_db), dry
+_, real = import_report(am_new, "--db", am16_db)
+assert dry["counts"] == real["counts"] and dry["skipped_records"] == real["skipped_records"], (dry, real)
+assert dry["not_imported"] == real["not_imported"] == {"actions": 2, "observations": 4}, real
+assert (real["memories_imported"], real["lessons_imported"], real["sessions_imported"], real["pii_blocked"]) == (2, 1, 2, 1), real
+assert real["counts"]["lessons"]["deleted"] == 1, real
+listed = {(x["type"], x["id"]): (x["reason"], x.get("rules")) for x in real["skipped_records"]}
+assert listed == {("memory", "m-pii"): ("pii", "card_number"), ("memory", "m-empty"): ("empty_text", None),
+                  ("memory", "#4"): ("not_object", None), ("session", "s-none"): ("empty_text", None)}, listed
+
+rows = dict(sql(am16_db, "select fact_text, created_at || '|' || coalesce(valid_until,'') from memories where entity_id='globex_ops'"))
+assert rows["Harbor pickup window closes at 4pm"] == "1767601800|", rows
+assert rows["Harbor pickup window closes at 2pm"] == "1761955200|2026-01-05T08:30:00Z", rows
+hits = json.loads(run_cli("recall", "globex_ops", "harbor pickup window", "--json", "--db", am16_db).stdout)["hits"]
+assert [h["fact_text"] for h in hits] == ["Harbor pickup window closes at 4pm"], hits
+assert sql(am16_db, "select count(*) from episodes") == [(2,)]
+
+_, again = import_report(am_new, "--db", am16_db)
+assert all(c["imported"] == 0 and c["updated"] == 0 for c in again["counts"].values()), again
+assert sql(am16_db, "select (select count(*) from memories), (select count(*) from episodes)") == [(3, 2)]
+
+# catch-up import: a record superseded since the first run gets closed, not duplicated
+catch_db = os.path.join(w5, "am_catchup.db")
+import_report(write_json("am_0916_before.json", am_doc(True)), "--db", catch_db)
+_, catch = import_report(am_new, "--db", catch_db)
+assert catch["counts"]["memories"]["updated"] == 1 and catch["counts"]["memories"]["imported"] == 0, catch
+assert sql(catch_db, "select count(*), count(valid_until) from memories where entity_id='globex_ops'") == [(2, 1)]
+
+# --entity puts everything under one id; an option-like or path-like id is refused
+one_db = os.path.join(w5, "am_one_entity.db")
+import_report(am_new, "--db", one_db, "--entity", "globex_all")
+assert sql(one_db, "select distinct entity_id from memories union select distinct entity_id from episodes") == [("globex_all",)]
+for bad in ("--dry", "a/b", ""):
+    r = run_cli("import", am_new, "--db", os.path.join(w5, "am_bad.db"), "--entity", bad, check=False)
+    assert r.returncode == 2, (bad, r.returncode, r.stdout, r.stderr)
+
+# a write the database refuses makes the whole run fail loudly
+sql(one_db, "create trigger deny before insert on episodes begin select raise(abort,'denied'); end")
+con = sqlite3.connect(one_db); con.execute("delete from episodes"); con.commit(); con.close()
+r, rep = import_report(am_new, "--db", one_db, "--entity", "globex_all", check=False)
+assert r.returncode == 1 and rep["status"] == "error" and rep["counts"]["sessions"]["db_error"] == 2, (r.returncode, rep)
+print("    PASS: #27 agentmemory 0.9.16 import (createdAt, isLatest, lessons, sessions, counts, --entity, PII ids only)")
+
 # 7. scripts/install.sh local verification against built binary + SHA256SUMS + tamper rejection
 inst_script = os.path.join(repo_root, "scripts", "install.sh")
 assert os.path.isfile(inst_script)
