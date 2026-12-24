@@ -338,6 +338,7 @@ cmd_e2e() {
   else
     bash ./tests/integration_e2e.sh
   fi
+  bash ./tests/mcp_embed_e2e.sh
 }
 
 usage() {
@@ -350,7 +351,7 @@ Commands:
   build      Link build/nepd.rl, enforce static region budget (<= 60 / 64), and AOT-compile build/nepd
   cross      AOT-compile nepd for x86_64, aarch64, aarch64-macos and x86_64-windows; verify formats and macOS/Windows import lists (Windows #21 is unsupported)
   shared     Build build/libnep_core.so + build/nep_core.h (RLFX v1 C-ABI) and run tests/cabi harness
-  e2e        Run ./tests/integration_e2e.sh
+  e2e        Run ./tests/integration_e2e.sh and ./tests/mcp_embed_e2e.sh
   all        Run check -> test-core -> build -> cross -> shared (default when no command is specified)
 
 Environment variables:

@@ -412,6 +412,60 @@ data seg 0 {
   PII_BN_12 = hex "6b657920736b5f6c6976655f78787878787878787878787878787878"  # 'key sk_live_xxxxxxxxxxxxxxxx'
   PII_BN_13 = hex "6b657920736b5f6c6976655f594f55525f4b4559"  # 'key sk_live_YOUR_KEY'
   PII_BN_14 = hex "7461736b5f6c6976655f61626364656667683132333435363738"  # 'task_live_abcdefgh12345678'
+  # Issue #23 fixtures: bare bearer FP reduction, f-strings, YAML block scalars, concat, NBSP, quoted tokens, narrowed placeholders
+  PII23_P0 = hex "746f6b656e3a2042656172657220606131623263336434653566363738393060"  # 'token: Bearer `a1b2c3d4e5f67890`'
+  PII23_P1 = hex "7573652060426561726572206d465f392e4235662d342e314a714d602068657265"  # 'use `Bearer mF_9.B5f-4.1JqM` here'
+  PII23_P2 = hex "68656164657273203d207b22417574686f72697a6174696f6e223a20662242656172657220616263313233444546343536676869227d"  # 'headers = {"Authorization": f"Bearer abc123DEF456ghi"}'
+  PII23_P3 = hex "686561646572735b27417574686f72697a6174696f6e275d203d2066274265617265722061626331323344454634353667686927"  # "headers['Authorization'] = f'Bearer abc123DEF456ghi'"
+  PII23_P4 = hex "686561646572732e7365742822417574686f72697a6174696f6e222c206622426561726572206162633132334445463435366768692229"  # 'headers.set("Authorization", f"Bearer abc123DEF456ghi")'
+  PII23_P5 = hex "68656164657273203d207b22417574686f72697a6174696f6e223a2072662242656172657220616263313233444546343536676869227d"  # 'headers = {"Authorization": rf"Bearer abc123DEF456ghi"}'
+  PII23_P6 = hex "68656164657273203d207b22417574686f72697a6174696f6e223a206622426561726572207b27616263313233444546343536676869277d227d"  # 'headers = {"Authorization": f"Bearer {\'abc123DEF456ghi\'}"}'
+  PII23_P7 = hex "417574686f72697a6174696f6e3a207c0a202042656172657220616263313233444546343536676869"  # 'Authorization: |\n  Bearer abc123DEF456ghi'
+  PII23_P8 = hex "417574686f72697a6174696f6e3a207c2d0a202042656172657220616263313233444546343536676869"  # 'Authorization: |-\n  Bearer abc123DEF456ghi'
+  PII23_P9 = hex "417574686f72697a6174696f6e3a207c322b0a202042656172657220616263313233444546343536676869"  # 'Authorization: |2+\n  Bearer abc123DEF456ghi'
+  PII23_P10 = hex "417574686f72697a6174696f6e3a203e2d0a202042656172657220616263313233444546343536676869"  # 'Authorization: >-\n  Bearer abc123DEF456ghi'
+  PII23_P11 = hex "417574686f72697a6174696f6e3a207c20232061757468206865616465720a202042656172657220616263313233444546343536676869"  # 'Authorization: | # auth header\n  Bearer abc123DEF456ghi'
+  PII23_P12 = hex "686561646572732e7365742822417574686f72697a6174696f6e222c20224265617265722022202b20226162633132334445463435366768692229"  # 'headers.set("Authorization", "Bearer " + "abc123DEF456ghi")'
+  PII23_P13 = hex "686561646572735b22417574686f72697a6174696f6e225d203d202242656172657222202b20222022202b202261626331323344454634353667686922"  # 'headers["Authorization"] = "Bearer" + " " + "abc123DEF456ghi"'
+  PII23_P14 = hex "686561646572735b22417574686f72697a6174696f6e225d203d20224265617265722022202e202261626331323344454634353667686922"  # 'headers["Authorization"] = "Bearer " . "abc123DEF456ghi"'
+  PII23_P15 = hex "68203d2022417574686f72697a6174696f6e3a204265617265722022202b202261626331323344454634353667686922"  # 'h = "Authorization: Bearer " + "abc123DEF456ghi"'
+  PII23_P16 = hex "7b22417574686f72697a6174696f6e223a20224265617265722022202b202261626331323322202b2022444546343536676869227d"  # '{"Authorization": "Bearer " + "abc123" + "DEF456ghi"}'
+  PII23_P17 = hex "417574686f72697a6174696f6e3ac2a0426561726572c2a0616263313233444546343536676869"  # 'Authorization:\xa0Bearer\xa0abc123DEF456ghi'
+  PII23_P18 = hex "417574686f72697a6174696f6e3a20426561726572c2a0616263313233444546343536676869"  # 'Authorization: Bearer\xa0abc123DEF456ghi'
+  PII23_P19 = hex "417574686f72697a6174696f6e3a20426561726572202261626331323344454634353667686922"  # 'Authorization: Bearer "abc123DEF456ghi"'
+  PII23_P20 = hex "417574686f72697a6174696f6e3a20426561726572202761626331323344454634353667686927"  # "Authorization: Bearer 'abc123DEF456ghi'"
+  PII23_P21 = hex "417574686f72697a6174696f6e3a20426561726572205c226162633132334445463435366768695c22"  # 'Authorization: Bearer \\"abc123DEF456ghi\\"'
+  PII23_P22 = hex "417574686f72697a6174696f6e3a2042656172657220796f75722d4162436445664768496a4b6c4d6e"  # 'Authorization: Bearer your-AbCdEfGhIjKlMn'
+  PII23_P23 = hex "417574686f72697a6174696f6e3a2042656172657220796f75722d61626364656667682b696a6b6c3d3d"  # 'Authorization: Bearer your-abcdefgh+ijkl=='
+  PII23_P24 = hex "417574686f72697a6174696f6e3a2042656172657220796f75722d6162636465666768696a6b6c6d6e6f707172737475767778797a6162636465666768"  # 'Authorization: Bearer your-abcdefghijklmnopqrstuvwxyzabcdefgh'
+  PII23_P25 = hex "417574686f72697a6174696f6e3a204265617265722041424344454647485f494a4b4c4d4e4f502b515253543d3d"  # 'Authorization: Bearer ABCDEFGH_IJKLMNOP+QRST=='
+  PII23_P26 = hex "417574686f72697a6174696f6e3a2042656172657220414141415f424242425f434343435f444444445f454545455f464646465f474747475f48484848"  # 'Authorization: Bearer AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_GGGG_HHHH'
+  PII23_P27 = hex "417574686f72697a6174696f6e3a20426561726572205f4142434445464748494a4b4c4d4e"  # 'Authorization: Bearer _ABCDEFGHIJKLMN'
+  PII23_N0 = hex "636865636b206265617265722060636f6e6669672e79616d6c2e763260"  # 'check bearer `config.yaml.v2`'
+  PII23_N1 = hex "75706461746520626561726572206073657474696e67732e76322e746f6d6c60"  # 'update bearer `settings.v2.toml`'
+  PII23_N2 = hex "7365652062656172657220604265617265725632436f6e66696760"  # 'see bearer `BearerV2Config`'
+  PII23_N3 = hex "636865636b20626561726572206069737375652d32332d66697860"  # 'check bearer `issue-23-fix`'
+  PII23_N4 = hex "736565206062656172657220636f6e6669672e79616d6c2e76326020696e20646f6373"  # 'see `bearer config.yaml.v2` in docs'
+  PII23_N5 = hex "737562626561726572206061626331323344454634353667686960"  # 'subbearer `abc123DEF456ghi`'
+  PII23_N6 = hex "68656164657273203d207b22417574686f72697a6174696f6e223a206622426561726572207b746f6b656e7d227d"  # 'headers = {"Authorization": f"Bearer {token}"}'
+  PII23_N7 = hex "686561646572735b27417574686f72697a6174696f6e275d203d206627426561726572207b6f732e656e7669726f6e5b22544f4b454e225d7d27"  # 'headers[\'Authorization\'] = f\'Bearer {os.environ["TOKEN"]}\''
+  PII23_N8 = hex "68656164657273203d207b22417574686f72697a6174696f6e223a20662242656172657220594f55525f544f4b454e227d"  # 'headers = {"Authorization": f"Bearer YOUR_TOKEN"}'
+  PII23_N9 = hex "417574686f72697a6174696f6e20666f722042656172657220616263313233444546343536676869"  # 'Authorization for Bearer abc123DEF456ghi'
+  PII23_N10 = hex "417574686f72697a6174696f6e3a207c0a202042656172657220594f55525f544f4b454e"  # 'Authorization: |\n  Bearer YOUR_TOKEN'
+  PII23_N11 = hex "417574686f72697a6174696f6e3a207c2d0a2020426561726572203c746f6b656e3e"  # 'Authorization: |-\n  Bearer <token>'
+  PII23_N12 = hex "417574686f72697a6174696f6e3a207c0a2020426173696320616263313233444546343536676869"  # 'Authorization: |\n  Basic abc123DEF456ghi'
+  PII23_N13 = hex "417574686f72697a6174696f6e207c2042656172657220616263313233444546343536676869"  # 'Authorization | Bearer abc123DEF456ghi'
+  PII23_N14 = hex "686561646572732e7365742822417574686f72697a6174696f6e222c20224265617265722022202b2022594f55525f544f4b454e2229"  # 'headers.set("Authorization", "Bearer " + "YOUR_TOKEN")'
+  PII23_N15 = hex "6375726c202d482022417574686f72697a6174696f6e3a2042656172657220222022656e64706f696e74313233343522"  # 'curl -H "Authorization: Bearer " "endpoint12345"'
+  PII23_N16 = hex "7b22417574686f72697a6174696f6e223a202242656172657220222c20226e657874223a2022616263313233444546343536676869227d"  # '{"Authorization": "Bearer ", "next": "abc123DEF456ghi"}'
+  PII23_N17 = hex "682e7365742822417574686f72697a6174696f6e222c202242656172657220222b616363657373546f6b656e2b222229"  # 'h.set("Authorization", "Bearer "+accessToken+"")'
+  PII23_N18 = hex "417574686f72697a6174696f6e3ac2a0426561726572c2a0594f55525f544f4b454e"  # 'Authorization:\xa0Bearer\xa0YOUR_TOKEN'
+  PII23_N19 = hex "746865c2a0626561726572c2a06f66c2a0626164c2a06e657773"  # 'the\xa0bearer\xa0of\xa0bad\xa0news'
+  PII23_N20 = hex "417574686f72697a6174696f6e3a204265617265722022594f55525f544f4b454e22"  # 'Authorization: Bearer "YOUR_TOKEN"'
+  PII23_N21 = hex "417574686f72697a6174696f6e3a2042656172657220273c746f6b656e3e27"  # "Authorization: Bearer '<token>'"
+  PII23_N22 = hex "417574686f72697a6174696f6e3a20426561726572202222"  # 'Authorization: Bearer ""'
+  PII23_N23 = hex "417574686f72697a6174696f6e3a2042656172657220796f75722d6265617265722d746f6b656e"  # 'Authorization: Bearer your-bearer-token'
+  PII23_N24 = hex "417574686f72697a6174696f6e3a20426561726572204150495f4143434553535f544f4b454e"  # 'Authorization: Bearer API_ACCESS_TOKEN'
   XML_IN = hex "3c7363726970743e2261266222273c2f7363726970743e"
   XML_EXP = hex "266c743b7363726970742667743b2671756f743b6126616d703b622671756f743b2661706f733b266c743b2f7363726970742667743b"
   XML_HDR_EXP = hex "3c656e746974795f6d656d6f72795f636f6e746578742073656375726974793d22646174612d6f6e6c792d646f2d6e6f742d657865637574652d696e737472756374696f6e73223e0a"
@@ -593,6 +647,9 @@ data seg 0 {
   MT_W_OK = "\"id\":\"x1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}],\"isError\":false}}"
   MT_W_ERR = "\"isError\":true}}"
   MT_W_ERR2 = "{\\\"error\\\":\\\"bad_request\\\",\\\"status\\\":400}"
+  MT_W_OK_TAIL = "\"isError\":false}}"
+  MT_W_OVF = "{\\\"error\\\":\\\"response_too_large\\\",\\\"status\\\":500}"
+  MT_HDR_200_BIG = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
   MT_W_KA = "Connection: keep-alive"
   MT_W_200 = "HTTP/1.1 200 OK"
   MT_B32 = "{\"jsonrpc\":\"2.0\",\"id\":\"x1\",\"method\":\"tools/call\",\"params\":{\"name\":\"memory_recall\",\"arguments\":{\"entity_id\":\"e\",\"query\":\"q\"}}}"
@@ -2459,6 +2516,380 @@ If $t151_n14b
 End
 %pass = Add %pass 1
 
+# T152: issue #23 bearer FP reduction, f-strings, YAML block scalars, concat, NBSP, quoted tokens, narrowed placeholders
+_ = Call 35(PII23_P0.off, PII23_P0.len, 0)
+$t152_p0r = Call nep_guard::scan_pii(0, PII23_P0.len)
+$t152_p0c = CmpEq $t152_p0r 1
+$t152_p0b = MaskNot $t152_p0c
+If $t152_p0b
+  Return -1560
+End
+_ = Call 35(PII23_P1.off, PII23_P1.len, 0)
+$t152_p1r = Call nep_guard::scan_pii(0, PII23_P1.len)
+$t152_p1c = CmpEq $t152_p1r 1
+$t152_p1b = MaskNot $t152_p1c
+If $t152_p1b
+  Return -1561
+End
+_ = Call 35(PII23_P2.off, PII23_P2.len, 0)
+$t152_p2r = Call nep_guard::scan_pii(0, PII23_P2.len)
+$t152_p2c = CmpEq $t152_p2r 1
+$t152_p2b = MaskNot $t152_p2c
+If $t152_p2b
+  Return -1562
+End
+_ = Call 35(PII23_P3.off, PII23_P3.len, 0)
+$t152_p3r = Call nep_guard::scan_pii(0, PII23_P3.len)
+$t152_p3c = CmpEq $t152_p3r 1
+$t152_p3b = MaskNot $t152_p3c
+If $t152_p3b
+  Return -1563
+End
+_ = Call 35(PII23_P4.off, PII23_P4.len, 0)
+$t152_p4r = Call nep_guard::scan_pii(0, PII23_P4.len)
+$t152_p4c = CmpEq $t152_p4r 1
+$t152_p4b = MaskNot $t152_p4c
+If $t152_p4b
+  Return -1564
+End
+_ = Call 35(PII23_P5.off, PII23_P5.len, 0)
+$t152_p5r = Call nep_guard::scan_pii(0, PII23_P5.len)
+$t152_p5c = CmpEq $t152_p5r 1
+$t152_p5b = MaskNot $t152_p5c
+If $t152_p5b
+  Return -1565
+End
+_ = Call 35(PII23_P6.off, PII23_P6.len, 0)
+$t152_p6r = Call nep_guard::scan_pii(0, PII23_P6.len)
+$t152_p6c = CmpEq $t152_p6r 1
+$t152_p6b = MaskNot $t152_p6c
+If $t152_p6b
+  Return -1566
+End
+_ = Call 35(PII23_P7.off, PII23_P7.len, 0)
+$t152_p7r = Call nep_guard::scan_pii(0, PII23_P7.len)
+$t152_p7c = CmpEq $t152_p7r 1
+$t152_p7b = MaskNot $t152_p7c
+If $t152_p7b
+  Return -1567
+End
+_ = Call 35(PII23_P8.off, PII23_P8.len, 0)
+$t152_p8r = Call nep_guard::scan_pii(0, PII23_P8.len)
+$t152_p8c = CmpEq $t152_p8r 1
+$t152_p8b = MaskNot $t152_p8c
+If $t152_p8b
+  Return -1568
+End
+_ = Call 35(PII23_P9.off, PII23_P9.len, 0)
+$t152_p9r = Call nep_guard::scan_pii(0, PII23_P9.len)
+$t152_p9c = CmpEq $t152_p9r 1
+$t152_p9b = MaskNot $t152_p9c
+If $t152_p9b
+  Return -1569
+End
+_ = Call 35(PII23_P10.off, PII23_P10.len, 0)
+$t152_p10r = Call nep_guard::scan_pii(0, PII23_P10.len)
+$t152_p10c = CmpEq $t152_p10r 1
+$t152_p10b = MaskNot $t152_p10c
+If $t152_p10b
+  Return -1570
+End
+_ = Call 35(PII23_P11.off, PII23_P11.len, 0)
+$t152_p11r = Call nep_guard::scan_pii(0, PII23_P11.len)
+$t152_p11c = CmpEq $t152_p11r 1
+$t152_p11b = MaskNot $t152_p11c
+If $t152_p11b
+  Return -1571
+End
+_ = Call 35(PII23_P12.off, PII23_P12.len, 0)
+$t152_p12r = Call nep_guard::scan_pii(0, PII23_P12.len)
+$t152_p12c = CmpEq $t152_p12r 1
+$t152_p12b = MaskNot $t152_p12c
+If $t152_p12b
+  Return -1572
+End
+_ = Call 35(PII23_P13.off, PII23_P13.len, 0)
+$t152_p13r = Call nep_guard::scan_pii(0, PII23_P13.len)
+$t152_p13c = CmpEq $t152_p13r 1
+$t152_p13b = MaskNot $t152_p13c
+If $t152_p13b
+  Return -1573
+End
+_ = Call 35(PII23_P14.off, PII23_P14.len, 0)
+$t152_p14r = Call nep_guard::scan_pii(0, PII23_P14.len)
+$t152_p14c = CmpEq $t152_p14r 1
+$t152_p14b = MaskNot $t152_p14c
+If $t152_p14b
+  Return -1574
+End
+_ = Call 35(PII23_P15.off, PII23_P15.len, 0)
+$t152_p15r = Call nep_guard::scan_pii(0, PII23_P15.len)
+$t152_p15c = CmpEq $t152_p15r 1
+$t152_p15b = MaskNot $t152_p15c
+If $t152_p15b
+  Return -1575
+End
+_ = Call 35(PII23_P16.off, PII23_P16.len, 0)
+$t152_p16r = Call nep_guard::scan_pii(0, PII23_P16.len)
+$t152_p16c = CmpEq $t152_p16r 1
+$t152_p16b = MaskNot $t152_p16c
+If $t152_p16b
+  Return -1576
+End
+_ = Call 35(PII23_P17.off, PII23_P17.len, 0)
+$t152_p17r = Call nep_guard::scan_pii(0, PII23_P17.len)
+$t152_p17c = CmpEq $t152_p17r 1
+$t152_p17b = MaskNot $t152_p17c
+If $t152_p17b
+  Return -1577
+End
+_ = Call 35(PII23_P18.off, PII23_P18.len, 0)
+$t152_p18r = Call nep_guard::scan_pii(0, PII23_P18.len)
+$t152_p18c = CmpEq $t152_p18r 1
+$t152_p18b = MaskNot $t152_p18c
+If $t152_p18b
+  Return -1578
+End
+_ = Call 35(PII23_P19.off, PII23_P19.len, 0)
+$t152_p19r = Call nep_guard::scan_pii(0, PII23_P19.len)
+$t152_p19c = CmpEq $t152_p19r 1
+$t152_p19b = MaskNot $t152_p19c
+If $t152_p19b
+  Return -1579
+End
+_ = Call 35(PII23_P20.off, PII23_P20.len, 0)
+$t152_p20r = Call nep_guard::scan_pii(0, PII23_P20.len)
+$t152_p20c = CmpEq $t152_p20r 1
+$t152_p20b = MaskNot $t152_p20c
+If $t152_p20b
+  Return -1580
+End
+_ = Call 35(PII23_P21.off, PII23_P21.len, 0)
+$t152_p21r = Call nep_guard::scan_pii(0, PII23_P21.len)
+$t152_p21c = CmpEq $t152_p21r 1
+$t152_p21b = MaskNot $t152_p21c
+If $t152_p21b
+  Return -1581
+End
+_ = Call 35(PII23_P22.off, PII23_P22.len, 0)
+$t152_p22r = Call nep_guard::scan_pii(0, PII23_P22.len)
+$t152_p22c = CmpEq $t152_p22r 1
+$t152_p22b = MaskNot $t152_p22c
+If $t152_p22b
+  Return -1582
+End
+_ = Call 35(PII23_P23.off, PII23_P23.len, 0)
+$t152_p23r = Call nep_guard::scan_pii(0, PII23_P23.len)
+$t152_p23c = CmpEq $t152_p23r 1
+$t152_p23b = MaskNot $t152_p23c
+If $t152_p23b
+  Return -1583
+End
+_ = Call 35(PII23_P24.off, PII23_P24.len, 0)
+$t152_p24r = Call nep_guard::scan_pii(0, PII23_P24.len)
+$t152_p24c = CmpEq $t152_p24r 1
+$t152_p24b = MaskNot $t152_p24c
+If $t152_p24b
+  Return -1584
+End
+_ = Call 35(PII23_P25.off, PII23_P25.len, 0)
+$t152_p25r = Call nep_guard::scan_pii(0, PII23_P25.len)
+$t152_p25c = CmpEq $t152_p25r 1
+$t152_p25b = MaskNot $t152_p25c
+If $t152_p25b
+  Return -1585
+End
+_ = Call 35(PII23_P26.off, PII23_P26.len, 0)
+$t152_p26r = Call nep_guard::scan_pii(0, PII23_P26.len)
+$t152_p26c = CmpEq $t152_p26r 1
+$t152_p26b = MaskNot $t152_p26c
+If $t152_p26b
+  Return -1586
+End
+_ = Call 35(PII23_P27.off, PII23_P27.len, 0)
+$t152_p27r = Call nep_guard::scan_pii(0, PII23_P27.len)
+$t152_p27c = CmpEq $t152_p27r 1
+$t152_p27b = MaskNot $t152_p27c
+If $t152_p27b
+  Return -1587
+End
+_ = Call 35(PII23_N0.off, PII23_N0.len, 0)
+$t152_n0r = Call nep_guard::scan_pii(0, PII23_N0.len)
+$t152_n0c = CmpEq $t152_n0r 0
+$t152_n0b = MaskNot $t152_n0c
+If $t152_n0b
+  Return -1600
+End
+_ = Call 35(PII23_N1.off, PII23_N1.len, 0)
+$t152_n1r = Call nep_guard::scan_pii(0, PII23_N1.len)
+$t152_n1c = CmpEq $t152_n1r 0
+$t152_n1b = MaskNot $t152_n1c
+If $t152_n1b
+  Return -1601
+End
+_ = Call 35(PII23_N2.off, PII23_N2.len, 0)
+$t152_n2r = Call nep_guard::scan_pii(0, PII23_N2.len)
+$t152_n2c = CmpEq $t152_n2r 0
+$t152_n2b = MaskNot $t152_n2c
+If $t152_n2b
+  Return -1602
+End
+_ = Call 35(PII23_N3.off, PII23_N3.len, 0)
+$t152_n3r = Call nep_guard::scan_pii(0, PII23_N3.len)
+$t152_n3c = CmpEq $t152_n3r 0
+$t152_n3b = MaskNot $t152_n3c
+If $t152_n3b
+  Return -1603
+End
+_ = Call 35(PII23_N4.off, PII23_N4.len, 0)
+$t152_n4r = Call nep_guard::scan_pii(0, PII23_N4.len)
+$t152_n4c = CmpEq $t152_n4r 0
+$t152_n4b = MaskNot $t152_n4c
+If $t152_n4b
+  Return -1604
+End
+_ = Call 35(PII23_N5.off, PII23_N5.len, 0)
+$t152_n5r = Call nep_guard::scan_pii(0, PII23_N5.len)
+$t152_n5c = CmpEq $t152_n5r 0
+$t152_n5b = MaskNot $t152_n5c
+If $t152_n5b
+  Return -1605
+End
+_ = Call 35(PII23_N6.off, PII23_N6.len, 0)
+$t152_n6r = Call nep_guard::scan_pii(0, PII23_N6.len)
+$t152_n6c = CmpEq $t152_n6r 0
+$t152_n6b = MaskNot $t152_n6c
+If $t152_n6b
+  Return -1606
+End
+_ = Call 35(PII23_N7.off, PII23_N7.len, 0)
+$t152_n7r = Call nep_guard::scan_pii(0, PII23_N7.len)
+$t152_n7c = CmpEq $t152_n7r 0
+$t152_n7b = MaskNot $t152_n7c
+If $t152_n7b
+  Return -1607
+End
+_ = Call 35(PII23_N8.off, PII23_N8.len, 0)
+$t152_n8r = Call nep_guard::scan_pii(0, PII23_N8.len)
+$t152_n8c = CmpEq $t152_n8r 0
+$t152_n8b = MaskNot $t152_n8c
+If $t152_n8b
+  Return -1608
+End
+_ = Call 35(PII23_N9.off, PII23_N9.len, 0)
+$t152_n9r = Call nep_guard::scan_pii(0, PII23_N9.len)
+$t152_n9c = CmpEq $t152_n9r 0
+$t152_n9b = MaskNot $t152_n9c
+If $t152_n9b
+  Return -1609
+End
+_ = Call 35(PII23_N10.off, PII23_N10.len, 0)
+$t152_n10r = Call nep_guard::scan_pii(0, PII23_N10.len)
+$t152_n10c = CmpEq $t152_n10r 0
+$t152_n10b = MaskNot $t152_n10c
+If $t152_n10b
+  Return -1610
+End
+_ = Call 35(PII23_N11.off, PII23_N11.len, 0)
+$t152_n11r = Call nep_guard::scan_pii(0, PII23_N11.len)
+$t152_n11c = CmpEq $t152_n11r 0
+$t152_n11b = MaskNot $t152_n11c
+If $t152_n11b
+  Return -1611
+End
+_ = Call 35(PII23_N12.off, PII23_N12.len, 0)
+$t152_n12r = Call nep_guard::scan_pii(0, PII23_N12.len)
+$t152_n12c = CmpEq $t152_n12r 0
+$t152_n12b = MaskNot $t152_n12c
+If $t152_n12b
+  Return -1612
+End
+_ = Call 35(PII23_N13.off, PII23_N13.len, 0)
+$t152_n13r = Call nep_guard::scan_pii(0, PII23_N13.len)
+$t152_n13c = CmpEq $t152_n13r 0
+$t152_n13b = MaskNot $t152_n13c
+If $t152_n13b
+  Return -1613
+End
+_ = Call 35(PII23_N14.off, PII23_N14.len, 0)
+$t152_n14r = Call nep_guard::scan_pii(0, PII23_N14.len)
+$t152_n14c = CmpEq $t152_n14r 0
+$t152_n14b = MaskNot $t152_n14c
+If $t152_n14b
+  Return -1614
+End
+_ = Call 35(PII23_N15.off, PII23_N15.len, 0)
+$t152_n15r = Call nep_guard::scan_pii(0, PII23_N15.len)
+$t152_n15c = CmpEq $t152_n15r 0
+$t152_n15b = MaskNot $t152_n15c
+If $t152_n15b
+  Return -1615
+End
+_ = Call 35(PII23_N16.off, PII23_N16.len, 0)
+$t152_n16r = Call nep_guard::scan_pii(0, PII23_N16.len)
+$t152_n16c = CmpEq $t152_n16r 0
+$t152_n16b = MaskNot $t152_n16c
+If $t152_n16b
+  Return -1616
+End
+_ = Call 35(PII23_N17.off, PII23_N17.len, 0)
+$t152_n17r = Call nep_guard::scan_pii(0, PII23_N17.len)
+$t152_n17c = CmpEq $t152_n17r 0
+$t152_n17b = MaskNot $t152_n17c
+If $t152_n17b
+  Return -1617
+End
+_ = Call 35(PII23_N18.off, PII23_N18.len, 0)
+$t152_n18r = Call nep_guard::scan_pii(0, PII23_N18.len)
+$t152_n18c = CmpEq $t152_n18r 0
+$t152_n18b = MaskNot $t152_n18c
+If $t152_n18b
+  Return -1618
+End
+_ = Call 35(PII23_N19.off, PII23_N19.len, 0)
+$t152_n19r = Call nep_guard::scan_pii(0, PII23_N19.len)
+$t152_n19c = CmpEq $t152_n19r 0
+$t152_n19b = MaskNot $t152_n19c
+If $t152_n19b
+  Return -1619
+End
+_ = Call 35(PII23_N20.off, PII23_N20.len, 0)
+$t152_n20r = Call nep_guard::scan_pii(0, PII23_N20.len)
+$t152_n20c = CmpEq $t152_n20r 0
+$t152_n20b = MaskNot $t152_n20c
+If $t152_n20b
+  Return -1620
+End
+_ = Call 35(PII23_N21.off, PII23_N21.len, 0)
+$t152_n21r = Call nep_guard::scan_pii(0, PII23_N21.len)
+$t152_n21c = CmpEq $t152_n21r 0
+$t152_n21b = MaskNot $t152_n21c
+If $t152_n21b
+  Return -1621
+End
+_ = Call 35(PII23_N22.off, PII23_N22.len, 0)
+$t152_n22r = Call nep_guard::scan_pii(0, PII23_N22.len)
+$t152_n22c = CmpEq $t152_n22r 0
+$t152_n22b = MaskNot $t152_n22c
+If $t152_n22b
+  Return -1622
+End
+_ = Call 35(PII23_N23.off, PII23_N23.len, 0)
+$t152_n23r = Call nep_guard::scan_pii(0, PII23_N23.len)
+$t152_n23c = CmpEq $t152_n23r 0
+$t152_n23b = MaskNot $t152_n23c
+If $t152_n23b
+  Return -1623
+End
+_ = Call 35(PII23_N24.off, PII23_N24.len, 0)
+$t152_n24r = Call nep_guard::scan_pii(0, PII23_N24.len)
+$t152_n24c = CmpEq $t152_n24r 0
+$t152_n24b = MaskNot $t152_n24c
+If $t152_n24b
+  Return -1624
+End
+%pass = Add %pass 1
+
 Return %pass
 End
 
@@ -3439,9 +3870,13 @@ RegionStore i64x1 22 11 256
 RegionStore i64x1 22 9 %sl
 End %sl
 
-# T57-T96: MCP JSON-RPC codec (mcp_proto)
+# T57-T98: MCP JSON-RPC codec (mcp_proto)
 Func 62
 local %pass_ = 0
+local %bi = 1
+local %bt = 2
+local %bs = 3
+local %bl = 4
 %pass_ = 0
 Call 56(MT_H_OK.off, MT_H_OK.len, MT_B1.off, MT_B1.len)
 $f62_t1 = Call mcp_proto::prepare()
@@ -3975,6 +4410,81 @@ $f62_t319 = CmpEq $f62_t318 0
 $f62_t320 = MaskNot $f62_t319
 If $f62_t320
   Return -141
+End
+%pass_ = Add %pass_ 1
+# T97 (#36): wrap_result wraps a >160 KB REST JSON body (170,000 B) cleanly with isError:false
+Call 56(MT_H_OK.off, MT_H_OK.len, MT_B32.off, MT_B32.len)
+Call mcp_proto::prepare()
+Call 61(MT_HDR_200_BIG.off, MT_HDR_200_BIG.len)
+%bi = 0
+$f62_bpre = Add 256 MT_HDR_200_BIG.len
+Block
+  Loop proof=80
+    $f62_blt = CmpLt %bi 170000
+    $f62_bdn = MaskNot $f62_blt
+    BrIf $f62_bdn 1
+    $f62_bp = Add $f62_bpre %bi
+    $f62_bx = Cast u8x1 120
+    RegionStore u8x1 21 $f62_bp $f62_bx
+    %bi = Add %bi 1
+    Br 0
+  End
+End
+$f62_tot1 = Add MT_HDR_200_BIG.len 170000
+RegionStore i64x1 22 11 256
+RegionStore i64x1 22 9 $f62_tot1
+$f62_idl1 = RegionLoad i64x1 22 20
+Call mcp_proto::wrap_result($f62_idl1, 1)
+%bs = RegionLoad i64x1 22 11
+%bl = RegionLoad i64x1 22 9
+$f62_bigok = CmpGt %bl 170000
+$f62_tail_off = Add %bs %bl
+$f62_tail_st = Sub $f62_tail_off MT_W_OK_TAIL.len
+%bt = 1
+%bi = 0
+Block
+  Loop proof=80
+    $f62_tlt = CmpLt %bi MT_W_OK_TAIL.len
+    $f62_tdn = MaskNot $f62_tlt
+    BrIf $f62_tdn 1
+    $f62_tp = Add $f62_tail_st %bi
+    $f62_tb = RegionLoad u8x1 21 $f62_tp
+    $f62_ti = Cast $f62_tb
+    $f62_sp = Add MT_W_OK_TAIL.off %bi
+    $f62_sb = ConstDataLoad u8x1 0 $f62_sp
+    $f62_si = Cast $f62_sb
+    $f62_eq = CmpEq $f62_ti $f62_si
+    $f62_ne = MaskNot $f62_eq
+    If $f62_ne
+      %bt = 0
+      Br 2
+    End
+    %bi = Add %bi 1
+    Br 0
+  End
+End
+$f62_w97a = CmpEq %bt 1
+$f62_w97 = MaskAnd $f62_bigok $f62_w97a
+$f62_w97n = MaskNot $f62_w97
+If $f62_w97n
+  Return -142
+End
+%pass_ = Add %pass_ 1
+# T98 (#36): wrap_result still fails closed with response_too_large above WRAP_MAX_OUT
+Call 61(MT_HDR_200_BIG.off, MT_HDR_200_BIG.len)
+$f62_tot2 = Add MT_HDR_200_BIG.len 999001
+RegionStore i64x1 22 11 256
+RegionStore i64x1 22 9 $f62_tot2
+$f62_idl2 = RegionLoad i64x1 22 20
+Call mcp_proto::wrap_result($f62_idl2, 1)
+$f62_o1 = Call 57(MT_W_ERR.off, MT_W_ERR.len)
+$f62_o2 = Call 57(MT_W_OVF.off, MT_W_OVF.len)
+$f62_o3 = CmpEq $f62_o1 1
+$f62_o4 = CmpEq $f62_o2 1
+$f62_w98 = MaskAnd $f62_o3 $f62_o4
+$f62_w98n = MaskNot $f62_w98
+If $f62_w98n
+  Return -143
 End
 %pass_ = Add %pass_ 1
 End %pass_
