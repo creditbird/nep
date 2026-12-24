@@ -593,6 +593,9 @@ data seg 0 {
   MT_W_OK = "\"id\":\"x1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}],\"isError\":false}}"
   MT_W_ERR = "\"isError\":true}}"
   MT_W_ERR2 = "{\\\"error\\\":\\\"bad_request\\\",\\\"status\\\":400}"
+  MT_W_OK_TAIL = "\"isError\":false}}"
+  MT_W_OVF = "{\\\"error\\\":\\\"response_too_large\\\",\\\"status\\\":500}"
+  MT_HDR_200_BIG = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
   MT_W_KA = "Connection: keep-alive"
   MT_W_200 = "HTTP/1.1 200 OK"
   MT_B32 = "{\"jsonrpc\":\"2.0\",\"id\":\"x1\",\"method\":\"tools/call\",\"params\":{\"name\":\"memory_recall\",\"arguments\":{\"entity_id\":\"e\",\"query\":\"q\"}}}"
@@ -3439,9 +3442,13 @@ RegionStore i64x1 22 11 256
 RegionStore i64x1 22 9 %sl
 End %sl
 
-# T57-T96: MCP JSON-RPC codec (mcp_proto)
+# T57-T98: MCP JSON-RPC codec (mcp_proto)
 Func 62
 local %pass_ = 0
+local %bi = 1
+local %bt = 2
+local %bs = 3
+local %bl = 4
 %pass_ = 0
 Call 56(MT_H_OK.off, MT_H_OK.len, MT_B1.off, MT_B1.len)
 $f62_t1 = Call mcp_proto::prepare()
@@ -3975,6 +3982,81 @@ $f62_t319 = CmpEq $f62_t318 0
 $f62_t320 = MaskNot $f62_t319
 If $f62_t320
   Return -141
+End
+%pass_ = Add %pass_ 1
+# T97 (#36): wrap_result wraps a >160 KB REST JSON body (170,000 B) cleanly with isError:false
+Call 56(MT_H_OK.off, MT_H_OK.len, MT_B32.off, MT_B32.len)
+Call mcp_proto::prepare()
+Call 61(MT_HDR_200_BIG.off, MT_HDR_200_BIG.len)
+%bi = 0
+$f62_bpre = Add 256 MT_HDR_200_BIG.len
+Block
+  Loop proof=80
+    $f62_blt = CmpLt %bi 170000
+    $f62_bdn = MaskNot $f62_blt
+    BrIf $f62_bdn 1
+    $f62_bp = Add $f62_bpre %bi
+    $f62_bx = Cast u8x1 120
+    RegionStore u8x1 21 $f62_bp $f62_bx
+    %bi = Add %bi 1
+    Br 0
+  End
+End
+$f62_tot1 = Add MT_HDR_200_BIG.len 170000
+RegionStore i64x1 22 11 256
+RegionStore i64x1 22 9 $f62_tot1
+$f62_idl1 = RegionLoad i64x1 22 20
+Call mcp_proto::wrap_result($f62_idl1, 1)
+%bs = RegionLoad i64x1 22 11
+%bl = RegionLoad i64x1 22 9
+$f62_bigok = CmpGt %bl 170000
+$f62_tail_off = Add %bs %bl
+$f62_tail_st = Sub $f62_tail_off MT_W_OK_TAIL.len
+%bt = 1
+%bi = 0
+Block
+  Loop proof=80
+    $f62_tlt = CmpLt %bi MT_W_OK_TAIL.len
+    $f62_tdn = MaskNot $f62_tlt
+    BrIf $f62_tdn 1
+    $f62_tp = Add $f62_tail_st %bi
+    $f62_tb = RegionLoad u8x1 21 $f62_tp
+    $f62_ti = Cast $f62_tb
+    $f62_sp = Add MT_W_OK_TAIL.off %bi
+    $f62_sb = ConstDataLoad u8x1 0 $f62_sp
+    $f62_si = Cast $f62_sb
+    $f62_eq = CmpEq $f62_ti $f62_si
+    $f62_ne = MaskNot $f62_eq
+    If $f62_ne
+      %bt = 0
+      Br 2
+    End
+    %bi = Add %bi 1
+    Br 0
+  End
+End
+$f62_w97a = CmpEq %bt 1
+$f62_w97 = MaskAnd $f62_bigok $f62_w97a
+$f62_w97n = MaskNot $f62_w97
+If $f62_w97n
+  Return -142
+End
+%pass_ = Add %pass_ 1
+# T98 (#36): wrap_result still fails closed with response_too_large above WRAP_MAX_OUT
+Call 61(MT_HDR_200_BIG.off, MT_HDR_200_BIG.len)
+$f62_tot2 = Add MT_HDR_200_BIG.len 999001
+RegionStore i64x1 22 11 256
+RegionStore i64x1 22 9 $f62_tot2
+$f62_idl2 = RegionLoad i64x1 22 20
+Call mcp_proto::wrap_result($f62_idl2, 1)
+$f62_o1 = Call 57(MT_W_ERR.off, MT_W_ERR.len)
+$f62_o2 = Call 57(MT_W_OVF.off, MT_W_OVF.len)
+$f62_o3 = CmpEq $f62_o1 1
+$f62_o4 = CmpEq $f62_o2 1
+$f62_w98 = MaskAnd $f62_o3 $f62_o4
+$f62_w98n = MaskNot $f62_w98
+If $f62_w98n
+  Return -143
 End
 %pass_ = Add %pass_ 1
 End %pass_
