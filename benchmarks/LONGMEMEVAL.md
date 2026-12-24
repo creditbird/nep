@@ -41,6 +41,14 @@ All rows: median of 5 runs. NEP rows use one binary, with the p50 / p95 range ac
 
 - **NEP**: the `nepd` server process only. The Bun harness that feeds it, and the question data it holds, are not counted.
 - **`agentmemory`**: the whole Bun process, because the library runs in-process. This includes the Bun runtime, the harness, the loaded question JSON and vectors, and the indexes. It is read after the last recall and before the indexes are serialized; DB / index size comes from a second pass that rebuilds and serializes them.
+- **Peak RSS per run** (MB, in run order; the table reports the median of 5):
+
+| Config | 1 | 2 | 3 | 4 | 5 | Serialized before reading (1 run) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `agentmemory-bm25` | 244.6 | 248.6 | 241.7 | 243.4 | 259.3 | 254.9 |
+| `agentmemory-hybrid` | 268.5 | 290.6 | 273.5 | 299.1 | 301.3 | 325.0 |
+
+  The last column is the earlier method of this harness, which serialized each index inside the timed loop and then read the peak. It produced the previously published `277.4` / `347.9 MB` (a single run each).
 - **The `agentmemory` figure varies between sessions.** The JavaScript engine decides when to collect garbage. An independent QA run on the same machine measured `161–164 MB` (BM25) and `211–213 MB` (hybrid) with serialization included, and about `144` / `173 MB` without it, which is well below the values above. We have not found the cause of the gap. Do not read these numbers as the memory cost of the `agentmemory` indexes alone.
 
 ### Sq8: scalar (default) vs. fast-scan
@@ -57,7 +65,7 @@ All rows: median of 5 runs. NEP rows use one binary, with the p50 / p95 range ac
 1. **Zero-embedder FTS5 is already competitive with hybrid baselines**: `nep-fts5` achieves `94.9%` R@5, `98.5%` R@10, `88.7%` NDCG@10, and `89.9%` MRR with no embedding model and no LLM — beating `agentmemory-bm25` by `+6.6 pp` R@5, `+14.6 pp` NDCG@10, and `+17.4 pp` MRR, and outscoring `agentmemory-hybrid` on NDCG@10 (`+0.6 pp`) and MRR (`+1.7 pp`).
 2. **Fair apples-to-apples embedding budget (`nep-hybrid-f32-first-chunk` vs. `agentmemory-hybrid`)**: When both engines embed only the first `512` characters of each session using identical `all-MiniLM-L6-v2` vectors, NEP leads on R@5 (`96.6%` vs. `95.3%`, `+1.3 pp`), R@20 (`99.6%` vs. `99.4%`), NDCG@10 (`88.5%` vs. `88.1%`), and MRR (`89.7%` vs. `88.2%`, `+1.5 pp`), while `agentmemory-hybrid` edges ahead on R@10 (`98.5%` vs. `97.9%`).
 3. **Full-chunk hybrid (`nep-hybrid-f32` & `nep-hybrid-sq8`) lifts preference and multi-session recall**: Embedding every `<= 7.8 KB` chunk pushes overall R@5 to `97.2%`, R@10 to `98.7%`, R@20 to `99.6%` (`468 / 470`), NDCG@10 to `90.2%`, and MRR to `90.6–90.7%`. On `single-session-preference`, hybrid jumps `+16.6 pp` R@5 (`76.7% -> 93.3%`) and `+10.8 pp` MRR (`60.9% -> 71.7%`) over FTS5 alone.
-4. **Memory and process boundary**: `nepd` handles `22,419` sessions (`41,315` chunks) at `98–123 MB` median peak RSS for the server process. The `agentmemory` figures (`245–291 MB` here, as low as `144–213 MB` in an independent run) cover a whole Bun process including harness and data, so this benchmark does not support a memory ratio between the two engines. Conversely, `agentmemory` achieves `2.2–2.6 ms` p50 recall because it runs in-process inside Bun over in-memory JS indexes (no HTTP boundary, no disk SQLite WAL, no multi-tenant pool, no PII guardrails), whereas `nepd` runs as a standalone HTTP server with durable SQLite WAL + FTS5, a 16-handle LRU pool across 470 tenant databases, loopback HTTP query embedding, and built-in PII guardrails.
+4. **Memory and process boundary**: `nepd` handles `22,419` sessions (`41,315` chunks) at `98–123 MB` median peak RSS for the server process. `agentmemory` runs in-process, so its `245–291 MB` median covers the whole Bun process including the harness and data. The two numbers differ by `2.0x–3.0x`, but that is not an engine-to-engine memory ratio: the measured scopes differ, and an independent run put `agentmemory` as low as `144–213 MB` (`1.2x–2.2x`). Conversely, `agentmemory` achieves `2.2–2.6 ms` p50 recall because it runs in-process inside Bun over in-memory JS indexes (no HTTP boundary, no disk SQLite WAL, no multi-tenant pool, no PII guardrails), whereas `nepd` runs as a standalone HTTP server with durable SQLite WAL + FTS5, a 16-handle LRU pool across 470 tenant databases, loopback HTTP query embedding, and built-in PII guardrails.
 
 ---
 
@@ -176,7 +184,7 @@ Inspection of the `3` fully-rejected gold sessions:
 - **CPU**: 11th Gen Intel Core i7-1195G7 @ 2.90 GHz (8 threads, AVX2)
 - **Memory**: 23 GiB RAM
 - **Storage**: NVMe SSD (Linux `x86_64`)
-- **NEP binary**: `nepd v0.1.0` compiled with `rul v1.3.2` (`./scripts/build.sh build`, `54 / 64` static regions), built from `main` at `b950c92` (includes [#11](https://github.com/creditbird/nep/issues/11))
+- **NEP binary**: `nepd v0.1.0` compiled with `rul v1.3.2` (`./scripts/build.sh build`, `54 / 64` static regions), built from `main` at `b950c92` (includes [#11](https://github.com/creditbird/nep/issues/11)). Retrieval quality was checked again with one full run per NEP config on `ab52b93` (stricter guardrails from #18 and #20): R@5/10/20 and the rejection counts are identical, NDCG@10 and MRR are within the run-to-run variation; latency, RSS and DB size in the tables are still the `b950c92` medians
 - **Harness runtime**: Bun `1.4.0`, `@xenova/transformers@2.17.2` (`Xenova/all-MiniLM-L6-v2` quantized ONNX)
 - **Baseline**: `@agentmemory/agentmemory@0.9.16`
 
