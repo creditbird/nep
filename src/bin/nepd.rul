@@ -154,6 +154,7 @@ ffi 1 lib="libc.so.6" sym="strlen" params=i64 ret=i64 worker_safe=true
 ffi 2 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
 ffi 3 lib="libc.so.6" sym="getcwd" params=ptr_mut,i64 ret=i64 worker_safe=true
 ffi 4 lib="libc.so.6" sym="mkdir" params=ptr_nul,i64 ret=i64 worker_safe=true
+ffi 5 lib="libc.so.6" sym="sighold" params=i64 ret=i64 worker_safe=true
 
 data seg 0 {
   ARG_SERVE = "serve"
@@ -263,7 +264,7 @@ data seg 0 {
 # Region declarations (local 0 + imported 1..47)
 proof auto rule=region_decl target=0 lo=0 hi=CLI_ARG_CAP witness=u8:plain
 proof auto rule=region_decl target=1 lo=0 hi=512 witness=i64:plain
-proof auto rule=region_decl target=2 lo=0 hi=64 witness=u8:plain
+proof auto rule=region_decl target=2 lo=0 hi=256 witness=u8:plain
 proof auto rule=region_decl target=3 lo=0 hi=33554432 witness=u8:plain
 proof auto rule=region_decl target=4 lo=0 hi=520 witness=i64:plain
 proof auto rule=region_decl target=5 lo=0 hi=1048576 witness=u8:plain
@@ -2901,6 +2902,13 @@ If $f32_dbfail
   SysExit 1
 End
 
+# Block SIGTERM and SIGINT before any worker thread exists (they inherit the mask); the server loops poll
+# for them and stop within one overall time limit (NEP #64)
+$f32_term = ConstI64 15
+_ = FfiCall i64x1 a=5 b=$f32_term c=none d=none
+$f32_int = ConstI64 2
+_ = FfiCall i64x1 a=5 b=$f32_int c=none d=none
+
 # Start dedicated single SQLite writer worker (with single-db or multi-tenant LRU pool)
 Call writer_worker::init()
 %i = 0
@@ -2961,7 +2969,12 @@ Call debounce::shutdown()
 Call writer_worker::shutdown()
 SysClose %deb_evfd
 SysClose %writer_evfd
-Call tenant_pool::close_all()
+# rc 1: the time limit cut work off and a worker may still hold a database; SQLite recovers the WAL on open
+$f32_cut = CmpEq %rc 1
+$f32_clean = MaskNot $f32_cut
+If $f32_clean
+  Call tenant_pool::close_all()
+End
 $f32_sbad = CmpLt %rc 0
 If $f32_sbad
   Call 19(2, ERR_BIND.off, ERR_BIND.len)

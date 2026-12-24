@@ -18,7 +18,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nep-mcp-embed.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 NEPD_BIN="${NEPD_BIN}" TMP_DIR="${TMP_DIR}" python3 -I - <<'PY'
-import contextlib, http.client, http.server, json, os, socket, sqlite3, subprocess, threading, time
+import contextlib, http.client, http.server, json, os, re, signal, socket, sqlite3, subprocess, threading, time
 
 BIN = os.environ["NEPD_BIN"]
 TMP = os.environ["TMP_DIR"]
@@ -334,6 +334,83 @@ assert len(ids) == 20, ids
 missing = [r[0] for r in rows(db, ids) if r[2] is None]
 assert not missing, f"stdio EOF: no embedding for {missing}"
 print("    PASS: stdio nepd mcp finishes queued embeddings before exit")
+
+# NEP #64: stopping has one overall time limit and says how many embeddings were dropped.
+EXIT_LIMIT = 8  # the documented budget is 5 s, plus room for a loaded host
+STOP_SAVES = 40
+
+
+def unfinished(log):
+    found = re.findall(r"exiting with unfinished embeds=(\d+)", log)
+    assert len(found) == 1, ("expected one unfinished-embeds line", log[-2000:])
+    return int(found[0])
+
+
+def check_stopped(label, proc, t0, db, log_path):
+    try:
+        proc.wait(timeout=60)
+    finally:
+        proc.kill()
+    took = time.time() - t0
+    assert proc.returncode == 0, (label, "exit status", proc.returncode)
+    assert took < EXIT_LIMIT, (label, f"took {took:.1f}s to stop")
+    log = open(log_path).read()
+    with contextlib.closing(sqlite3.connect(db, timeout=5)) as con:
+        total, embedded = con.execute("SELECT COUNT(*), COUNT(embedding) FROM memories").fetchone()
+    assert total == STOP_SAVES, (label, total)
+    left = unfinished(log)
+    assert left > 0 and left + log.count("embed failed") + embedded == STOP_SAVES, (label, left, embedded, log[-2000:])
+
+
+def stop_args(i):
+    return {"entity_id": "stop", "content": f"Queued note number {i}"}
+
+
+emb_mode[0] = "hang"
+for sig in (signal.SIGTERM, signal.SIGINT):
+    label = f"serve {sig.name}"
+    port = free_port()
+    db = os.path.join(TMP, label + ".db")
+    log = os.path.join(TMP, label + ".log")
+    with open(log, "wb") as out:
+        proc = subprocess.Popen([BIN, "serve", "--db", db, "--listen", f"127.0.0.1:{port}"] + EMBED_ARGS,
+                                stdout=out, stderr=subprocess.STDOUT, env=ENV)
+    deadline = time.time() + 5
+    while True:
+        try:
+            if http_req(port, "GET", "/health")[0] == 200:
+                break
+        except OSError:
+            pass
+        assert proc.poll() is None and time.time() < deadline
+        time.sleep(0.02)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    for i in range(STOP_SAVES):
+        mcp_save(port, stop_args(i), conn=conn)
+    t0 = time.time()
+    proc.send_signal(sig)  # the keep-alive connection stays open
+    check_stopped(label, proc, t0, db, log)
+    conn.close()
+print("    PASS: stopping nepd serve with a hanging embedder is bounded and reports the dropped count")
+
+for how in ("eof", "SIGTERM"):
+    label = f"mcp {how}"
+    db = os.path.join(TMP, label + ".db")
+    log = os.path.join(TMP, label + ".log")
+    with open(log, "wb") as err:
+        proc = subprocess.Popen([BIN, "mcp", "--db", db] + EMBED_ARGS, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=err, env=ENV)
+    for i in range(STOP_SAVES):
+        proc.stdin.write((rpc(stop_args(i)) + "\n").encode())
+        proc.stdin.flush()
+        tool_result(proc.stdout.readline())
+    t0 = time.time()
+    if how == "eof":
+        proc.stdin.close()
+    else:
+        proc.send_signal(signal.SIGTERM)  # stdin stays open, the server is idle
+    check_stopped(label, proc, t0, db, log)
+print("    PASS: stopping nepd mcp with a hanging embedder is bounded and reports the dropped count")
 
 # No embedder configured: unchanged.
 with daemon("off", []) as (port, db):

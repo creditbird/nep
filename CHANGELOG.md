@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- Saves made faster than the embedder keeps up are no longer left without an embedding: pending embeddings now wait in an in-memory queue (up to 16384; anything beyond is logged), `nepd mcp` finishes them before exiting, and failed embeddings are logged. The queue is not persisted: stopping `nepd serve` still drops embeddings that are waiting, and those memories stay searchable by text only (#50, #64).
+- Saves made faster than the embedder keeps up are no longer left without an embedding: pending embeddings now wait in an in-memory queue (up to 16384; anything beyond is logged), `nepd mcp` finishes them before exiting, and failed embeddings are logged. The queue is not persisted; see the shutdown entry below (#50).
+- Stopping has one overall time limit of 5 seconds and reports what it gave up on. On `SIGTERM` or `SIGINT`, `nepd serve` now stops accepting connections, finishes the requests in progress and the queued embeddings, and exits; `nepd mcp` does the same on either signal or when its input ends. Embeddings still unfinished at the limit are dropped and counted on stderr as `nepd: exiting with unfinished embeds=N`; those memories stay searchable by text only. As a last resort `SIGALRM` ends a process that is still running 7 seconds after it began to stop. Sessions waiting for LLM extraction are still discarded on stop (#64).
 - Content-only saves no longer slow down as an entity grows: the duplicate lookup uses a partial index on the text of active facts, created on the next open of an existing database. Databases with many such facts grow by about 23-28% (#35).
 
 ## [0.2.2] - 2026-12-24
