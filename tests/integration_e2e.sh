@@ -857,6 +857,39 @@ for path in ("/v1/ingest", "/v1/feedback", "/v1/invalidate"):
     assert st == 405, (path, st)
 print("    PASS: Cross-tenant SUPERSEDE rollback (404), PII/Secret guardrails (422), write validation (400/405)")
 
+# 14b. Issue #19: bearer shapes and Stripe live keys over HTTP; placeholders are accepted
+bearer = "Bearer " + "abc123DEF456ghi"
+stripe = "sk_" + "live_" + "4eC39HqLyjWZpTdp"
+shapes = [
+    ("stripe sk_live", "key " + stripe),
+    ("stripe rk_live", "key rk_" + stripe[3:]),
+    ("header setter", 'headers.set("Authorization", "' + bearer + '")'),
+    ("backtick", "use `" + bearer + "` here"),
+    ("folded header", "Authorization:\r\n " + bearer),
+]
+for label, text in shapes:
+    for payload in (
+        {"entity_id": "cust_pii19", "raw_content": text},
+        {"entity_id": "cust_pii19", "facts": [{"action": "ADD", "fact_text": text}]},
+    ):
+        st, raw = req("POST", "/v1/ingest", json.dumps(payload))
+        assert st == 422 and b"pii_rejected" in raw, (label, st, raw)
+placeholders = [
+    "Authorization: Bearer YOUR_TOKEN",
+    'headers.set("Authorization", "Bearer YOUR_TOKEN")',
+    "Authorization: Bearer <token>",
+    "Authorization: Bearer xxxxxxxxxxxx",
+]
+for i, text in enumerate(placeholders):
+    st, raw = req("POST", "/v1/ingest", json.dumps({"entity_id": "cust_ph19", "facts": [{"action": "ADD", "fact_text": f"doc {i}: {text}"}]}))
+    assert st == 202, (text, st, raw)
+con_chk = sqlite3.connect(db_path)
+for table in ("memories", "episodes"):
+    assert con_chk.execute(f"SELECT COUNT(*) FROM {table} WHERE entity_id='cust_pii19'").fetchone()[0] == 0, table
+assert con_chk.execute("SELECT COUNT(*) FROM memories WHERE entity_id='cust_ph19'").fetchone()[0] == len(placeholders)
+con_chk.close()
+print("    PASS: #19 bearer shapes + Stripe live keys -> 422 pii_rejected, nothing stored; placeholders accepted")
+
 # 15. POST /v1/feedback — EMA formula verification (explicit alpha=0.30, implicit alpha=0.15, isolation & rollback)
 st, raw = req("POST", "/v1/feedback", json.dumps({
     "entity_id": "cust_w2_bt",
