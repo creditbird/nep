@@ -138,6 +138,9 @@ jobs:
       - name: End-to-end integration tests
         run: ./scripts/build.sh e2e
 
+      - name: Portable smoke test (same script as the macOS job)
+        run: ./tests/smoke_portable.sh
+
       - name: Cross-compile nepd (4 targets, format check)
         run: ./scripts/build.sh cross
 
@@ -155,3 +158,54 @@ jobs:
             build/nep_core.h
           if-no-files-found: error
           retention-days: 7
+
+  macos-smoke:
+    name: macOS arm64 build & smoke test
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      RUL_VERSION: v1.3.1
+      RUL_EXT_SHA: 0d9854a9905a2adef6cd276ca364d8ed4687018a
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install prebuilt Rul toolchain and stdlib (${{ env.RUL_VERSION }})
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          base_url="https://github.com/rul-lang/rul/releases/download/${RUL_VERSION}"
+          curl -fsSL "${base_url}/rul-macos-aarch64.tar.gz" -o "${tmp_dir}/rul-macos-aarch64.tar.gz"
+          curl -fsSL "${base_url}/rul-macos-aarch64.tar.gz.sha256" -o "${tmp_dir}/rul-macos-aarch64.tar.gz.sha256"
+          (cd "$tmp_dir" && shasum -a 256 -c rul-macos-aarch64.tar.gz.sha256)
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "${tmp_dir}/rul-macos-aarch64.tar.gz" -C "$tmp_dir" rul
+          install -m 0755 "${tmp_dir}/rul" "$HOME/.local/bin/rul"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/rul" --version
+
+          git clone --depth 1 --branch "${RUL_VERSION}" --filter=blob:none --sparse \
+            https://github.com/rul-lang/rul.git "${RUNNER_TEMP}/rul-stdlib"
+          git -C "${RUNNER_TEMP}/rul-stdlib" sparse-checkout set stdlib
+          echo "RUL_STDLIB=${RUNNER_TEMP}/rul-stdlib/stdlib" >> "$GITHUB_ENV"
+
+          ext_repo="${RUNNER_TEMP}/rul-ext"
+          git init "$ext_repo"
+          git -C "$ext_repo" remote add origin https://github.com/rul-lang/rul-ext.git
+          git -C "$ext_repo" sparse-checkout init --cone
+          git -C "$ext_repo" sparse-checkout set time_iso
+          git -C "$ext_repo" fetch --depth 1 origin "${RUL_EXT_SHA}"
+          git -C "$ext_repo" checkout --detach FETCH_HEAD
+          echo "RUL_EXT=${ext_repo}" >> "$GITHUB_ENV"
+
+      - name: Ensure OpenSSL 3 (linked through @rpath)
+        run: |
+          set -euo pipefail
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          ls "$(brew --prefix openssl@3)/lib" | grep -E 'lib(ssl|crypto)\.3\.dylib'
+
+      - name: Link (macOS variant), region-budget check & AOT build
+        run: ./scripts/build.sh build
+
+      - name: Smoke test (--version, save/recall, sync-canonical, serve)
+        run: ./tests/smoke_portable.sh

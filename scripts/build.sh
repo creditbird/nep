@@ -163,7 +163,9 @@ cmd_test_core() {
   echo "==> Core differential tests passed (${test_rc} assertions, Tier 0 == Native AOT bit-exact)."
 }
 
-cmd_build() {
+# link_nepd <source-dir> <output.rl>: link nepd and enforce the static region budget.
+link_nepd() {
+  local src="$1" out="$2"
   require_rul
   resolve_stdlib
   resolve_rul_ext
@@ -185,28 +187,28 @@ cmd_build() {
     fi
   done
 
-  echo "==> Linking build/nepd.rl (RUL_STDLIB=${RUL_STDLIB}, RUL_EXT=${RUL_EXT})..."
+  echo "==> Linking ${out} from ${src} (RUL_STDLIB=${RUL_STDLIB}, RUL_EXT=${RUL_EXT})..."
   local link_json
   if ! link_json="$("$RUL_BIN" link --json --optimize \
     "${stdlib_files[@]}" \
     "$RUL_EXT/time_iso/time_iso.rul" \
-    "${CORE_MODULES[@]}" \
-    src/core/bitemporal.rul \
-    src/core/sqlite_repo.rul \
-    src/core/canonical.rul \
-    src/server/http_wire.rul \
-    src/server/tenant_pool.rul \
-    src/server/writer_worker.rul \
-    src/server/extractor.rul \
-    src/server/debounce.rul \
-    src/server/mcp_proto.rul \
-    src/server/http_mcp_loop.rul \
-    src/bin/hook.rul \
-    src/bin/cli_ops.rul \
-    src/bin/cli_io.rul \
-    src/bin/cli_import.rul \
-    src/bin/nepd.rul \
-    -o build/nepd.rl 2>&1)"; then
+    "${CORE_MODULES[@]/#src/$src}" \
+    "$src"/core/bitemporal.rul \
+    "$src"/core/sqlite_repo.rul \
+    "$src"/core/canonical.rul \
+    "$src"/server/http_wire.rul \
+    "$src"/server/tenant_pool.rul \
+    "$src"/server/writer_worker.rul \
+    "$src"/server/extractor.rul \
+    "$src"/server/debounce.rul \
+    "$src"/server/mcp_proto.rul \
+    "$src"/server/http_mcp_loop.rul \
+    "$src"/bin/hook.rul \
+    "$src"/bin/cli_ops.rul \
+    "$src"/bin/cli_io.rul \
+    "$src"/bin/cli_import.rul \
+    "$src"/bin/nepd.rul \
+    -o "$out" 2>&1)"; then
     printf '%s\n' "$link_json" >&2
     exit 1
   fi
@@ -219,7 +221,7 @@ cmd_build() {
     exit 1
   fi
 
-  echo "==> Linked build/nepd.rl | Regions: ${region_count} / ${MAX_REGIONS} (budget: <= ${REGION_BUDGET})"
+  echo "==> Linked ${out} | Regions: ${region_count} / ${MAX_REGIONS} (budget: <= ${REGION_BUDGET})"
   if (( region_count > MAX_REGIONS )); then
     echo "error: static region limit exceeded (${region_count} > ${MAX_REGIONS})." >&2
     exit 1
@@ -227,6 +229,21 @@ cmd_build() {
   if (( region_count > REGION_BUDGET )); then
     echo "error: wave region budget exceeded (${region_count} > ${REGION_BUDGET}; hard limit ${MAX_REGIONS})." >&2
     exit 1
+  fi
+
+}
+
+# Writes build/darwin-src and links the macOS variant of nepd from it.
+link_nepd_darwin() {
+  ./scripts/darwin_overlay.sh build/darwin-src
+  link_nepd build/darwin-src "$1"
+}
+
+cmd_build() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    link_nepd_darwin build/nepd.rl
+  else
+    link_nepd src build/nepd.rl
   fi
 
   echo "==> Compiling native binary build/nepd..."
@@ -249,7 +266,7 @@ cmd_cross() {
     exit 1
   fi
 
-  local entry target pattern out desc
+  local entry target pattern out desc rl
   for entry in "${CROSS_TARGETS[@]}"; do
     target="${entry%%:*}"
     pattern="${entry#*:}"
@@ -259,7 +276,12 @@ cmd_cross() {
     fi
     echo "==> Cross-compiling ${out} (--target ${target})..."
     rm -f "$out"
-    "$RUL_BIN" build --optimize --target "$target" -o "$out" build/nepd.rl
+    rl="build/nepd.rl"
+    if [[ "$target" == *macos* ]]; then
+      rl="build/nepd-${target}.rl"
+      link_nepd_darwin "$rl"
+    fi
+    "$RUL_BIN" build --optimize --target "$target" -o "$out" "$rl"
     if [[ ! -s "$out" ]]; then
       echo "error: ${out} was not produced." >&2
       exit 1
