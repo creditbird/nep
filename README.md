@@ -229,7 +229,7 @@ Exports 9 functions returning `rul_abi_result_t` (fail-closed boundary codes `-1
 
 ## Benchmarks
 
-Measured with the `nepd 0.2.1` `x86_64` binary built by CI (Rul `1.3.1`, `570.2 kB` = 570,224 bytes, `54 / 64` static Rul regions) on an Intel Core i7-1195G7 @ 2.90 GHz (8 threads, 23 GiB RAM, Linux 7.3.8). The machine was not idle (1-minute load average `7`–`11`). Each value is the median of 5 complete runs of the E2E suite (per run: 100 context, 50 recall and 50 ingest requests, 120 runs of each hook). Median server `VmRSS` after the HTTP tests was `49,240 kB` (about `48 MiB`).
+Measured with the `nepd 0.2.1` `x86_64` binary built by CI (Rul `1.3.1`, `570.2 kB` = 570,224 bytes, `54 / 64` static Rul regions) on an Intel Core i7-1195G7 @ 2.90 GHz (8 threads, 23 GiB RAM, Linux 7.3.8). The machine was not idle (1-minute load average `7`–`11`). Each value is the median of 5 complete runs of the E2E suite (per run: 100 context, 50 recall and 50 ingest requests, 120 runs of each hook), except the `on-stop` row, which comes from a separate 120-run script. Median server `VmRSS` after the HTTP tests was `49,240 kB` (about `48 MiB`); a second set of 3 runs gave `54,028`–`55,348 kB`.
 
 | Workload | p50 | p95 | Notes |
 | :--- | ---: | ---: | :--- |
