@@ -5031,6 +5031,56 @@ for i, txt in enumerate((
 )):
     toml_case(200 + i, txt, False)
 print("    PASS: #22 hand-written hooks upgraded/reported unchanged, trailing shell syntax preserved, unrelated \\u TOML keys allowed")
+
+# --- #52: a quoted nepd path is the same hook as an unquoted one (no duplicate, repeated runs change nothing) ---
+spaced = os.path.join(reg_dir, "n52 bin dir")
+os.makedirs(spaced, exist_ok=True)
+spaced_nepd = os.path.join(spaced, "nepd")
+if not os.path.exists(spaced_nepd):
+    os.symlink(os.path.abspath(nepd), spaced_nepd)
+new_tail = f"hook on-stop --format claude --db '{n22_db}'"
+for name, prefix in (
+    ("plain", "/usr/local/bin/nepd"),
+    ("dq_abs", '"/usr/local/bin/nepd"'),
+    ("sq_abs", "'/usr/local/bin/nepd'"),
+    ("dq_bare", '"nepd"'),
+    ("dq_spaces", f'"{spaced_nepd}"'),
+    ("sq_spaces", f"'{spaced_nepd}'"),
+    ("dq_var", '"$HOME/.local/bin/nepd"'),
+):
+    home = os.path.join(reg_dir, "n52_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": prefix + " hook on-stop"}]}]}}, f)
+    snapshots = []
+    for _ in (1, 2, 3):
+        r = run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+        assert json.loads(r.stdout)["targets"][0]["hooks"]["Stop"] == "written" and r.stderr == "", (name, r.stdout, r.stderr)
+        assert settings_cmds(home)["Stop"] == [prefix + " " + new_tail], (name, settings_cmds(home))
+        snapshots.append(open(sp, "rb").read())
+    assert snapshots[0] == snapshots[1] == snapshots[2], name
+    if "spaces" in name:
+        hr = subprocess.run(["sh", "-c", prefix + " " + new_tail], input="{}", capture_output=True, text=True,
+                            timeout=20, env=dict(os.environ, HOME=home))
+        assert hr.returncode == 0, (name, hr.returncode, hr.stderr)
+
+# #52: quoted forms NEP cannot safely rewrite stay untouched and are not duplicated
+for name, orig in (
+    ("chained", 'echo mine && "/usr/local/bin/nepd" hook on-stop'),
+    ("other_binary", '"my nepd" hook on-stop'),
+    ("unbalanced", "/usr/local/bin/nepd' hook on-stop"),
+    ("mixed_quotes", "\'/usr/local/bin/nepd\" hook on-stop"),
+):
+    home = os.path.join(reg_dir, "n52_unch_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": orig}]}]}}, f)
+    r = run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+    assert json.loads(r.stdout)["targets"][0]["hooks"]["Stop"] == "unchanged", (name, r.stdout)
+    assert settings_cmds(home)["Stop"] == [orig], (name, settings_cmds(home))
+print("    PASS: #52 quoted and unquoted nepd paths are the same hook")
 PYEOF
 
 echo "==> [NEP#28] Cross-entity recall (entity_id \"*\"): HTTP, MCP, CLI, hybrid, tenant isolation, recall-only guard"
