@@ -4793,6 +4793,120 @@ for i, t in enumerate(toml_ok):
 for i, t in enumerate(toml_refuse):
     toml_case(100 + i, t, False)
 print("    PASS: #15 TOML spellings deduped or refused without writing")
+
+# --- #22: hand-written hooks, trailing shell syntax (--db /o.db; echo hi), unrelated \u-escaped TOML keys ---
+n22_db = os.path.join(reg_dir, "nep22.db")
+n22_log = os.path.join(reg_dir, "nep22_hook.log")
+
+# 22-1a: hand-written hooks upgraded in place while preserving binary path, redirections, chaining & user config
+n22_upgrade = (
+    ("abs_path", "/usr/local/bin/nepd hook on-stop",
+     f"/usr/local/bin/nepd hook on-stop --format claude --db '{n22_db}'"),
+    ("double_space_inner", "nepd  hook  on-stop",
+     f"nepd hook on-stop --format claude --db '{n22_db}'"),
+    ("double_space_args", "nepd hook on-stop  --db /o.db  --server http://127.0.0.1:9",
+     f"nepd hook on-stop --format claude --db '{n22_db}' --server http://127.0.0.1:9"),
+    ("redir_2append", f"nepd hook on-stop 2>>'{n22_log}'",
+     f"nepd hook on-stop --format claude --db '{n22_db}' 2>>'{n22_log}'"),
+    ("trailing_and", "nepd hook on-stop && echo done",
+     f"nepd hook on-stop --format claude --db '{n22_db}' && echo done"),
+)
+for name, orig, want in n22_upgrade:
+    home = os.path.join(reg_dir, "n22_up_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"theme": "dark", "hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command": "echo keep-user"}]},
+            {"hooks": [{"type": "command", "command": orig}]},
+        ]}}, f)
+    for _ in (1, 2):
+        r = run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+        rep = json.loads(r.stdout)
+        assert rep["targets"][0]["hooks"] == {"SessionStart": "written", "UserPromptSubmit": "written", "Stop": "written"}, (name, rep)
+        assert r.stderr == "", (name, r.stderr)
+        cfg = json.load(open(sp, encoding="utf-8"))
+        assert cfg["theme"] == "dark" and settings_cmds(home)["Stop"] == ["echo keep-user", want], (name, cfg)
+    if not orig.startswith("/usr/local/bin/"):
+        hr = subprocess.run(["sh", "-c", want], input="{}", capture_output=True, text=True, timeout=20,
+                            env=dict(os.environ, HOME=home, PATH=q_path))
+        assert hr.returncode == 0, (name, want, hr.returncode, hr.stderr)
+
+# 22-1b: custom wrapped hooks that cannot be safely rewritten are left untouched AND reported as "unchanged"
+for name, orig in (
+    ("leading_and", "echo mine && nepd hook on-stop"),
+    ("env_prefix", "NEP_ENTITY=custom nepd hook on-stop"),
+    ("sh_c_single", "sh -c 'nepd hook on-stop'"),
+    ("sh_c_double", 'sh -c "/usr/local/bin/nepd hook on-stop"'),
+):
+    home = os.path.join(reg_dir, "n22_unch_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"keep": "yes", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": orig}]}]}}, f)
+    r_dry = run_cli("connect", "claude-code", "--dry-run", "--db", n22_db, env={"HOME": home})
+    assert json.loads(r_dry.stdout)["targets"][0]["hooks"]["Stop"] == "unchanged" and "unchanged" in r_dry.stderr, (name, r_dry.stdout, r_dry.stderr)
+    r_wr = run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+    assert json.loads(r_wr.stdout)["targets"][0]["hooks"] == {"SessionStart": "written", "UserPromptSubmit": "written", "Stop": "unchanged"}, (name, r_wr.stdout)
+    assert "unchanged" in r_wr.stderr, (name, r_wr.stderr)
+    cfg = json.load(open(sp, encoding="utf-8"))
+    assert cfg["keep"] == "yes" and settings_cmds(home)["Stop"] == [orig], (name, cfg)
+
+# 22-2: existing hook with --db /o.db; echo hi (and && / redirection / comment) keeps valid shell syntax and exits 0
+for name, orig, want, expect_out in (
+    ("semi_echo", "nepd hook on-stop --db /o.db; echo hi",
+     f"nepd hook on-stop --format claude --db '{n22_db}'; echo hi", "hi"),
+    ("semi_second_flags", "nepd hook on-stop --db /o.db; echo --db keep --format raw",
+     f"nepd hook on-stop --format claude --db '{n22_db}'; echo --db keep --format raw", "--db keep --format raw"),
+    ("and_nospace", "nepd hook on-stop --db /o.db&& echo hi",
+     f"nepd hook on-stop --format claude --db '{n22_db}'&& echo hi", "hi"),
+    ("comment_flags", "nepd hook on-stop --db /o.db # --db keep",
+     f"nepd hook on-stop --format claude --db '{n22_db}' # --db keep", "{}"),
+):
+    home = os.path.join(reg_dir, "n22_sh_" + name)
+    os.makedirs(os.path.join(home, ".claude"))
+    sp = os.path.join(home, ".claude", "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"keep": True, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": orig}]}]}}, f)
+    for _ in (1, 2):
+        run_cli("connect", "claude-code", "--db", n22_db, env={"HOME": home})
+        cfg = json.load(open(sp, encoding="utf-8"))
+        assert cfg["keep"] is True and settings_cmds(home)["Stop"] == [want], (name, cfg)
+    hr = subprocess.run(["sh", "-c", want], input="{}", capture_output=True, text=True, timeout=20,
+                        env=dict(os.environ, HOME=home, PATH=q_path))
+    assert hr.returncode == 0 and expect_out in hr.stdout, (name, want, hr.returncode, hr.stdout, hr.stderr)
+
+# 22-3: \u-escaped keys in unrelated TOML tables/headers are preserved; escaped mcp_servers.nep conflicts stay refused
+n22_toml_ok = (
+    '[other]\n"\\u0041" = 1\n',
+    '[other]\n"\\u006eep" = 1\n"mcp_servers"."\\u006eep" = 2\n',
+    '[projects."\\u0041"]\nx = 1\n',
+    '"\\u0041" = 1\n[other]\n"\\u00e9" = "ok"\n',
+    '[mcp_servers]\n"\\u0041" = { command = "a" }\n',
+    '[mcp_servers."\\u0041"]\ncommand = "a"\n',
+)
+for i, txt in enumerate(n22_toml_ok):
+    home = os.path.join(reg_dir, "n22_toml_ok_%d" % i)
+    os.makedirs(os.path.join(home, ".codex"))
+    p = os.path.join(home, ".codex", "config.toml")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(txt)
+    r = run_cli("connect", "codex", "--db", n22_db, env={"HOME": home})
+    out = open(p, encoding="utf-8").read()
+    before_d, after_d = tomllib.loads(txt), tomllib.loads(out)
+    assert after_d["mcp_servers"]["nep"]["command"] == "nepd" and n22_db in after_d["mcp_servers"]["nep"]["args"], (txt, out)
+    for k, v in before_d.items():
+        if k == "mcp_servers":
+            for sk, sv in v.items():
+                assert after_d["mcp_servers"][sk] == sv, (txt, out)
+        else:
+            assert after_d[k] == v, (txt, out)
+for i, txt in enumerate((
+    '[mcp_servers]\n"\\u006eep" = { command = "z" }\n',
+    '["\\u006dcp_servers"]\nnep = { command = "z" }\n',
+)):
+    toml_case(200 + i, txt, False)
+print("    PASS: #22 hand-written hooks upgraded/reported unchanged, trailing shell syntax preserved, unrelated \\u TOML keys allowed")
 PYEOF
 
 echo "==> [NEP#28] Cross-entity recall (entity_id \"*\"): HTTP, MCP, CLI, hybrid, tenant isolation, recall-only guard"
