@@ -120,7 +120,7 @@ data seg 0 {
   S_CONN_KA = "\r\nConnection: keep-alive\r\n\r\n"
   S_CONN_CL = "\r\nConnection: close\r\n\r\n"
   S_CRLF2 = "\r\n\r\n"
-  S_HEALTH_BODY = "{\"status\":\"ok\",\"engine\":\"nep\",\"version\":\"0.1.0\"}"
+  S_HEALTH_BODY = "{\"status\":\"ok\",\"engine\":\"nep\",\"version\":\"0.2.0\"}"
   S_ERR_PRE = "{\"error\":\""
   S_ERR_MID = "\",\"status\":"
   S_ERR_END = "}"

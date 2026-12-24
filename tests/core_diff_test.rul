@@ -511,7 +511,7 @@ data seg 0 {
   MT_H_406 = "POST /mcp HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nAccept: text/html\r\n\r\n"
   MT_H_CI = "POST /mcp HTTP/1.1\r\nHost: t\r\ncontent-TYPE: Application/JSON; charset=utf-8\r\n\r\n"
   MT_B1 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
-  MT_E1_0 = "\"id\":7,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"nep\",\"version\":\"0.1.0\"}}}"
+  MT_E1_0 = "\"id\":7,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"nep\",\"version\":\"0.2.0\"}}}"
   MT_E1_1 = "HTTP/1.1 200 OK"
   MT_B2 = "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}"
   MT_E2_0 = "\"id\":\"abc\",\"result\":{\"protocolVersion\":\"2025-06-18\""

@@ -152,7 +152,6 @@ jobs:
             build/nepd-x86_64
             build/nepd-aarch64
             build/nepd-aarch64-macos
-            build/nepd-x86_64-windows.exe
             build/libnep_core.so
             build/nep_core.h
           if-no-files-found: error

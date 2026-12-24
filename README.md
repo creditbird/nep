@@ -61,7 +61,7 @@ Grab the latest release from [GitHub Releases](https://github.com/creditbird/nep
 | Linux `x86_64` | `nepd-x86_64` | Full CI + E2E verified |
 | Linux `aarch64` | `nepd-aarch64` | Cross-compiled ELF64 |
 | macOS Apple Silicon | `nepd-aarch64-macos` | Cross-compiled Mach-O 64 |
-| Windows `x86_64` | `nepd-x86_64-windows.exe` | Cross-compiled PE32+ |
+| Windows `x86_64` | — | Not supported yet ([#21](https://github.com/creditbird/nep/issues/21)) |
 | C-ABI Library (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 83/83 C-ABI checks |
 
 Requires `libsqlite3` and `libssl`/`libcrypto` (OpenSSL 3) on the host.
