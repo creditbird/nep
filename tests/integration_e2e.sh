@@ -857,7 +857,7 @@ for path in ("/v1/ingest", "/v1/feedback", "/v1/invalidate"):
     assert st == 405, (path, st)
 print("    PASS: Cross-tenant SUPERSEDE rollback (404), PII/Secret guardrails (422), write validation (400/405)")
 
-# 14b. Issue #19: bearer shapes and Stripe live keys over HTTP; placeholders are accepted
+# 14b. Issue #19 & #23: bearer shapes, f-strings, YAML scalars, concat, NBSP, quoted tokens, Stripe live keys; placeholders & tech notes accepted
 bearer = "Bearer " + "abc123DEF456ghi"
 stripe = "sk_" + "live_" + "4eC39HqLyjWZpTdp"
 shapes = [
@@ -866,6 +866,13 @@ shapes = [
     ("header setter", 'headers.set("Authorization", "' + bearer + '")'),
     ("backtick", "use `" + bearer + "` here"),
     ("folded header", "Authorization:\r\n " + bearer),
+    ("py f-string", 'headers = {"Authorization": f"' + bearer + '"}'),
+    ("yaml block", "Authorization: |-\n  " + bearer),
+    ("str concat", 'headers.set("Authorization", "Bearer " + "abc123DEF456ghi")'),
+    ("nbsp sep", "Authorization:\u00a0Bearer\u00a0abc123DEF456ghi"),
+    ("quoted tok", 'Authorization: Bearer "abc123DEF456ghi"'),
+    ("your- mixed", "Authorization: Bearer your-AbCdEfGhIjKlMn"),
+    ("caps base64", "Authorization: Bearer ABCDEFGH_IJKLMNOP+QRST=="),
 ]
 for label, text in shapes:
     for payload in (
@@ -879,6 +886,11 @@ placeholders = [
     'headers.set("Authorization", "Bearer YOUR_TOKEN")',
     "Authorization: Bearer <token>",
     "Authorization: Bearer xxxxxxxxxxxx",
+    "check bearer `config.yaml.v2`",
+    'headers = {"Authorization": f"Bearer {token}"}',
+    "Authorization: |\n  Bearer YOUR_TOKEN",
+    "Authorization: Bearer your-bearer-token",
+    "Authorization: Bearer API_ACCESS_TOKEN",
 ]
 for i, text in enumerate(placeholders):
     st, raw = req("POST", "/v1/ingest", json.dumps({"entity_id": "cust_ph19", "facts": [{"action": "ADD", "fact_text": f"doc {i}: {text}"}]}))
@@ -888,7 +900,7 @@ for table in ("memories", "episodes"):
     assert con_chk.execute(f"SELECT COUNT(*) FROM {table} WHERE entity_id='cust_pii19'").fetchone()[0] == 0, table
 assert con_chk.execute("SELECT COUNT(*) FROM memories WHERE entity_id='cust_ph19'").fetchone()[0] == len(placeholders)
 con_chk.close()
-print("    PASS: #19 bearer shapes + Stripe live keys -> 422 pii_rejected, nothing stored; placeholders accepted")
+print("    PASS: #19/#23 bearer shapes + Stripe live keys -> 422 pii_rejected, nothing stored; placeholders & tech notes accepted")
 
 # 15. POST /v1/feedback — EMA formula verification (explicit alpha=0.30, implicit alpha=0.15, isolation & rollback)
 st, raw = req("POST", "/v1/feedback", json.dumps({
