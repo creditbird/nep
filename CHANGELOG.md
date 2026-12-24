@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - With an embedder configured, memories saved through MCP `memory_save` (`POST /mcp` and `nepd mcp`) are now embedded, like those saved through `/v1/ingest` (#37).
+- The PII guard no longer misses a single-case hex token after a bare backticked `bearer` when sentence dots follow it inside the backticks (#49).
 
 ## [0.2.1] - 2026-12-24
 
