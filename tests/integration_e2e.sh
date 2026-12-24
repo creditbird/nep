@@ -1445,24 +1445,25 @@ env = dict(os.environ)
 env["NEP_LLM_API_KEY"] = "test-openai-secret-key-001"
 env["NEP_EMBED_API_KEY"] = ""
 
+w3_args = [
+    nepd_bin, "serve",
+    "--data-dir", data_dir,
+    "--tenant-pool-size", "4",
+    "--listen", f"127.0.0.1:{nepd_port}",
+    "--debounce-ms", "300",
+    "--debounce-max-msgs", "6",
+    "--llm-provider", "openai",
+    "--llm-url", f"http://127.0.0.1:{llm_port}/v1/chat/completions",
+    "--llm-model", "gpt-4o-mini",
+    "--embed-provider", "ollama",
+    "--embed-url", f"http://127.0.0.1:{emb_port}/api/embed",
+    "--embed-model", "nomic-embed-text",
+    "--embed-codec", "f32",
+    "--connect-timeout-ms", "2000",
+    "--http-timeout-ms", "5000",
+]
 w3_proc = subprocess.Popen(
-    [
-        nepd_bin, "serve",
-        "--data-dir", data_dir,
-        "--tenant-pool-size", "4",
-        "--listen", f"127.0.0.1:{nepd_port}",
-        "--debounce-ms", "300",
-        "--debounce-max-msgs", "6",
-        "--llm-provider", "openai",
-        "--llm-url", f"http://127.0.0.1:{llm_port}/v1/chat/completions",
-        "--llm-model", "gpt-4o-mini",
-        "--embed-provider", "ollama",
-        "--embed-url", f"http://127.0.0.1:{emb_port}/api/embed",
-        "--embed-model", "nomic-embed-text",
-        "--embed-codec", "f32",
-        "--connect-timeout-ms", "2000",
-        "--http-timeout-ms", "5000",
-    ],
+    w3_args,
     stdout=open(w3_log, "wb"),
     stderr=subprocess.STDOUT,
     env=env,
@@ -1472,41 +1473,64 @@ try:
     wait_health(nepd_port, w3_proc, w3_log)
 
     # 1. Debounce 6-message threshold + POST /v1/ingest < 2ms latency
-    ing_lat = []
-    for k in range(5):
+    # Own daemon with a 60 s silence window: only the message count can flush here,
+    # so a host stall between two ingests cannot let the timer send a partial batch.
+    deb6_port = free_port()
+    deb6_dir = os.path.join(tmp_dir, "tenants_deb6")
+    os.makedirs(deb6_dir, exist_ok=True)
+    deb6_log = os.path.join(tmp_dir, "nepd_deb6.log")
+    deb6_args = list(w3_args)
+    for flag, value in (
+        ("--data-dir", deb6_dir),
+        ("--listen", f"127.0.0.1:{deb6_port}"),
+        ("--debounce-ms", "60000"),
+    ):
+        deb6_args[deb6_args.index(flag) + 1] = value
+    deb6_proc = subprocess.Popen(deb6_args, stdout=open(deb6_log, "wb"), stderr=subprocess.STDOUT, env=env)
+    try:
+        wait_health(deb6_port, deb6_proc, deb6_log)
+        ing_lat = []
+        for k in range(5):
+            t0 = time.perf_counter()
+            st, raw = hreq(deb6_port, "POST", "/v1/ingest", json.dumps({
+                "entity_id": "ent_deb6",
+                "session_id": "sess_deb6",
+                "raw_content": f"deb6 message #{k+1}",
+            }), headers={"X-Tenant-Id": "tenant-a"})
+            ing_lat.append((time.perf_counter() - t0) * 1000.0)
+            assert st == 202, (st, raw)
+        with llm_lock:
+            assert len(llm_calls) == 0, f"expected 0 LLM calls after 5 msgs, got {len(llm_calls)}"
         t0 = time.perf_counter()
-        st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
+        st, raw = hreq(deb6_port, "POST", "/v1/ingest", json.dumps({
             "entity_id": "ent_deb6",
             "session_id": "sess_deb6",
-            "raw_content": f"deb6 message #{k+1}",
+            "raw_content": "deb6 message #6 final",
         }), headers={"X-Tenant-Id": "tenant-a"})
         ing_lat.append((time.perf_counter() - t0) * 1000.0)
         assert st == 202, (st, raw)
-    with llm_lock:
-        assert len(llm_calls) == 0, f"expected 0 LLM calls after 5 msgs, got {len(llm_calls)}"
-    t0 = time.perf_counter()
-    st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
-        "entity_id": "ent_deb6",
-        "session_id": "sess_deb6",
-        "raw_content": "deb6 message #6 final",
-    }), headers={"X-Tenant-Id": "tenant-a"})
-    ing_lat.append((time.perf_counter() - t0) * 1000.0)
-    assert st == 202, (st, raw)
-    # Wait for 6-msg auto-flush to hit mock LLM (no /v1/flush needed!)
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
+        # Wait for 6-msg auto-flush to hit mock LLM (no /v1/flush needed!)
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            with llm_lock:
+                if len(llm_calls) >= 1:
+                    break
+            time.sleep(0.02)
         with llm_lock:
-            if len(llm_calls) >= 1:
-                break
-        time.sleep(0.02)
-    with llm_lock:
-        assert len(llm_calls) == 1, f"expected exactly 1 LLM call on 6-msg threshold, got {len(llm_calls)}"
-        assert llm_calls[0]["auth"] == "Bearer test-openai-secret-key-001", llm_calls[0]["auth"]
-        for k in range(1, 7):
-            assert f"deb6 message #{k}" in llm_calls[0]["user"], llm_calls[0]["user"]
-    # Barrier ensure writer committed
-    st, raw = hreq(nepd_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
-    assert st == 200, (st, raw)
+            assert len(llm_calls) == 1, f"expected exactly 1 LLM call on 6-msg threshold, got {len(llm_calls)}"
+            assert llm_calls[0]["auth"] == "Bearer test-openai-secret-key-001", llm_calls[0]["auth"]
+            for k in range(1, 7):
+                assert f"deb6 message #{k}" in llm_calls[0]["user"], llm_calls[0]["user"]
+        # Barrier ensure writer committed
+        st, raw = hreq(deb6_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
+        assert st == 200, (st, raw)
+    finally:
+        deb6_proc.terminate()
+        try:
+            deb6_proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            deb6_proc.kill()
+
     # Warm keep-alive benchmark: 50 debounced POST /v1/ingest requests must stay < 2.0 ms p95
     warm_seq = [0]
 
