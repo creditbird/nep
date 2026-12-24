@@ -167,13 +167,17 @@ Mặc định hook in JSON kiểu Antigravity (`agy`). Claude Code cần `--form
 | `nepd recall <entity_id> <query> [--limit N] [--json]` | Tìm ký ức của một entity ngay trên terminal. |
 | `nepd save <entity_id> <text> [--tier <tier>] [--session <id>]` | Lưu một ký ức, sau khi kiểm PII. |
 | `nepd export [--out <file>]` | Xuất tóm tắt, ký ức và cạnh ra JSON. |
-| `nepd import <file> [--format nep\|agentmemory] [--dry-run]` | Nhập tệp JSON xuất từ NEP hoặc `agentmemory`. |
+| `nepd import <file> [--format nep\|agentmemory] [--entity <id>] [--pii-allow-ids <file>] [--dry-run]` | Nhập tệp JSON xuất từ NEP hoặc `agentmemory`. |
 
 **Tìm xuyên entity**: truyền `entity_id` `"*"` cho `POST /v1/recall`, MCP `memory_recall` hoặc `nepd recall` (hoặc `--all-entities`) để tìm trong mọi entity của tenant hiện tại. Mỗi kết quả mang `entity_id` thật (trong JSON và nhãn XML), cạnh đồ thị lấy theo đúng entity đó, không bao giờ vượt ranh giới tenant. `"*"` chỉ dùng để tìm; các thao tác ghi từ chối với lỗi `entity_id_star_is_recall_only`. Số đo độ trễ: [`benchmarks/RECALL_ALL_ENTITIES.md`](benchmarks/RECALL_ALL_ENTITIES.md).
 
 **Số kết quả**: `top_k` (HTTP), `limit` (MCP) và `--limit` (CLI) nhận 1–100, mặc định 8. Không có embedder thì trả tối đa **30** kết quả (số ứng viên full-text), có embedder thì tối đa **60** (thêm 30 ứng viên chỉ khớp vector). `nepd recall` chỉ tìm full-text nên tối đa là 30.
 
 Chạy `nepd --help` để xem toàn bộ cờ dòng lệnh và biến môi trường.
+
+`nepd import` đọc mỗi tệp tối đa 512 KiB; tệp xuất lớn hơn cần chia thành nhiều tệp. Session của `agentmemory` được lưu thành một episode kèm một ký ức `episodic`, nên `recall` tìm lại được.
+
+`--format agentmemory --pii-allow-ids <file>` cho các bản ghi đã duyệt đi qua luật PII: mỗi dòng một `id` nguồn (`[A-Za-z0-9._:-]`, file tối đa 64 KiB), chỉ khớp chính xác, đếm riêng là `pii_allowed`. Bản ghi không có `id` dạng chuỗi thì không duyệt được. **Cảnh báo:** nội dung đã duyệt được lưu nguyên văn và `recall` thấy được. Chỉ dùng sau khi đã xem từng bản; secret thật phải được thay bằng `[REDACTED]` trong file nguồn trước khi đưa id vào danh sách. Một id đã duyệt áp dụng cho cả memory, lesson và session có cùng id đó. Nội dung từ 32.000 byte trở lên bị báo `too_long`. Bản đã bị thay thế và bản thay nó, nếu trùng entity, nội dung và giây tạo, chỉ phân biệt được khi nằm trong cùng một file: nhập bằng hai lệnh riêng thì bản cũ có thể đóng mất bản hiện hành. Hãy để hai bản trong một file (nhập file như vậy cũng sửa được database đã lỡ đóng).
 
 <details>
 <summary><strong>Trích xuất LLM tự động, nhúng vector cục bộ &amp; chế độ đa khách hàng (Multi-Tenant)</strong></summary>

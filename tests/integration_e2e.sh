@@ -4016,6 +4016,257 @@ am_rec = json.loads(r_am_rec.stdout)
 assert any("shipping cutoff" in h["fact_text"] for h in am_rec["hits"]), am_rec
 print("    PASS: nepd export & nepd import (NEP + synthetic agentmemory, --dry-run, dedup, PII filtering)")
 
+# 6b. agentmemory 0.9.16 export shape (#27): every record type accounted for, synthetic data only
+def am_doc(old_is_latest):
+    return {
+        "version": "0.9.16",
+        "memories": [
+            {"id": "m-live", "type": "fact", "content": "Harbor pickup window closes at 4pm", "concepts": ["globex_ops", "pickup"],
+             "createdAt": "2026-01-05T08:30:00.000Z", "updatedAt": "2026-01-05T08:30:00.000Z", "isLatest": True},
+            {"id": "m-old", "type": "fact", "content": "Harbor pickup window closes at 2pm", "concepts": ["globex_ops"],
+             "createdAt": "2025-11-01T00:00:00.000Z",
+             "updatedAt": "2025-11-01T00:00:00.000Z" if old_is_latest else "2026-01-05T08:30:00.000Z",
+             "isLatest": old_is_latest},
+            {"id": "m-pii", "content": "card 4111 1111 1111 1111 on file", "concepts": ["globex_ops"]},
+            {"id": "m-empty", "content": "", "concepts": ["globex_ops"]},
+            "not-an-object",
+        ],
+        "lessons": [
+            {"id": "l-live", "content": "Rehearse the migration on a copy first", "context": "ops", "project": "globex",
+             "createdAt": "2026-02-01T10:00:00Z", "deleted": False},
+            {"id": "l-gone", "content": "Withdrawn lesson", "project": "globex", "deleted": True},
+        ],
+        "sessions": [
+            {"id": "s-sum", "project": "globex", "summary": "Wired the billing callback", "startedAt": "2026-03-01T09:00:00Z"},
+            {"id": "s-first", "project": "globex", "firstPrompt": "Investigate the slow report job", "startedAt": "2026-03-02T09:00:00Z"},
+            {"id": "s-none", "project": "globex", "startedAt": "2026-03-03T09:00:00Z"},
+        ],
+        "actions": [{"id": "a1"}, {"id": "a2"}],
+        "observations": {"s-sum": [{"id": "o1"}, {"id": "o2"}, {"id": "o3"}], "s-first": [{"id": "o4"}]},
+    }
+
+def write_json(name, doc):
+    path = os.path.join(w5, name)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(doc, f)
+    return path
+
+def sql(db, q):
+    con = sqlite3.connect(db)
+    try:
+        return con.execute(q).fetchall()
+    finally:
+        con.close()
+
+def import_report(*args, check=True):
+    r = run_cli("import", *args, check=check)
+    assert "4111" not in r.stdout + r.stderr, "PII text leaked into the import report"
+    rep = json.loads(r.stdout)
+    for kind, c in rep["counts"].items():
+        assert c["read"] == sum(v for k, v in c.items() if k != "read"), (kind, c)
+    return r, rep
+
+am_new = write_json("am_0916.json", am_doc(False))
+am16_db = os.path.join(w5, "am_0916.db")
+_, dry = import_report(am_new, "--db", am16_db, "--dry-run")
+assert not os.path.exists(am16_db), dry
+_, real = import_report(am_new, "--db", am16_db)
+assert dry["counts"] == real["counts"] and dry["skipped_records"] == real["skipped_records"], (dry, real)
+assert dry["not_imported"] == real["not_imported"] == {"actions": 2, "observations": 4}, real
+assert (real["memories_imported"], real["lessons_imported"], real["sessions_imported"], real["pii_blocked"]) == (2, 1, 2, 1), real
+assert real["counts"]["lessons"]["deleted"] == 1, real
+listed = {(x["type"], x["id"]): (x["reason"], x.get("rules")) for x in real["skipped_records"]}
+assert listed == {("memory", "m-pii"): ("pii", "card_number"), ("memory", "m-empty"): ("empty_text", None),
+                  ("memory", "#4"): ("not_object", None), ("session", "s-none"): ("empty_text", None)}, listed
+
+rows = dict(sql(am16_db, "select fact_text, created_at || '|' || coalesce(valid_until,'') from memories where entity_id='globex_ops'"))
+assert rows["Harbor pickup window closes at 4pm"] == "1767601800|", rows
+assert rows["Harbor pickup window closes at 2pm"] == "1761955200|2026-01-05T08:30:00Z", rows
+hits = json.loads(run_cli("recall", "globex_ops", "harbor pickup window", "--json", "--db", am16_db).stdout)["hits"]
+assert [h["fact_text"] for h in hits] == ["Harbor pickup window closes at 4pm"], hits
+assert sql(am16_db, "select count(*) from episodes") == [(2,)]
+assert real["sessions_stored_as"] == "episode + episodic memory", real
+
+# every imported session is recallable and exported, with or without --entity
+def check_sessions(db, entity, *extra):
+    q = ("select m.fact_text, m.tier, m.created_at, e.created_at, m.entity_id = e.entity_id from memories m "
+         "join episodes e on e.id = m.source_episode_id order by m.fact_text")
+    assert sql(db, q) == [("Investigate the slow report job", "episodic", 1772442000, 1772442000, 1),
+                          ("Wired the billing callback", "episodic", 1772355600, 1772355600, 1)], sql(db, q)
+    for query, text in (("billing callback", "Wired the billing callback"), ("slow report job", "Investigate the slow report job")):
+        found = json.loads(run_cli("recall", entity, query, "--json", "--db", db).stdout)["hits"]
+        assert text in [h["fact_text"] for h in found], (entity, query, found)
+    exported = run_cli("export", "--db", db).stdout
+    assert "Wired the billing callback" in exported and "Investigate the slow report job" in exported, exported
+
+check_sessions(am16_db, "globex")
+
+_, again = import_report(am_new, "--db", am16_db)
+assert all(c["imported"] == 0 and c["updated"] == 0 for c in again["counts"].values()), again
+assert sql(am16_db, "select (select count(*) from memories), (select count(*) from episodes)") == [(5, 2)]
+
+# an episode left without its memory (older importer) is completed on the next run, once
+con = sqlite3.connect(am16_db); con.execute("delete from memories where source_episode_id is not null"); con.commit(); con.close()
+_, fill = import_report(am_new, "--db", am16_db)
+assert fill["counts"]["sessions"]["updated"] == 2 and fill["counts"]["sessions"]["imported"] == 0, fill
+check_sessions(am16_db, "globex")
+
+# catch-up import: a record superseded since the first run gets closed, not duplicated
+catch_db = os.path.join(w5, "am_catchup.db")
+import_report(write_json("am_0916_before.json", am_doc(True)), "--db", catch_db)
+_, catch = import_report(am_new, "--db", catch_db)
+assert catch["counts"]["memories"]["updated"] == 1 and catch["counts"]["memories"]["imported"] == 0, catch
+assert sql(catch_db, "select count(*), count(valid_until) from memories where entity_id='globex_ops'") == [(2, 1)]
+
+# --entity puts everything under one id; an option-like or path-like id is refused
+one_db = os.path.join(w5, "am_one_entity.db")
+import_report(am_new, "--db", one_db, "--entity", "globex_all")
+assert sql(one_db, "select distinct entity_id from memories union select distinct entity_id from episodes") == [("globex_all",)]
+for bad in ("--dry", "a/b", ""):
+    r = run_cli("import", am_new, "--db", os.path.join(w5, "am_bad.db"), "--entity", bad, check=False)
+    assert r.returncode == 2, (bad, r.returncode, r.stdout, r.stderr)
+
+check_sessions(one_db, "globex_all")
+_, one_again = import_report(am_new, "--db", one_db, "--entity", "globex_all")
+assert all(c["imported"] == 0 and c["updated"] == 0 for c in one_again["counts"].values()), one_again
+
+# a write the database refuses makes the whole run fail loudly
+sql(one_db, "create trigger deny before insert on episodes begin select raise(abort,'denied'); end")
+con = sqlite3.connect(one_db); con.execute("delete from episodes"); con.commit(); con.close()
+r, rep = import_report(am_new, "--db", one_db, "--entity", "globex_all", check=False)
+assert r.returncode == 1 and rep["status"] == "error" and rep["counts"]["sessions"]["db_error"] == 2, (r.returncode, rep)
+print("    PASS: #27 agentmemory 0.9.16 import (createdAt, isLatest, lessons, sessions, counts, --entity, PII ids only)")
+
+# 6c. --pii-allow-ids: only reviewed source ids pass the PII rules, synthetic data only
+card = "card 4111 1111 1111 1111 on file "
+allow_doc = write_json("am_allow.json", {
+    "version": "0.9.16",
+    "memories": [
+        {"id": "m-ok", "content": card + "alpha", "concepts": ["globex_ops"]},
+        {"id": "m-ok-2", "content": card + "bravo", "concepts": ["globex_ops"]},
+        {"sessionId": "m-ok", "content": card + "charlie", "concepts": ["globex_ops"]},
+        {"id": 7, "content": card + "delta", "concepts": ["globex_ops"]},
+        {"id": "m-clean", "content": "Harbor gate opens at dawn", "concepts": ["globex_ops"]},
+        {"id": "m-star", "content": "Star scoped note", "concepts": ["*"]},
+    ],
+    "lessons": [
+        {"id": "l-ok", "content": card + "echo", "project": "globex"},
+        {"id": "l-no", "content": card + "foxtrot", "project": "globex"},
+    ],
+    "sessions": [
+        {"id": "s-ok", "project": "globex", "summary": card + "golf"},
+        {"session_id": "s-alt", "project": "globex", "summary": card + "hotel"},
+        {"id": "s-no", "project": "globex", "summary": card + "india"},
+        {"id": "s-star", "project": "*", "summary": "Star scoped session"},
+    ],
+})
+
+def write_list(name, data):
+    path = os.path.join(w5, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+# CRLF, a blank line and no final newline are accepted; "m-ok" must not cover "m-ok-2"
+ok_list = write_list("allow.txt", b"m-ok\r\nl-ok\r\n\r\ns-ok\ns-alt\n7\nm-o\nM-OK-2\nunused-id")
+allow_db = os.path.join(w5, "am_allow.db")
+base = (allow_doc, "--db", allow_db, "--format", "agentmemory")
+_, a_dry = import_report(*base, "--pii-allow-ids", ok_list, "--dry-run")
+assert not os.path.exists(allow_db), a_dry
+r, a_real = import_report(*base, "--pii-allow-ids", ok_list)
+assert a_dry["counts"] == a_real["counts"] and a_dry["pii_allowed"] == a_real["pii_allowed"], (a_dry, a_real)
+got = {k: (c["imported"], c["pii_allowed"], c["pii"], c["invalid_entity"]) for k, c in a_real["counts"].items() if c["read"]}
+assert got == {"memories": (1, 1, 3, 1), "lessons": (0, 1, 1, 0), "sessions": (0, 2, 1, 1)}, got
+assert (a_real["pii_allowed"], a_real["pii_blocked"], a_real["memories_imported"]) == (4, 5, 1), a_real
+assert a_real["skipped"] == 2, a_real
+blocked = {(x["type"], x["id"], x.get("rules")) for x in a_real["skipped_records"] if x["reason"] == "pii"}
+assert blocked == {("memory", "m-ok-2", "card_number"), ("memory", "#2", "card_number"), ("memory", "7", "card_number"),
+                   ("lesson", "l-no", "card_number"), ("session", "s-no", "card_number")}, blocked
+texts = sorted(t for (t,) in sql(allow_db, "select fact_text from memories"))
+assert sorted(t.split()[-1] for t in texts) == ["alpha", "dawn", "echo", "golf", "hotel"], texts
+assert sql(allow_db, "select count(*) from episodes") == [(2,)]
+assert sql(allow_db, "select count(*) from memories where entity_id in ('*', '_')") == [(0,)]
+
+_, a_again = import_report(*base, "--pii-allow-ids", ok_list)
+assert a_again["pii_allowed"] == 0 and all(c["imported"] == 0 and c["updated"] == 0 and c["pii_allowed"] == 0 for c in a_again["counts"].values()), a_again
+assert sql(allow_db, "select (select count(*) from memories), (select count(*) from episodes)") == [(5, 2)]
+
+# without the flag every PII hit stays blocked
+_, a_off = import_report(allow_doc, "--db", os.path.join(w5, "am_allow_off.db"), "--format", "agentmemory")
+assert (a_off["pii_allowed"], a_off["pii_blocked"]) == (0, 9), a_off
+
+def refused(code, *args):
+    db = os.path.join(w5, "am_allow_bad.db")
+    r = run_cli("import", allow_doc, "--db", db, *args, check=False)
+    assert r.returncode == code and r.stderr and not r.stdout.strip() and not os.path.exists(db), (args, r.returncode, r.stdout, r.stderr)
+    assert "4111" not in r.stderr, r.stderr
+
+for name, data in (("empty", b""), ("blank", b"\n\r\n"), ("space", b"m-ok\nl ok\n"), ("comment", b"# reviewed\nm-ok\n"),
+                   ("stray_cr", b"m-ok\rl-ok\n"), ("long", b"a" * 129 + b"\n"), ("nul", b"m-ok\x00\n"),
+                   ("huge", b"m-ok\n" * 13108)):
+    refused(1, "--format", "agentmemory", "--pii-allow-ids", write_list("allow_" + name, data))
+refused(1, "--format", "agentmemory", "--pii-allow-ids", os.path.join(w5, "no_such_list"))
+refused(1, "--format", "agentmemory", "--pii-allow-ids", w5)
+refused(2, "--pii-allow-ids", ok_list)
+refused(2, "--format", "nep", "--pii-allow-ids", ok_list)
+refused(2, "--format", "agentmemory", "--pii-allow-ids", ok_list, "--pii-allow-ids", ok_list)
+refused(2, "--format", "agentmemory", "--pii-allow-ids")
+refused(2, "--format", "agentmemory", "--entity", "*")
+TWIN_OLD = {"id": "m-old", "content": "okapi rule", "concepts": ["ent"], "createdAt": "2026-01-05T08:30:00.100Z",
+            "updatedAt": "2026-01-05T08:30:00.700Z", "isLatest": False}
+TWIN_NEW = {"id": "m-new", "content": "okapi rule", "concepts": ["ent"], "createdAt": "2026-01-05T08:30:00.700Z",
+            "updatedAt": "2026-01-05T08:30:00.700Z", "isLatest": True}
+
+def mem_file(name, *records):
+    return write_json(name, {"version": "0.9.16", "memories": list(records)})
+
+def okapi(db, entity="ent"):
+    return len(json.loads(run_cli("recall", entity, "okapi", "--json", "--db", db).stdout)["hits"])
+
+def rows(db):
+    return sql(db, "select count(*), count(valid_until) from memories")
+
+# 6d. a superseded record and its replacement with the same text and second: the current one wins
+for name, pair in (("old_first", (TWIN_OLD, TWIN_NEW)), ("new_first", (TWIN_NEW, TWIN_OLD))):
+    doc = mem_file("twins_%s.json" % name, *pair)
+    db = os.path.join(w5, "twins_%s.db" % name)
+    _, first = import_report(doc, "--db", db)
+    assert first["counts"]["memories"]["imported"] == 2 and okapi(db) == 1 and rows(db) == [(2, 1)], (name, first, rows(db))
+    _, second = import_report(doc, "--db", db)
+    assert second["counts"]["memories"]["duplicate"] == 2 and okapi(db) == 1 and rows(db) == [(2, 1)], (name, second, rows(db))
+
+# a later export holding only the closed record still closes it, and alone it never comes back
+later = mem_file("twins_later.json", dict(TWIN_OLD, id="m-new", updatedAt="2026-02-01T00:00:00Z"))
+_, closed = import_report(later, "--db", db)
+assert closed["counts"]["memories"]["updated"] == 1 and okapi(db) == 0, (closed, rows(db))
+import_report(later, "--db", db)
+assert okapi(db) == 0
+
+# one file per command: split across two commands the closed record closes the open one (documented);
+# importing a file that holds both repairs it
+split_db = os.path.join(w5, "twins_split.db")
+import_report(mem_file("twins_part1.json", TWIN_NEW), "--db", split_db)
+import_report(mem_file("twins_part2.json", TWIN_OLD), "--db", split_db)
+assert okapi(split_db) == 0 and rows(split_db) == [(1, 1)]
+_, fixed = import_report(mem_file("twins_both.json", TWIN_OLD, TWIN_NEW), "--db", split_db)
+assert fixed["counts"]["memories"]["imported"] == 1 and okapi(split_db) == 1 and rows(split_db) == [(2, 1)], (fixed, rows(split_db))
+
+# --entity merges twins that came from different source entities
+cross = mem_file("twins_cross.json", dict(TWIN_NEW, concepts=["ent_a"]), dict(TWIN_OLD, concepts=["ent_b"]))
+cross_db = os.path.join(w5, "twins_cross.db")
+import_report(cross, "--db", cross_db, "--entity", "ent")
+assert okapi(cross_db) == 1 and rows(cross_db) == [(2, 1)], rows(cross_db)
+_, cross_again = import_report(cross, "--db", cross_db, "--entity", "ent")
+assert cross_again["counts"]["memories"]["duplicate"] == 2 and okapi(cross_db) == 1, cross_again
+
+# --dry-run reports what the real run does and writes nothing
+dry_db = os.path.join(w5, "twins_dry.db")
+_, twin_dry = import_report(cross, "--db", dry_db, "--entity", "ent", "--dry-run")
+assert twin_dry["counts"]["memories"]["imported"] == 2 and not os.path.exists(dry_db), twin_dry
+print("    PASS: #27 superseded twin never hides the current record (both orders, re-import, repair, --entity, later close)")
+
+print("    PASS: import --pii-allow-ids (exact ids only, pii_allowed count, dry-run, rerun adds 0, bad list writes nothing, \"*\" refused)")
+
 # 7. scripts/install.sh local verification against built binary + SHA256SUMS + tamper rejection
 inst_script = os.path.join(repo_root, "scripts", "install.sh")
 assert os.path.isfile(inst_script)
