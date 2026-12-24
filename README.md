@@ -162,13 +162,15 @@ Hooks print Antigravity (`agy`) JSON by default. Claude Code needs `--format cla
 | `nepd recall <entity_id> <query> [--limit N] [--json]` | Searches one entity's memories from the terminal. |
 | `nepd save <entity_id> <text> [--tier <tier>] [--session <id>]` | Stores one memory, after the PII check. |
 | `nepd export [--out <file>]` | Writes summaries, memories and edges as JSON. |
-| `nepd import <file> [--format nep\|agentmemory] [--dry-run]` | Imports a NEP or `agentmemory` JSON export. |
+| `nepd import <file> [--format nep\|agentmemory] [--entity <id>] [--pii-allow-ids <file>] [--dry-run]` | Imports a NEP or `agentmemory` JSON export. |
 
 **Recall across entities**: pass `entity_id` `"*"` to `POST /v1/recall`, MCP `memory_recall` or `nepd recall` (also `--all-entities`) to search every entity of the current tenant. Each hit carries its real `entity_id` in JSON and in the XML label, edges come from that entity, and tenant boundaries are never crossed. `"*"` is recall-only; writes reject it with `entity_id_star_is_recall_only`. Latency: [`benchmarks/RECALL_ALL_ENTITIES.md`](benchmarks/RECALL_ALL_ENTITIES.md).
 
 Run `nepd --help` for the complete list of CLI flags and environment variables.
 
 `nepd import` reads files up to 512 KiB each; split larger exports into several files. Imported `agentmemory` sessions are stored as an episode plus an `episodic` memory, so `recall` finds them.
+
+`--format agentmemory --pii-allow-ids <file>` lets reviewed records pass the PII rules: one source `id` per line (`[A-Za-z0-9._:-]`, file up to 64 KiB), exact match only, counted as `pii_allowed`. Records without a string `id` cannot be approved. **Warning:** approved text is stored and recallable as written. Read each record first, and replace any real secret with `[REDACTED]` in the source file before listing its id.
 
 <details>
 <summary><strong>LLM extraction, local embeddings &amp; multi-tenant pool</strong></summary>

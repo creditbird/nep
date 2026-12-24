@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recall across entities: `entity_id` `"*"` on `POST /v1/recall`, MCP `memory_recall` and `nepd recall` (also `--all-entities`); every hit reports its real `entity_id` (#28).
 - `nepd import --entity <id>` stores every record under one entity (#27).
 - `nepd import` imports agentmemory `lessons`, and prints per-type counts (`counts`), every skipped record with its reason (`skipped_records`) and the record types it does not import (`not_imported`). PII rejections name the record id and the rule, never the text (#27).
+- `nepd import --format agentmemory --pii-allow-ids <file>`: reviewed source ids pass the PII rules and are counted as `pii_allowed`; off by default, and a bad list writes nothing (#27).
 
 ### Changed
 - Writes (ingest, save, feedback, invalidate, flush, import, hooks) now reject `entity_id` `"*"`; JSON recall hits include `entity_id` (#28).

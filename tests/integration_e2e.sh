@@ -4136,6 +4136,83 @@ r, rep = import_report(am_new, "--db", one_db, "--entity", "globex_all", check=F
 assert r.returncode == 1 and rep["status"] == "error" and rep["counts"]["sessions"]["db_error"] == 2, (r.returncode, rep)
 print("    PASS: #27 agentmemory 0.9.16 import (createdAt, isLatest, lessons, sessions, counts, --entity, PII ids only)")
 
+# 6c. --pii-allow-ids: only reviewed source ids pass the PII rules, synthetic data only
+card = "card 4111 1111 1111 1111 on file "
+allow_doc = write_json("am_allow.json", {
+    "version": "0.9.16",
+    "memories": [
+        {"id": "m-ok", "content": card + "alpha", "concepts": ["globex_ops"]},
+        {"id": "m-ok-2", "content": card + "bravo", "concepts": ["globex_ops"]},
+        {"sessionId": "m-ok", "content": card + "charlie", "concepts": ["globex_ops"]},
+        {"id": 7, "content": card + "delta", "concepts": ["globex_ops"]},
+        {"id": "m-clean", "content": "Harbor gate opens at dawn", "concepts": ["globex_ops"]},
+        {"id": "m-star", "content": "Star scoped note", "concepts": ["*"]},
+    ],
+    "lessons": [
+        {"id": "l-ok", "content": card + "echo", "project": "globex"},
+        {"id": "l-no", "content": card + "foxtrot", "project": "globex"},
+    ],
+    "sessions": [
+        {"id": "s-ok", "project": "globex", "summary": card + "golf"},
+        {"session_id": "s-alt", "project": "globex", "summary": card + "hotel"},
+        {"id": "s-no", "project": "globex", "summary": card + "india"},
+        {"id": "s-star", "project": "*", "summary": "Star scoped session"},
+    ],
+})
+
+def write_list(name, data):
+    path = os.path.join(w5, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+# CRLF, a blank line and no final newline are accepted; "m-ok" must not cover "m-ok-2"
+ok_list = write_list("allow.txt", b"m-ok\r\nl-ok\r\n\r\ns-ok\ns-alt\n7\nm-o\nM-OK-2\nunused-id")
+allow_db = os.path.join(w5, "am_allow.db")
+base = (allow_doc, "--db", allow_db, "--format", "agentmemory")
+_, a_dry = import_report(*base, "--pii-allow-ids", ok_list, "--dry-run")
+assert not os.path.exists(allow_db), a_dry
+r, a_real = import_report(*base, "--pii-allow-ids", ok_list)
+assert a_dry["counts"] == a_real["counts"] and a_dry["pii_allowed"] == a_real["pii_allowed"], (a_dry, a_real)
+got = {k: (c["imported"], c["pii_allowed"], c["pii"], c["invalid_entity"]) for k, c in a_real["counts"].items() if c["read"]}
+assert got == {"memories": (1, 1, 3, 1), "lessons": (0, 1, 1, 0), "sessions": (0, 2, 1, 1)}, got
+assert (a_real["pii_allowed"], a_real["pii_blocked"], a_real["memories_imported"]) == (4, 5, 1), a_real
+assert a_real["skipped"] == 2, a_real
+blocked = {(x["type"], x["id"], x.get("rules")) for x in a_real["skipped_records"] if x["reason"] == "pii"}
+assert blocked == {("memory", "m-ok-2", "card_number"), ("memory", "#2", "card_number"), ("memory", "7", "card_number"),
+                   ("lesson", "l-no", "card_number"), ("session", "s-no", "card_number")}, blocked
+texts = sorted(t for (t,) in sql(allow_db, "select fact_text from memories"))
+assert sorted(t.split()[-1] for t in texts) == ["alpha", "dawn", "echo", "golf", "hotel"], texts
+assert sql(allow_db, "select count(*) from episodes") == [(2,)]
+assert sql(allow_db, "select count(*) from memories where entity_id in ('*', '_')") == [(0,)]
+
+_, a_again = import_report(*base, "--pii-allow-ids", ok_list)
+assert a_again["pii_allowed"] == 0 and all(c["imported"] == 0 and c["updated"] == 0 and c["pii_allowed"] == 0 for c in a_again["counts"].values()), a_again
+assert sql(allow_db, "select (select count(*) from memories), (select count(*) from episodes)") == [(5, 2)]
+
+# without the flag every PII hit stays blocked
+_, a_off = import_report(allow_doc, "--db", os.path.join(w5, "am_allow_off.db"), "--format", "agentmemory")
+assert (a_off["pii_allowed"], a_off["pii_blocked"]) == (0, 9), a_off
+
+def refused(code, *args):
+    db = os.path.join(w5, "am_allow_bad.db")
+    r = run_cli("import", allow_doc, "--db", db, *args, check=False)
+    assert r.returncode == code and r.stderr and not r.stdout.strip() and not os.path.exists(db), (args, r.returncode, r.stdout, r.stderr)
+    assert "4111" not in r.stderr, r.stderr
+
+for name, data in (("empty", b""), ("blank", b"\n\r\n"), ("space", b"m-ok\nl ok\n"), ("comment", b"# reviewed\nm-ok\n"),
+                   ("stray_cr", b"m-ok\rl-ok\n"), ("long", b"a" * 129 + b"\n"), ("nul", b"m-ok\x00\n"),
+                   ("huge", b"m-ok\n" * 13108)):
+    refused(1, "--format", "agentmemory", "--pii-allow-ids", write_list("allow_" + name, data))
+refused(1, "--format", "agentmemory", "--pii-allow-ids", os.path.join(w5, "no_such_list"))
+refused(1, "--format", "agentmemory", "--pii-allow-ids", w5)
+refused(2, "--pii-allow-ids", ok_list)
+refused(2, "--format", "nep", "--pii-allow-ids", ok_list)
+refused(2, "--format", "agentmemory", "--pii-allow-ids", ok_list, "--pii-allow-ids", ok_list)
+refused(2, "--format", "agentmemory", "--pii-allow-ids")
+refused(2, "--format", "agentmemory", "--entity", "*")
+print("    PASS: import --pii-allow-ids (exact ids only, pii_allowed count, dry-run, rerun adds 0, bad list writes nothing, \"*\" refused)")
+
 # 7. scripts/install.sh local verification against built binary + SHA256SUMS + tamper rejection
 inst_script = os.path.join(repo_root, "scripts", "install.sh")
 assert os.path.isfile(inst_script)

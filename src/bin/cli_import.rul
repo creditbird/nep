@@ -1,4 +1,5 @@
 # NEP CLI import: `nepd import <file> [--db <path>] [--format nep|agentmemory] [--entity <id>] [--dry-run]`
+# [--pii-allow-ids <file>] (agentmemory only): reviewed source ids that may pass the PII rules
 # Nothing is dropped silently: every record read is counted as imported, updated or skipped with a
 # reason, and record types with no destination are listed under "not_imported".
 # Capability: CLOCK|STDIO|FS_READ|FS_WRITE|FFI|DIVERGE (0 owned regions)
@@ -27,6 +28,9 @@ const OFF_PRED = 91136
 const OFF_OBJ = 92160
 const OFF_VU = 93184
 const OFF_ID = 93440
+const OFF_ALLOWP = 94208
+const OFF_ALLOW = 131072
+const MAX_ALLOW_FILE = 65536
 
 # Counters and run state (json.stack, i64[256]; free after json::parse)
 # counts[kind*16 + col]
@@ -41,7 +45,8 @@ const COL_BAD_ENTITY = 7
 const COL_DELETED = 8
 const COL_NOT_OBJECT = 9
 const COL_DB_ERROR = 10
-const N_COLS = 11
+const COL_PII_ALLOWED = 11
+const N_COLS = 12
 const KIND_MEM = 0
 const KIND_SUM = 1
 const KIND_SESS = 2
@@ -55,6 +60,8 @@ const G_AM = 103
 const G_NOW = 104
 const G_ENTOPT = 105
 const G_RULES = 106
+const G_ALLOWN = 107
+const G_APPROVED = 108
 const N_SLOTS = 112
 
 const CLOCK_REALTIME = 0
@@ -209,7 +216,7 @@ proof auto rule=func_sig target=50 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=51 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=52 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=53 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=54 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=54 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=55 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=56 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=57 lo=1 hi=i64 witness=i64
@@ -230,6 +237,8 @@ proof auto rule=func_sig target=71 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=72 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=73 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=cli_import::run lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=75 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=76 lo=2 hi=i64,i64 witness=i64
 # Function region effects
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
 func_region_effect func=1 slot=5 pre=owned post=owned
@@ -306,6 +315,8 @@ func_region_effect func=71 slots=0..=16 pre=owned post=owned
 func_region_effect func=72 slots=0..=16 pre=owned post=owned
 func_region_effect func=73 slots=0..=16 pre=owned post=owned
 func_region_effect func=cli_import::run slots=0..=16 pre=owned post=owned
+func_region_effect func=75 slots=0..=16 pre=owned post=owned
+func_region_effect func=76 slots=0..=16 pre=owned post=owned
 
 data seg 0 {
   SEG_HOMEDB = "/.local/share/nep/memory.db"
@@ -317,6 +328,7 @@ data seg 0 {
   F_DRY = "--dry-run"
   F_ENTITY = "--entity"
   F_DASHES = "--"
+  F_ALLOW = "--pii-allow-ids"
   FMT_NEP = "nep"
   FMT_AM = "agentmemory"
   V_AM = "agentmemory"
@@ -392,6 +404,7 @@ data seg 0 {
   C_DELETED = "deleted"
   C_NOT_OBJECT = "not_object"
   C_DB_ERROR = "db_error"
+  C_PII_ALLOWED = "pii_allowed"
 
   R_API = "api_key"
   R_CARD = "card_number"
@@ -416,6 +429,7 @@ data seg 0 {
   J_LESSON = ",\"lessons_imported\":"
   J_SKIPPED = ",\"skipped\":"
   J_PII = ",\"pii_blocked\":"
+  J_PII_ALLOWED = ",\"pii_allowed\":"
   J_COUNTS = ",\"counts\":{"
   J_Q = "\""
   J_OBJ = "\":{"
@@ -444,6 +458,10 @@ data seg 0 {
   E_FILE = "nepd import: cannot read input file (missing or exceeds 512 KiB limit)\n"
   E_JSON = "nepd import: input is not a JSON object\n"
   E_DB = "nepd: failed to open SQLite database\n"
+  E_ALLOW_FMT = "nepd import: --pii-allow-ids requires --format agentmemory\n"
+  E_ALLOW_READ = "nepd import: cannot read --pii-allow-ids file (missing or exceeds 64 KiB limit); nothing was written\n"
+  E_ALLOW_EMPTY = "nepd import: --pii-allow-ids file lists no id; nothing was written\n"
+  E_ALLOW_BAD = "nepd import: --pii-allow-ids file is malformed (one id per line, [A-Za-z0-9._:-], max 128 bytes); nothing was written\n"
   E_COMMIT = "nepd import: incomplete, the database refused a write or the commit (see status and db_error)\n"
 }
 
@@ -774,6 +792,15 @@ $ve_lo = CmpLt %len 1
 $ve_hi = CmpGt %len 256
 $ve_bad = MaskOr $ve_lo $ve_hi
 If $ve_bad
+  Return 0
+End
+# "*" is reserved for cross-entity recall and never names a stored entity
+$ve_b0 = RegionLoad u8x1 4 %off
+$ve_c0 = Cast $ve_b0
+$ve_st = CmpEq $ve_c0 42
+$ve_one = CmpEq %len 1
+$ve_star = MaskAnd $ve_st $ve_one
+If $ve_star
   Return 0
 End
 %i = 0
@@ -1163,25 +1190,36 @@ If $cn_9
   $cn_j = Call 31(C_NOT_OBJECT.off, C_NOT_OBJECT.len)
   Return 0
 End
+$cn_10 = CmpEq %col COL_PII_ALLOWED
+If $cn_10
+  $cn_l = Call 31(C_PII_ALLOWED.off, C_PII_ALLOWED.len)
+  Return 0
+End
 $cn_k = Call 31(C_DB_ERROR.off, C_DB_ERROR.len)
 End 0
 
-# put_id(item, index): record id restricted to [A-Za-z0-9._:-], else "#<index>". Never record text.
+# put_id(item, index, kind): record id restricted to [A-Za-z0-9._:-], else "#<index>". Never record text.
 # cli_import::put_id
 Func 54
 local %item = 0
 local %index = 1
-local %node = 2
-local %len = 3
-local %i = 4
-local %ch = 5
+local %kind = 2
+local %node = 3
+local %len = 4
+local %i = 5
+local %ch = 6
 $id_k0 = Call json::node_kind(%item)
 $id_obj = CmpEq $id_k0 JK_OBJECT
 %node = -1
 If $id_obj
   %node = Call 37(%item, K_ID.off, K_ID.len)
   $id_m = CmpLt %node 0
-  If $id_m
+  $id_km = CmpEq %kind KIND_MEM
+  $id_kl = CmpEq %kind KIND_LESSON
+  $id_own = MaskOr $id_km $id_kl
+  $id_any = MaskNot $id_own
+  $id_fb = MaskAnd $id_m $id_any
+  If $id_fb
     %node = Call 37(%item, K_SESSION_ID.off, K_SESSION_ID.len)
   End
 End
@@ -1283,7 +1321,9 @@ $ta_cn = Add $ta_cv 1
 RegionStore i64x1 2 $ta_c $ta_cn
 $ta_q1 = CmpLt %col COL_PII
 $ta_q2 = CmpEq %col COL_DELETED
-$ta_quiet = MaskOr $ta_q1 $ta_q2
+$ta_q3 = CmpEq %col COL_PII_ALLOWED
+$ta_q4 = MaskOr $ta_q1 $ta_q2
+$ta_quiet = MaskOr $ta_q4 $ta_q3
 If $ta_quiet
   Return 0
 End
@@ -1297,7 +1337,7 @@ RegionStore i64x1 2 G_LISTED $ta_nn
 $ta_a = Call 31(J_REC_TYPE.off, J_REC_TYPE.len)
 $ta_b = Call 52(%kind, 0)
 $ta_d = Call 31(J_REC_ID.off, J_REC_ID.len)
-$ta_e = Call 54(%item, %index)
+$ta_e = Call 54(%item, %index, %kind)
 $ta_f = Call 31(J_REC_REASON.off, J_REC_REASON.len)
 $ta_g = Call 53(%col)
 $ta_pii = CmpEq %col COL_PII
@@ -1475,8 +1515,18 @@ End
 $me_pii = Call 49(OFF_TEXT, %tlen)
 $me_hit = CmpGt $me_pii 0
 If $me_hit
-  RegionStore i64x1 2 G_RULES $me_pii
-  Return COL_PII
+  $me_ap = Call 76(%item, 0)
+  # an unscanned text (rule 8) is never let through
+  $me_se = BitAnd $me_pii 8
+  $me_sok = CmpEq $me_se 0
+  $me_apok = CmpEq $me_ap 1
+  $me_pass = MaskAnd $me_sok $me_apok
+  $me_block = MaskNot $me_pass
+  If $me_block
+    RegionStore i64x1 2 G_RULES $me_pii
+    Return COL_PII
+  End
+  RegionStore i64x1 2 G_APPROVED 1
 End
 
 # creation time: created_at, else createdAt, else now
@@ -1694,8 +1744,17 @@ End
 $se_pii = Call 49(OFF_TEXT, %tlen)
 $se_hit = CmpGt $se_pii 0
 If $se_hit
-  RegionStore i64x1 2 G_RULES $se_pii
-  Return COL_PII
+  $se_ap = Call 76(%item, 1)
+  $se_se = BitAnd $se_pii 8
+  $se_sok = CmpEq $se_se 0
+  $se_apok = CmpEq $se_ap 1
+  $se_pass = MaskAnd $se_sok $se_apok
+  $se_block = MaskNot $se_pass
+  If $se_block
+    RegionStore i64x1 2 G_RULES $se_pii
+    Return COL_PII
+  End
+  RegionStore i64x1 2 G_APPROVED 1
 End
 $fn7 = Call 39(%item, K_ID.off, K_ID.len)
 %slen = Call 38($fn7, OFF_SESS, 129)
@@ -1991,6 +2050,7 @@ Block
     BrIf $sc_dn 1
     %item = Call json::arr_get(%arr, %i)
     %col = COL_DB_ERROR
+    RegionStore i64x1 2 G_APPROVED 0
     $sc_0 = CmpEq %kind KIND_MEM
     If $sc_0
       %col = Call 59(%item, 0)
@@ -2010,6 +2070,16 @@ Block
     $sc_4 = CmpEq %kind KIND_EDGE
     If $sc_4
       %col = Call 62(%item)
+    End
+    # written only because its id was approved: counted apart from imported/updated
+    $sc_ap = RegionLoad i64x1 2 G_APPROVED
+    $sc_isap = CmpEq $sc_ap 1
+    $sc_wi = CmpEq %col COL_IMPORTED
+    $sc_wu = CmpEq %col COL_UPDATED
+    $sc_w = MaskOr $sc_wi $sc_wu
+    $sc_pa = MaskAnd $sc_isap $sc_w
+    If $sc_pa
+      %col = COL_PII_ALLOWED
     End
     $sc_t = Call 56(%kind, %col, %item, %i)
     %i = Add %i 1
@@ -2180,6 +2250,7 @@ local %col = 1
 local %skip = 2
 local %pii = 3
 local %shown = 4
+local %allow = 5
 $rp_a = Call 31(J_FORMAT.off, J_FORMAT.len)
 $rp_am = RegionLoad i64x1 2 G_AM
 $rp_isam = CmpEq $rp_am 1
@@ -2214,6 +2285,7 @@ $rp_l2 = Call 32($rp_l1)
 # totals: "skipped" covers every reason except PII
 %skip = 0
 %pii = 0
+%allow = 0
 %kind = 0
 Block
   Loop
@@ -2228,7 +2300,10 @@ Block
     $rp_x1 = Sub $rp_r $rp_i
     $rp_x2 = Sub $rp_x1 $rp_u
     $rp_x3 = Sub $rp_x2 $rp_p
-    %skip = Add %skip $rp_x3
+    $rp_al = Call 66(%kind, COL_PII_ALLOWED)
+    %allow = Add %allow $rp_al
+    $rp_x4 = Sub $rp_x3 $rp_al
+    %skip = Add %skip $rp_x4
     %kind = Add %kind 1
     Br 0
   End
@@ -2237,6 +2312,8 @@ $rp_k0 = Call 31(J_SKIPPED.off, J_SKIPPED.len)
 $rp_k1 = Call 32(%skip)
 $rp_p0 = Call 31(J_PII.off, J_PII.len)
 $rp_p1 = Call 32(%pii)
+$rp_q0 = Call 31(J_PII_ALLOWED.off, J_PII_ALLOWED.len)
+$rp_q1 = Call 32(%allow)
 $rp_c = Call 31(J_COUNTS.off, J_COUNTS.len)
 %kind = 0
 %shown = 0
@@ -2643,6 +2720,8 @@ local %node = 10
 local %now = 11
 local %elen = 12
 local %openlen = 13
+local %aplen = 14
+local %allow = 15
 $rn_h = Call http_wire::init()
 $rn_j = Call json::init()
 %dblen = Call 73()
@@ -2650,6 +2729,8 @@ $rn_j = Call json::init()
 %elen = 0
 %fmt = 0
 %dry = 0
+%aplen = 0
+%allow = 0
 %idx = 1
 Block
   Loop
@@ -2667,7 +2748,9 @@ Block
     $rn_dr = Call 36(0, %alen, F_DRY.off, F_DRY.len)
     $rn_en = Call 36(0, %alen, F_ENTITY.off, F_ENTITY.len)
     $rn_v1 = Add $rn_db $rn_fm
-    $rn_v = Add $rn_v1 $rn_en
+    $rn_al = Call 36(0, %alen, F_ALLOW.off, F_ALLOW.len)
+    $rn_v2 = Add $rn_v1 $rn_en
+    $rn_v = Add $rn_v2 $rn_al
     $rn_hasv = CmpEq $rn_v 1
     If $rn_hasv
       %idx = Add %idx 1
@@ -2738,6 +2821,21 @@ Block
     If $rn_isdr
       %dry = 1
     End
+    $rn_isal = CmpEq $rn_al 1
+    If $rn_isal
+      $rn_again = CmpGt %aplen 0
+      If $rn_again
+        $rn_e14 = Call 34(E_ARGS.off, E_ARGS.len)
+        Return 2
+      End
+      %alen = SysArgv %idx 4 OFF_ALLOWP 3900
+      $rn_al0 = CmpLt %alen 1
+      If $rn_al0
+        $rn_e15 = Call 34(E_ARGS.off, E_ARGS.len)
+        Return 2
+      End
+      %aplen = Call 71(OFF_ALLOWP, %alen, 3900)
+    End
     $rn_opt1 = Add $rn_v $rn_dr
     $rn_pos = CmpEq $rn_opt1 0
     If $rn_pos
@@ -2770,6 +2868,32 @@ $rn_nofile = CmpLt %flen 1
 If $rn_nofile
   $rn_e7 = Call 34(E_ARGS.off, E_ARGS.len)
   Return 2
+End
+# the approval list is validated before the input or the database is touched
+$rn_want = CmpGt %aplen 0
+If $rn_want
+  $rn_isf = CmpEq %fmt 2
+  $rn_notf = MaskNot $rn_isf
+  If $rn_notf
+    $rn_e16 = Call 34(E_ALLOW_FMT.off, E_ALLOW_FMT.len)
+    Return 2
+  End
+  %allow = Call 75(%aplen)
+  $rn_a1 = CmpEq %allow -1
+  If $rn_a1
+    $rn_e17 = Call 34(E_ALLOW_READ.off, E_ALLOW_READ.len)
+    Return 1
+  End
+  $rn_a2 = CmpEq %allow -2
+  If $rn_a2
+    $rn_e18 = Call 34(E_ALLOW_EMPTY.off, E_ALLOW_EMPTY.len)
+    Return 1
+  End
+  $rn_a3 = CmpLt %allow 1
+  If $rn_a3
+    $rn_e19 = Call 34(E_ALLOW_BAD.off, E_ALLOW_BAD.len)
+    Return 1
+  End
 End
 %size = Call 68(OFF_FILE, %flen)
 $rn_fbad = CmpLt %size 1
@@ -2828,6 +2952,7 @@ If $rn_isam2
   RegionStore i64x1 2 G_AM 1
 End
 RegionStore i64x1 2 G_DRY %dry
+RegionStore i64x1 2 G_ALLOWN %allow
 RegionStore i64x1 2 G_ENTOPT %elen
 $rn_ns = SysClockGettime CLOCK_REALTIME
 %now = Div $rn_ns 1000000000
@@ -2943,3 +3068,178 @@ $rn_fail = Call 31(J_FAIL.off, J_FAIL.len)
 $rn_fl2 = Call 30()
 $rn_e13 = Call 34(E_COMMIT.off, E_COMMIT.len)
 End 1
+
+# ---------------------------------------------------------------- PII approval list
+
+# load_allow(path_len): copy the list to srv.rx[OFF_ALLOW..] -> its size,
+# or -1 unreadable/too large, -2 no id, -3 malformed. Path at srv.rx[OFF_ALLOWP..].
+# cli_import::load_allow
+Func 75
+local %plen = 0
+local %size = 1
+local %i = 2
+local %ch = 3
+local %line = 4
+local %ids = 5
+local %nx = 6
+%size = Call 68(OFF_ALLOWP, %plen)
+$la_neg = CmpLt %size 0
+$la_big = CmpGt %size MAX_ALLOW_FILE
+$la_bad = MaskOr $la_neg $la_big
+If $la_bad
+  Return -1
+End
+$la_zero = CmpEq %size 0
+If $la_zero
+  Return -2
+End
+$la_have = RegionLen 4
+$la_need = Add OFF_ALLOW MAX_ALLOW_FILE
+$la_small = CmpLt $la_have $la_need
+If $la_small
+  $la_gd = Sub $la_need $la_have
+  RegionGrow 4 $la_gd
+End
+%i = 0
+%line = 0
+%ids = 0
+Block
+  Loop
+    $la_lt = CmpLt %i %size
+    $la_dn = MaskNot $la_lt
+    BrIf $la_dn 1
+    $la_b = RegionLoad u8x1 0 %i
+    $la_dp = Add OFF_ALLOW %i
+    RegionStore u8x1 4 $la_dp $la_b
+    %ch = Cast $la_b
+    %i = Add %i 1
+    $la_nl = CmpEq %ch 10
+    If $la_nl
+      $la_some = CmpGt %line 0
+      If $la_some
+        %ids = Add %ids 1
+      End
+      %line = 0
+    Else
+      $la_cr = CmpEq %ch 13
+      If $la_cr
+        # CR only as part of CRLF
+        %nx = 10
+        $la_more = CmpLt %i %size
+        If $la_more
+          $la_nb = RegionLoad u8x1 0 %i
+          %nx = Cast $la_nb
+        End
+        $la_lf = CmpEq %nx 10
+        $la_stray = MaskNot $la_lf
+        If $la_stray
+          Return -3
+        End
+      Else
+        $la_w = Call 46(%ch)
+        $la_isw = CmpEq $la_w 1
+        $la_col = CmpEq %ch 58
+        $la_ok = MaskOr $la_isw $la_col
+        $la_no = MaskNot $la_ok
+        If $la_no
+          Return -3
+        End
+        %line = Add %line 1
+        $la_long = CmpGt %line 128
+        If $la_long
+          Return -3
+        End
+      End
+    End
+    Br 0
+  End
+End
+$la_tail = CmpGt %line 0
+If $la_tail
+  %ids = Add %ids 1
+End
+$la_none = CmpEq %ids 0
+If $la_none
+  Return -2
+End
+End %size
+
+# allowed(item, is_session) -> 1 if the record's own string id is exactly one line of the list.
+# A session is identified by id, else session_id; memories and lessons by id only.
+# cli_import::allowed
+Func 76
+local %item = 0
+local %sess = 1
+local %n = 2
+local %len = 3
+local %i = 4
+local %m = 5
+local %ok = 6
+local %ch = 7
+%n = RegionLoad i64x1 2 G_ALLOWN
+$al_off = CmpLt %n 1
+If $al_off
+  Return 0
+End
+$al_f1 = Call 39(%item, K_ID.off, K_ID.len)
+%len = Call 38($al_f1, OFF_ID, 129)
+$al_no = CmpLt %len 1
+$al_s = CmpEq %sess 1
+$al_fb = MaskAnd $al_no $al_s
+If $al_fb
+  $al_f2 = Call 39(%item, K_SESSION_ID.off, K_SESSION_ID.len)
+  %len = Call 38($al_f2, OFF_ID, 129)
+End
+$al_none = CmpLt %len 1
+If $al_none
+  Return 0
+End
+%i = 0
+%m = 0
+%ok = 1
+Block
+  Loop
+    $al_gt = CmpGt %i %n
+    BrIf $al_gt 1
+    %ch = 10
+    $al_in = CmpLt %i %n
+    If $al_in
+      $al_p = Add OFF_ALLOW %i
+      $al_b = RegionLoad u8x1 4 $al_p
+      %ch = Cast $al_b
+    End
+    %i = Add %i 1
+    $al_nl = CmpEq %ch 10
+    $al_cr = CmpEq %ch 13
+    $al_end = MaskOr $al_nl $al_cr
+    If $al_end
+      $al_okk = CmpEq %ok 1
+      $al_full = CmpEq %m %len
+      $al_hit = MaskAnd $al_okk $al_full
+      If $al_hit
+        Return 1
+      End
+      If $al_nl
+        %m = 0
+        %ok = 1
+      End
+    Else
+      $al_live = CmpEq %ok 1
+      $al_room = CmpLt %m %len
+      $al_cmp = MaskAnd $al_live $al_room
+      %ok = 0
+      If $al_cmp
+        $al_ip = Add OFF_ID %m
+        $al_ib = RegionLoad u8x1 4 $al_ip
+        $al_ic = Cast $al_ib
+        $al_eq = CmpEq $al_ic %ch
+        If $al_eq
+          %ok = 1
+          %m = Add %m 1
+        End
+      End
+    End
+    Br 0
+  End
+End
+End 0
