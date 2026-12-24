@@ -58,17 +58,20 @@ fi
 echo "==> serve --data-dir: tenant database write and read"
 data="$TMP_DIR/tenants"
 port=$((20000 + RANDOM % 20000))
-"$NEPD_BIN" serve --data-dir "$data" --listen "127.0.0.1:$port" >"$TMP_DIR/serve.log" 2>&1 &
-SERVER_PID=$!
-up=0
-for _ in $(seq 1 50); do
-  if curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
-    up=1
-    break
-  fi
-  sleep 0.2
-done
-[[ $up == 1 ]] || { cat "$TMP_DIR/serve.log" >&2; fail "server did not become healthy"; }
+start_server() {
+  "$NEPD_BIN" serve --data-dir "$data" --listen "127.0.0.1:$port" >"$TMP_DIR/serve.log" 2>&1 &
+  SERVER_PID=$!
+  local up=0 _
+  for _ in $(seq 1 50); do
+    if curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+      up=1
+      break
+    fi
+    sleep 0.2
+  done
+  [[ $up == 1 ]] || { cat "$TMP_DIR/serve.log" >&2; fail "server did not become healthy"; }
+}
+start_server
 post() {
   curl -sS -X POST "http://127.0.0.1:$port$1" -H 'Content-Type: application/json' -d "$2"
 }
@@ -78,8 +81,19 @@ out="$(post /v1/recall '{"tenant_id":"acme","entity_id":"smoke_entity","query":"
 printf '%s\n' "$out"
 grep -q 'shelf nine' <<<"$out" || { cat "$TMP_DIR/serve.log" >&2; fail "tenant recall did not return the fact"; }
 [[ -f "$data/acme.db" ]] || fail "tenant database file was not created"
-# Second request against an existing tenant file takes the stat-an-existing-file path.
+# After a restart, opening the tenant stats the existing file and must accept it.
+kill "$SERVER_PID"
+wait "$SERVER_PID" 2>/dev/null || true
+start_server
 out="$(post /v1/recall '{"tenant_id":"acme","entity_id":"smoke_entity","query":"green kettle"}')"
-grep -q 'shelf nine' <<<"$out" || fail "second tenant recall failed"
+grep -q 'shelf nine' <<<"$out" || { cat "$TMP_DIR/serve.log" >&2; fail "existing tenant file was not reopened"; }
+
+echo "==> serve --data-dir rejects a symlinked tenant database"
+ln -s "$data/acme.db" "$data/linked.db"
+out="$(post /v1/recall '{"tenant_id":"linked","entity_id":"smoke_entity","query":"green kettle"}')"
+printf '%s\n' "$out"
+if grep -q 'shelf nine' <<<"$out"; then
+  fail "symlinked tenant database was opened"
+fi
 
 echo "PASS: portable smoke test"
