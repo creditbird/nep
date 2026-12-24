@@ -575,7 +575,8 @@ End
 # - mode 1 ('`' precedes "bearer") and mode 2 (bare "bearer `...`"): require a backtick
 #   wrapper AND token-like shape (either mixed-case + digits with len>=15 & digits>=2 or
 #   len>=24 & digits>=1, or single-case + >=4 digits with len>=16 & no dots) so technical
-#   notes such as `config.yaml.v2` or `BearerV2Config` are not rejected.
+#   notes such as `config.yaml.v2` or `BearerV2Config` are not rejected. For the second
+#   shape, trailing dots (sentence punctuation) count neither as length nor as dots.
 #
 # Placeholder rules (header mode, only when digit-free, len<=32, and no . ~ + / =):
 # - Filler-only tokens (composed solely of x X . - _): allowed (e.g. xxxxxxxxxxxx, xxx...).
@@ -615,6 +616,8 @@ local %bridges = 26
 local %iter = 27
 local %bridged = 28
 local %stop_tok = 29
+local %tail = 30
+local %core = 31
 %outer_q = BitAnd %outer_spec 255
 %outer_esc = 0
 $f6b_oesc = CmpGt %outer_spec 255
@@ -826,6 +829,7 @@ End
 %solid = 0
 %first_ch = 0
 %last_ch = 0
+%tail = 0
 %iter = 0
 Block
   Loop proof=3
@@ -931,7 +935,10 @@ Block
       End
       If $f6b_dot
         %dots = Add %dots 1
+        %tail = Add %tail 1
         %other_sym = 1
+      Else
+        %tail = 0
       End
       $f6b_os0 = MaskOr $f6b_til $f6b_pl
       $f6b_os1 = MaskOr $f6b_sl $f6b_eq
@@ -1041,8 +1048,10 @@ If $f6b_bare
   # Shape 2: single-case + >=4 digits + len>=16 + no dots (hex / opaque tokens)
   $f6b_al = MaskOr $f6b_hu $f6b_hl
   $f6b_d4 = CmpGt %digits 3
-  $f6b_n16 = CmpGt %n 15
-  $f6b_ndot = CmpEq %dots 0
+  # Trailing dots are sentence punctuation: neither token length nor a file-name dot
+  %core = Sub %n %tail
+  $f6b_n16 = CmpGt %core 15
+  $f6b_ndot = CmpEq %dots %tail
   $f6b_s2a = MaskAnd $f6b_al $f6b_d4
   $f6b_s2b = MaskAnd $f6b_n16 $f6b_ndot
   $f6b_sh2 = MaskAnd $f6b_s2a $f6b_s2b
