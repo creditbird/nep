@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Regression suite for NEP #37: memories saved through MCP (HTTP POST /mcp and stdio
 # `nepd mcp`) must be embedded the same way as POST /v1/ingest.
+# NEP #50: a burst larger than the embed pipeline, and a stdio session that ends right
+# after a save, must not lose embeddings; a failed embedding must be reported.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,7 +26,7 @@ VEC = [0.9, 0.4, 0.1, 0.05, 0.0, 0.0, 0.0, 0.0]
 # Shares no word with any stored text, so a hit can only come from vector search.
 VECTOR_ONLY_QUERY = "which marine creature glows underwater"
 
-emb_mode = ["ok"]          # ok | fail | hang
+emb_mode = ["ok"]          # ok | slow | fail | hang
 emb_texts = []
 emb_lock = threading.Lock()
 
@@ -40,6 +42,8 @@ class Embedder(http.server.BaseHTTPRequestHandler):
         mode = emb_mode[0]
         if mode == "hang":
             time.sleep(3)
+        if mode == "slow":
+            time.sleep(0.002)
         status = 500 if mode == "fail" else 200
         body = json.dumps({"embeddings": [VEC]}).encode()
         try:
@@ -238,12 +242,98 @@ for mode in ("fail", "hang"):
                 {"action": "ADD", "tier": "episodic", "fact_text": "Umbrella stays at the front desk"}]})
             assert time.time() - t0 < 1.0, f"{mode}: {ent} save waited for the embedder"
             results.append((ent, ids))
-        time.sleep(1.5)
+        wanted = [f"memory_id={ids[0]} code=-" for _, ids in results]
+        log = os.path.join(TMP, mode + ".log")
+        deadline = time.time() + 10
+        while not all(w in open(log).read() for w in wanted):
+            assert time.time() < deadline, (mode, "embedding failure not reported", wanted, open(log).read())
+            time.sleep(0.05)
+        assert "nepd: embed failed, tenant=" in open(log).read()
         for ent, ids in results:
             assert rows(db, ids)[0][2] is None, (mode, ent)
             st, raw = http_req(port, "POST", "/v1/recall", json.dumps({"entity_id": ent, "query": "umbrella"}))
             assert st == 200 and ids[0] in [h["id"] for h in json.loads(raw)["hits"]], (mode, ent, raw)
 print("    PASS: failing or hanging embedder never loses or delays a save")
+
+# More tenants than pool slots, saved concurrently while the embedder lags: more jobs than
+# the debounce channels hold, so none may be dropped.
+emb_mode[0] = "slow"
+data_dir = os.path.join(TMP, "tenants")
+os.mkdir(data_dir)
+TENANTS, CLIENTS, SAVES = 8, 16, 2400
+port = free_port()
+with open(os.path.join(TMP, "tenants.log"), "wb") as out:
+    proc = subprocess.Popen([BIN, "serve", "--data-dir", data_dir, "--tenant-pool-size", "1",
+                             "--listen", f"127.0.0.1:{port}"] + EMBED_ARGS,
+                            stdout=out, stderr=subprocess.STDOUT, env=ENV)
+
+
+def tenant_counts():
+    total = embedded = 0
+    for t in range(TENANTS):
+        path = os.path.join(data_dir, f"t{t}.db")
+        with contextlib.closing(sqlite3.connect(path, timeout=5)) as con:
+            a, b = con.execute("SELECT COUNT(*), COUNT(embedding) FROM memories").fetchone()
+        total += a
+        embedded += b
+    return total, embedded
+
+
+try:
+    deadline = time.time() + 5
+    while True:
+        try:
+            if http_req(port, "GET", "/health")[0] == 200:
+                break
+        except OSError:
+            pass
+        assert proc.poll() is None and time.time() < deadline
+        time.sleep(0.02)
+    statuses = []
+
+    def client(c):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        for i in range(c, SAVES, CLIENTS):
+            conn.request("POST", "/v1/ingest", json.dumps({"entity_id": "e", "facts": [
+                {"action": "ADD", "tier": "episodic", "fact_text": f"Burst note number {i}"}]}),
+                {"Content-Type": "application/json", "X-Tenant-Id": f"t{i % TENANTS}"})
+            res = conn.getresponse()
+            res.read()
+            statuses.append(res.status)
+        conn.close()
+
+    threads = [threading.Thread(target=client, args=(c,)) for c in range(CLIENTS)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert statuses == [202] * SAVES, sorted(set(statuses))
+    last, stalled = -1, time.time()
+    while True:
+        total, embedded = tenant_counts()
+        if embedded == SAVES:
+            break
+        if embedded != last:
+            last, stalled = embedded, time.time()
+        assert time.time() - stalled < 3, f"burst: {embedded} of {total} records embedded"
+        time.sleep(0.1)
+finally:
+    proc.terminate()
+    proc.wait(timeout=5)
+print(f"    PASS: {SAVES} concurrent saves across {TENANTS} tenants with a pool of 1 are all embedded")
+
+# A stdio client that closes stdin right after saving still gets its embeddings.
+emb_mode[0] = "ok"
+db = os.path.join(TMP, "stdio-eof.db")
+lines = "".join(rpc({"entity_id": "eof", "content": f"Parting note number {i}"}) + "\n" for i in range(20))
+done = subprocess.run([BIN, "mcp", "--db", db] + EMBED_ARGS, input=lines.encode(), capture_output=True,
+                      env=ENV, timeout=60)
+assert done.returncode == 0, done.stderr
+ids = [i for line in done.stdout.splitlines() for i in tool_result(line)["memory_ids"]]
+assert len(ids) == 20, ids
+missing = [r[0] for r in rows(db, ids) if r[2] is None]
+assert not missing, f"stdio EOF: no embedding for {missing}"
+print("    PASS: stdio nepd mcp finishes queued embeddings before exit")
 
 # No embedder configured: unchanged.
 with daemon("off", []) as (port, db):

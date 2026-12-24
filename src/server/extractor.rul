@@ -213,6 +213,7 @@ export func nep_ext::qd_deactivate 79
 export func nep_ext::apply_deadline 80
 export func nep_ext::qd_mirror_mem 84
 export func nep_ext::post_ingest 85
+export func nep_ext::load_mem_text 86
 
 # libc FFI imports (all worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getaddrinfo" params=ptr_nul,ptr_nul,ptr_ro,ptr_mut ret=i64 worker_safe=true
@@ -252,6 +253,7 @@ data seg 0 {
   Q_EXT_SUM = "SELECT summary_text FROM entity_summaries WHERE entity_id = ?1"
   Q_EXT_MEMS = "SELECT id, tier, fact_text FROM memories WHERE entity_id = ?1 AND valid_until IS NULL ORDER BY id DESC LIMIT 20"
   Q_EXT_EMB = "SELECT embedding FROM memories WHERE id = ?1 AND embedding IS NOT NULL"
+  Q_EXT_TEXT = "SELECT entity_id, fact_text FROM memories WHERE id = ?1 AND embedding IS NULL"
   S_HEX = "0123456789abcdef"
   S_U00 = "\\u00"
   J_MODEL_PFX = "{\"model\":\""
@@ -394,6 +396,7 @@ proof auto rule=func_sig target=nep_ext::qd_deactivate lo=2 hi=i64,i64 witness=i
 proof auto rule=func_sig target=nep_ext::apply_deadline lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep_ext::qd_mirror_mem lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_ext::post_ingest lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_ext::load_mem_text lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=5 pre=owned post=owned
@@ -486,6 +489,7 @@ func_region_effect func=nep_ext::qd_deactivate slots=0..=16 pre=owned post=owned
 func_region_effect func=nep_ext::apply_deadline slot=0 pre=owned post=owned
 func_region_effect func=nep_ext::qd_mirror_mem slots=0..=16,18..=21 pre=owned post=owned
 func_region_effect func=nep_ext::post_ingest slots=0..=10,14,15 pre=owned post=owned
+func_region_effect func=nep_ext::load_mem_text slots=0,14,18..=21 pre=owned post=owned
 
 # ============================================================================
 # Local Helpers (35..60)
@@ -4510,4 +4514,105 @@ If $f85_non2xx
   End
 End
 Return %rc
+End
+
+# Func 86: nep_ext::load_mem_text(mem_id) -> ent_len * 100000 + text_len | 0 (nothing to embed) | <0
+# Reads one memory that still has no embedding from the selected tenant reader, for the background embedder:
+# entity_id goes to ext.buf[OFF_UPD_ENT..], fact_text to nep.scratch_a.
+Func nep_ext::load_mem_text
+local %mem_id = 0
+local %rc = 1
+local %i = 2
+local %el = 3
+local %tl = 4
+
+$f86_db = RegionLoad i64x1 18 0
+$f86_dbz = CmpEq $f86_db 0
+If $f86_dbz
+  Return -1
+End
+$f86_sl = RegionLen 19
+$f86_ssm = CmpLt $f86_sl 256
+If $f86_ssm
+  $f86_sgr = Sub 256 $f86_sl
+  RegionGrow 19 $f86_sgr
+End
+%i = 0
+Block
+  Loop
+    $f86_q = CmpLt %i Q_EXT_TEXT.len
+    $f86_d = MaskNot $f86_q
+    BrIf $f86_d 1
+    $f86_s = Add Q_EXT_TEXT.off %i
+    $f86_b = ConstDataLoad u8x1 0 $f86_s
+    RegionStore u8x1 19 %i $f86_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call sqlitx::prepare(Q_EXT_TEXT.len, STMT_EXT_EMB)
+$f86_pbad = CmpEq %rc 0
+$f86_pfail = MaskNot $f86_pbad
+If $f86_pfail
+  Return -2
+End
+_ = Call 81(STMT_EXT_EMB, 1, %mem_id)
+%rc = Call sqlitx::step(STMT_EXT_EMB)
+$f86_row = CmpEq %rc SQLITE_ROW
+$f86_norow = MaskNot $f86_row
+If $f86_norow
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+  Return 0
+End
+%el = Call sqlitx::column_text(STMT_EXT_EMB, 0)
+$f86_e0 = CmpLt %el 1
+$f86_e1 = CmpGt %el 256
+$f86_eb = MaskOr $f86_e0 $f86_e1
+If $f86_eb
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+  Return -3
+End
+%i = 0
+Block
+  Loop
+    $f86_c0 = CmpLt %i %el
+    $f86_d0 = MaskNot $f86_c0
+    BrIf $f86_d0 1
+    $f86_eby = RegionLoad u8x1 20 %i
+    $f86_edp = Add OFF_UPD_ENT %i
+    RegionStore u8x1 0 $f86_edp $f86_eby
+    %i = Add %i 1
+    Br 0
+  End
+End
+%tl = Call sqlitx::column_text(STMT_EXT_EMB, 1)
+$f86_t0 = CmpLt %tl 1
+$f86_t1 = CmpGt %tl 65536
+$f86_tb = MaskOr $f86_t0 $f86_t1
+If $f86_tb
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+  Return -4
+End
+$f86_al = RegionLen 14
+$f86_asm = CmpLt $f86_al %tl
+If $f86_asm
+  $f86_agr = Sub %tl $f86_al
+  RegionGrow 14 $f86_agr
+End
+%i = 0
+Block
+  Loop
+    $f86_c1 = CmpLt %i %tl
+    $f86_d1 = MaskNot $f86_c1
+    BrIf $f86_d1 1
+    $f86_tby = RegionLoad u8x1 20 %i
+    RegionStore u8x1 14 %i $f86_tby
+    %i = Add %i 1
+    Br 0
+  End
+End
+_ = Call sqlitx::finalize(STMT_EXT_EMB)
+$f86_hi = Mul %el 100000
+$f86_res = Add $f86_hi %tl
+Return $f86_res
 End

@@ -70,6 +70,11 @@ CREATE INDEX IF NOT EXISTS idx_memories_superseded
     ON memories(superseded_by)
     WHERE superseded_by IS NOT NULL;
 
+-- Duplicate lookup for content-only saves (NEP #35).
+CREATE INDEX IF NOT EXISTS idx_memories_text
+    ON memories(entity_id, fact_text)
+    WHERE valid_until IS NULL;
+
 -- ============================================================================
 -- 4. Full-Text Search Index for Memories (SQLite FTS5)
 -- ============================================================================
