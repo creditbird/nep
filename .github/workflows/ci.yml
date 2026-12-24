@@ -141,8 +141,22 @@ jobs:
       - name: Portable smoke test (same script as the macOS job)
         run: ./tests/smoke_portable.sh
 
-      - name: Cross-compile nepd (4 targets, format check)
-        run: ./scripts/build.sh cross
+      - name: Cross-compile nepd (4 targets, format and import checks)
+        run: |
+          set -euo pipefail
+          if ! command -v llvm-objdump >/dev/null 2>&1 && ! ls /usr/bin/llvm-objdump-* >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends llvm
+          fi
+          ./scripts/build.sh cross
+
+      - name: Upload the Windows executable for the import check
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nep-windows-unsupported
+          path: build/nepd-x86_64-windows.exe
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Shared library (C-ABI) and harness
         run: ./scripts/build.sh shared
@@ -209,3 +223,28 @@ jobs:
 
       - name: Smoke test (--version, save/recall, sync-canonical, serve)
         run: ./tests/smoke_portable.sh
+
+  windows-imports:
+    name: Windows import resolution (unsupported target)
+    needs: verify-and-test
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download the cross-built executable
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nep-windows-unsupported
+
+      - name: Resolve listed system imports on this host
+        run: python scripts/windows_imports.py
+
+      - name: Record what the executable does at launch
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\nepd-x86_64-windows.exe -ArgumentList '--version' -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(30000)) { $p.Kill(); Write-Output 'timed out after 30 s' }
+          else { Write-Output ('exit code 0x{0:X8}' -f $p.ExitCode) }
+          exit 0
