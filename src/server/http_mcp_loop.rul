@@ -51,6 +51,7 @@ const CFG_CANON_DIR = 256512
 const MCP_LINE_BUF = 524288
 const MCP_LINE_CAP = 500000
 const MCP_PUMP_MAX = 1200
+const MCP_RECALL_MAX_BODY = 160000
 const CONN_META_STRIDE = 8
 const IO_EV_OFF = 256
 
@@ -1351,6 +1352,14 @@ local %rmode = 27
 local %mbase = 28
 local %erc = 29
 local %qdn = 30
+local %is_mcp = 31
+local %packed_base = 32
+local %avail_k = 33
+local %lo = 34
+local %hi = 35
+local %best_k = 36
+local %last_k = 37
+local %mid_k = 38
 
 %qdn = 0
 %boff = RegionLoad i64x1 6 META_BODY_OFF
@@ -1684,8 +1693,7 @@ End
 
 $f46_ns = SysClockGettime CLOCK_REALTIME
 %now_sec = Div $f46_ns 1000000000
-$f46_sh = Shl %top_k 16
-%packed = BitOr %q_dim $f46_sh
+%packed_base = %q_dim
 # --- WAVE4: Qdrant hit list handed over by the async worker (replay only): count in nep.top_k[511] -> packed bits 32.. ---
 $wq_rd = CmpEq %skip_emb 1
 If $wq_rd
@@ -1699,10 +1707,70 @@ $wq_qa = MaskAnd $wq_qn1 $wq_qn2
 $wq_qok = MaskAnd $wq_qa $wq_qpos
 If $wq_qok
   $wq_qsh = Shl %qdn 32
-  %packed = BitOr %packed $wq_qsh
+  %packed_base = BitOr %packed_base $wq_qsh
+End
+$f46_sh = Shl %top_k 16
+%packed = BitOr %packed_base $f46_sh
+
+RegionStore i64x1 23 TOPK_ACTUAL_K_IDX 0
+%resp_len = Call nep_repo::recall(%elen, %qlen, %packed, %now_sec)
+
+# For MCP memory_recall, fit the largest hit prefix within MCP_RECALL_MAX_BODY
+# instead of failing with response_too_large; if even 1 hit exceeds it, keep 1 hit.
+%is_mcp = Call 65(%slot, TAIL_MCP_FLAG)
+$f46_mcp1 = CmpEq %is_mcp 1
+If $f46_mcp1
+  $f46_rneg = CmpLt %resp_len 0
+  $f46_rbig = CmpGt %resp_len MCP_RECALL_MAX_BODY
+  $f46_rfit = MaskOr $f46_rneg $f46_rbig
+  If $f46_rfit
+    %avail_k = RegionLoad i64x1 23 TOPK_ACTUAL_K_IDX
+    $f46_gt1 = CmpGt %avail_k 1
+    If $f46_gt1
+      %lo = 1
+      %hi = Sub %avail_k 1
+      %best_k = 0
+      %last_k = %avail_k
+      Block
+        Loop
+          $f46_bs_gt = CmpGt %lo %hi
+          BrIf $f46_bs_gt 1
+          $f46_bs_sum = Add %lo %hi
+          %mid_k = Div $f46_bs_sum 2
+          $f46_msh = Shl %mid_k 16
+          %packed = BitOr %packed_base $f46_msh
+          RegionStore i64x1 23 TOPK_ACTUAL_K_IDX 0
+          %resp_len = Call nep_repo::recall(%elen, %qlen, %packed, %now_sec)
+          %last_k = %mid_k
+          $f46_ok0 = CmpLt %resp_len 0
+          $f46_ok1 = MaskNot $f46_ok0
+          $f46_ok2 = CmpGt %resp_len MCP_RECALL_MAX_BODY
+          $f46_ok3 = MaskNot $f46_ok2
+          $f46_ok = MaskAnd $f46_ok1 $f46_ok3
+          If $f46_ok
+            %best_k = %mid_k
+            %lo = Add %mid_k 1
+          Else
+            %hi = Sub %mid_k 1
+          End
+          Br 0
+        End
+      End
+      $f46_has_b = CmpGt %best_k 0
+      If $f46_has_b
+        $f46_need_re = CmpEq %last_k %best_k
+        $f46_do_re = MaskNot $f46_need_re
+        If $f46_do_re
+          $f46_bsh = Shl %best_k 16
+          %packed = BitOr %packed_base $f46_bsh
+          RegionStore i64x1 23 TOPK_ACTUAL_K_IDX 0
+          %resp_len = Call nep_repo::recall(%elen, %qlen, %packed, %now_sec)
+        End
+      End
+    End
+  End
 End
 
-%resp_len = Call nep_repo::recall(%elen, %qlen, %packed, %now_sec)
 $f46_err = CmpLt %resp_len 0
 If $f46_err
   Call http_wire::write_error(500, 5)
