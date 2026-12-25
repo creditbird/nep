@@ -70,6 +70,7 @@ sqlite3.dll sqlite3_column_double
 sqlite3.dll sqlite3_column_int64
 sqlite3.dll sqlite3_column_text
 sqlite3.dll sqlite3_column_type
+sqlite3.dll sqlite3_db_filename
 sqlite3.dll sqlite3_exec
 sqlite3.dll sqlite3_finalize
 sqlite3.dll sqlite3_initialize
@@ -77,6 +78,7 @@ sqlite3.dll sqlite3_open_v2
 sqlite3.dll sqlite3_prepare_v2
 sqlite3.dll sqlite3_reset
 sqlite3.dll sqlite3_step
+sqlite3.dll sqlite3_wal_checkpoint_v2
 ucrtbase.dll __errno_location unresolved
 ucrtbase.dll access unresolved
 ucrtbase.dll chmod unresolved
