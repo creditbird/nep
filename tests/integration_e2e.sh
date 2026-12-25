@@ -874,6 +874,13 @@ shapes = [
     ("your- mixed", "Authorization: Bearer your-AbCdEfGhIjKlMn"),
     ("caps base64", "Authorization: Bearer ABCDEFGH_IJKLMNOP+QRST=="),
 ]
+# Issue #60: wrappers around a bare backticked bearer value (fake token)
+tk = "0123456789abcdef" * 2
+shapes += [(f"#60 {i}", "use Bear" + "er " + w) for i, w in enumerate([
+    f"(`{tk}`)", f"[`{tk}`]", f"<`{tk}`>", f"{{`{tk}`}}", f"`({tk})`", f'`"{tk}"`', f"\"`{tk}`\"", f"'`{tk}`'",
+    f"**`{tk}`**", f"__`{tk}`__", f"~~`{tk}`~~", f"*(`{tk}`)*",
+])]
+shapes += [("#60 emphasised word", "**Bear" + f"er** `{tk}`"), ("#60 inside span", "`Bear" + f"er ({tk})`")]
 for label, text in shapes:
     for payload in (
         {"entity_id": "cust_pii19", "raw_content": text},
@@ -891,6 +898,13 @@ placeholders = [
     "Authorization: |\n  Bearer YOUR_TOKEN",
     "Authorization: Bearer your-bearer-token",
     "Authorization: Bearer API_ACCESS_TOKEN",
+]
+sha, uid = "0123456789abcdef" * 2, "01234567-89ab-cdef-0123-456789abcdef"
+placeholders += [
+    f"commit (`{sha}`)", f"request (`{uid}`)", f'commit "`{sha}`"', f"build **`{sha}`**",
+    f"Bear" + f"er ({sha})", "Bear" + f'er "{sha}"', "Bear" + f"er **{sha}**",
+    "Bear" + "er (`config.yaml.v2`)", "Bear" + "er **`BearerV2Config`**", "Bear" + "er `{access_token}`",
+    "Bear" + f"er tokens (`{sha}`)",
 ]
 for i, text in enumerate(placeholders):
     st, raw = req("POST", "/v1/ingest", json.dumps({"entity_id": "cust_ph19", "facts": [{"action": "ADD", "fact_text": f"doc {i}: {text}"}]}))

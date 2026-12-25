@@ -572,7 +572,8 @@ End
 # - mode 0: after an Authorization header name (outer_spec = outer_q | (outer_esc << 8) tracks
 #   an enclosing quote so closing quotes can bridge string concatenation while non-enclosing
 #   quotes match quoted tokens like Bearer "tok" or f-string literals like Bearer {'tok'}).
-# - mode 1 ('`' precedes "bearer") and mode 2 (bare "bearer `...`"): require a backtick
+# - mode 1 ('`' precedes "bearer") and mode 2 (bare "bearer `...`"): brackets, quotes and
+#   emphasis marks are skipped on either side of the backtick; require a backtick
 #   wrapper AND token-like shape (either mixed-case + digits with len>=15 & digits>=2 or
 #   len>=24 & digits>=1, or single-case + >=4 digits with len>=16 & no dots) so technical
 #   notes such as `config.yaml.v2` or `BearerV2Config` are not rejected. For the second
@@ -704,6 +705,43 @@ Block
       $f6b_btok = MaskAnd $f6b_hw $f6b_ok_bt_outer
       If $f6b_btok
         %tick = 1
+        %step = 1
+      End
+    End
+    # Bare mode (#60): brackets, quotes and emphasis around "bearer" or the backtick do not
+    # hide the value. '_' and '~' are token characters, so they are skipped only before
+    # the backtick.
+    $f6b_wm0 = CmpEq %mode 0
+    $f6b_wm = MaskNot $f6b_wm0
+    If $f6b_wm
+      $f6b_wpo = CmpEq %c 40
+      $f6b_wpc = CmpEq %c 41
+      $f6b_wso = CmpEq %c 91
+      $f6b_wsc = CmpEq %c 93
+      $f6b_wbo = CmpEq %c 123
+      $f6b_wbc = CmpEq %c 125
+      $f6b_wlt = CmpEq %c 60
+      $f6b_wgt = CmpEq %c 62
+      $f6b_wdq = CmpEq %c 34
+      $f6b_wsq = CmpEq %c 39
+      $f6b_wst = CmpEq %c 42
+      $f6b_w_0 = MaskOr $f6b_wpo $f6b_wpc
+      $f6b_w_1 = MaskOr $f6b_wso $f6b_wsc
+      $f6b_w_2 = MaskOr $f6b_wbo $f6b_wbc
+      $f6b_w_3 = MaskOr $f6b_wlt $f6b_wgt
+      $f6b_w_4 = MaskOr $f6b_wdq $f6b_wsq
+      $f6b_w_5 = MaskOr $f6b_w_0 $f6b_w_1
+      $f6b_w_6 = MaskOr $f6b_w_2 $f6b_w_3
+      $f6b_w_7 = MaskOr $f6b_w_4 $f6b_wst
+      $f6b_w_8 = MaskOr $f6b_w_5 $f6b_w_6
+      $f6b_wrap = MaskOr $f6b_w_7 $f6b_w_8
+      $f6b_wus = CmpEq %c 95
+      $f6b_wti = CmpEq %c 126
+      $f6b_wem = MaskOr $f6b_wus $f6b_wti
+      $f6b_wnt = CmpEq %tick 0
+      $f6b_wem0 = MaskAnd $f6b_wem $f6b_wnt
+      $f6b_wany = MaskOr $f6b_wrap $f6b_wem0
+      If $f6b_wany
         %step = 1
       End
     End
