@@ -21,6 +21,7 @@ kernel32.dll Sleep
 kernel32.dll VirtualAlloc
 kernel32.dll VirtualFree
 kernel32.dll VirtualProtect
+kernel32.dll WaitForSingleObject
 kernel32.dll WideCharToMultiByte
 kernel32.dll WriteFile
 libcrypto-3-x64.dll BIO_ctrl_pending
@@ -63,6 +64,7 @@ sqlite3.dll sqlite3_bind_text
 sqlite3.dll sqlite3_busy_timeout
 sqlite3.dll sqlite3_changes
 sqlite3.dll sqlite3_clear_bindings
+sqlite3.dll sqlite3_close
 sqlite3.dll sqlite3_close_v2
 sqlite3.dll sqlite3_column_blob
 sqlite3.dll sqlite3_column_bytes
@@ -77,7 +79,9 @@ sqlite3.dll sqlite3_initialize
 sqlite3.dll sqlite3_open_v2
 sqlite3.dll sqlite3_prepare_v2
 sqlite3.dll sqlite3_reset
+sqlite3.dll sqlite3_sleep
 sqlite3.dll sqlite3_step
+sqlite3.dll sqlite3_wal_autocheckpoint
 sqlite3.dll sqlite3_wal_checkpoint_v2
 ucrtbase.dll __errno_location unresolved
 ucrtbase.dll access unresolved
