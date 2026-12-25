@@ -73,10 +73,8 @@ try:
             try: opened.append(os.readlink(f"{fds}/{f}"))
             except OSError: pass
         mains = [p for p in opened if p.endswith(".db")]
-        # Replaced connections are closed late while the thread is inside a slow sync, and SQLite keeps
-        # their descriptors for reuse, so the count is not exact. Never closing them would leave one
-        # per eviction, about 60 here.
-        assert len(mains) <= 40, mains
+        # writer + checkpoint connection for each of 2 slots; readers are not used here
+        assert len(mains) <= 4, mains
     for t in tenants:
         con = sqlite3.connect(dbs(t))
         want = 20 if t in tenants[-2:] else 10

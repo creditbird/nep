@@ -1,6 +1,6 @@
 # NEP Wave 3: Multi-Tenant Single-Writer SQLite Worker Task & Bounded MPMC Channel IPC
 # Capability: cap TASK|NET|CLOCK|FFI|FS_READ|STDIO|DIVERGE
-# (5 exported regions: srv.writer_pkt, srv.resp_pkt, srv.wal_buf, srv.wal_state, srv.ckpt_db)
+# (6 exported regions: srv.writer_pkt, srv.resp_pkt, srv.wal_buf, srv.wal_state, srv.ckpt_db, srv.ckpt_evbuf)
 #
 # WAL size limit (#51): SQLite's auto-checkpoint cannot restart the WAL while a long-lived
 # reader holds an old snapshot, so the file grows without bound. Before a write operation the
@@ -71,6 +71,7 @@ const CHAN_REQ = 0
 const CHAN_RESP = 1
 const CHAN_EXT_WRITER_ACK = 2
 const CHAN_CKPT = 3
+const CHAN_CKPT_ACK = 5
 # Closed by the writer thread once its connections are closed
 const CHAN_STOPPED = 4
 
@@ -91,9 +92,12 @@ const WAL_DB_BASE = 16
 const WAL_NEXT_BASE = 32
 const WAL_REFUSING_BASE = 48
 const CKPT_RESTART = 2
-# Checkpoint thread: srv.ckpt_db (i64) holds one connection per tenant pool slot; a message on
-# CHAN_CKPT is (slot << 56) | connection
+# Checkpoint thread: srv.ckpt_db (i64) holds one connection per tenant pool slot, then an epoll event
+# pair; srv.ckpt_evbuf takes the eventfd counter. A message on CHAN_CKPT is (slot << 56) | connection;
+# the writer waits for the answer on CHAN_CKPT_ACK, so a replaced connection is closed before it goes on
 const CKPT_SLOTS = 16
+const CKPT_REGION_CAP = 18
+const CKPT_EV_OFF = 16
 const CKPT_HANDLE_MASK = 72057594037927935
 const CKPT_INTERVAL_MS = 100
 const CKPT_BACKSTOP_PAGES = 16384
@@ -101,6 +105,8 @@ const CKPT_BACKSTOP_PAGES = 16384
 const CKPT_OPEN_FLAGS = 32770
 const CLOCK_MONOTONIC = 1
 const EFD_FLAGS = 526336
+const EPOLLIN = 1
+const EPOLL_CTL_ADD = 1
 
 const OP_INIT_POOL = 1
 const OP_INGEST = 2
@@ -117,6 +123,7 @@ chan 1 cap=1024 kind=region:u8 max=65536
 chan 2 cap=256 kind=i64
 chan 3 cap=64 kind=i64
 chan 4 cap=1 kind=i64
+chan 5 cap=1 kind=i64
 
 # 2 exported regions owned by this module (0 new regions)
 export region srv.writer_pkt 0
@@ -124,6 +131,7 @@ export region srv.resp_pkt 1
 export region srv.wal_buf 14
 export region srv.wal_state 15
 export region srv.ckpt_db 16
+export region srv.ckpt_evbuf 17
 
 # Imported regions (bitemporal.rul + tenant_pool.rul exact frozen ABI, all Plain lo=0)
 import region nep.bt_buf 2
@@ -197,7 +205,8 @@ proof auto rule=region_decl target=12 lo=0 hi=4096 witness=i64:plain
 proof auto rule=region_decl target=13 lo=0 hi=16384 witness=u8:plain
 proof auto rule=region_decl target=14 lo=0 hi=WAL_BUF_CAP witness=u8:plain
 proof auto rule=region_decl target=15 lo=0 hi=WAL_STATE_CAP witness=i64:plain
-proof auto rule=region_decl target=16 lo=0 hi=CKPT_SLOTS witness=i64:plain
+proof auto rule=region_decl target=16 lo=0 hi=CKPT_REGION_CAP witness=i64:plain
+proof auto rule=region_decl target=17 lo=0 hi=8 witness=u8:plain
 
 # Imported function signatures (0..10)
 proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -228,8 +237,9 @@ proof auto rule=func_sig target=22 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=32 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=33 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=34 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=34 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=35 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=36 lo=0 hi=0 witness=i64
 
 # Exported function signatures (23..30)
 proof auto rule=func_sig target=writer_worker::init lo=0 hi=0 witness=i64
@@ -270,7 +280,8 @@ func_region_effect func=22 slots=0..=15 pre=owned post=owned
 func_region_effect func=31 slot=2 pre=owned post=owned
 func_region_effect func=32 slots=3,12,14,15 pre=owned post=owned
 func_region_effect func=33 slot=14 pre=owned post=owned
-func_region_effect func=34 slot=16 pre=owned post=owned
+func_region_effect func=34 slots=16,17 pre=owned post=owned
+func_region_effect func=36 slot=16 pre=owned post=owned
 func_region_effect func=35 slots=14,15 pre=owned post=owned
 
 # Exported function region effects (exact frozen ABI)
@@ -589,16 +600,31 @@ local %status = 8
 local %err_code = 9
 local %i = 10
 local %running = 11
+local %ckfd = 12
+local %ck = 13
 
 Call nep_bitemp::init()
 Call tenant_pool::init(1, 16)
 RegionNew u8x1 1 RESP_PKT_CAP
 RegionNew u8x1 14 WAL_BUF_CAP
 RegionNew i64x1 15 WAL_STATE_CAP
-$f22_ck = TaskSpawn 34 none none
-$f22_cklt = CmpLt $f22_ck 0
-$f22_ckok = MaskNot $f22_cklt
-$f22_ckfail = CmpLt $f22_ck 0
+# The thread sleeps on this eventfd, so a hand-over wakes it at once
+$f22_z = ConstI64 0
+$f22_ef = ConstI64 EFD_FLAGS
+%ckfd = SysEventfd $f22_z $f22_ef
+%ck = -1
+$f22_evbad = CmpLt %ckfd 0
+$f22_evok = MaskNot $f22_evbad
+If $f22_evok
+  %rc = ChanBindEventfd CHAN_CKPT %ckfd
+  $f22_bbad = CmpLt %rc 0
+  $f22_bok = MaskNot $f22_bbad
+  If $f22_bok
+    %ck = TaskSpawn 34 %ckfd none
+  End
+End
+$f22_ckfail = CmpLt %ck 0
+$f22_ckok = MaskNot $f22_ckfail
 If $f22_ckfail
   # Without the thread every connection keeps its auto-checkpoint
   ChanClose CHAN_CKPT
@@ -957,7 +983,12 @@ End
 # The checkpoint thread closes its connections first, so the last close here removes the WAL
 ChanClose CHAN_CKPT
 If $f22_ckok
-  TaskJoin $f22_ck
+  TaskJoin %ck
+End
+$f22_evopen = CmpLt %ckfd 0
+$f22_evclose = MaskNot $f22_evopen
+If $f22_evclose
+  SysClose %ckfd
 End
 Call tenant_pool::close_all()
 ChanClose CHAN_EXT_WRITER_ACK
@@ -1415,17 +1446,18 @@ End 0
 
 # Func 34: ckpt_loop() -> 0 (background checkpoint OS thread)
 Func 34
-local %msg = 0
+local %evfd = 0
 local %slot = 1
 local %h = 2
-local %stop = 3
-local %rc = 4
+local %epfd = 3
+local %nev = 4
 
-RegionNew i64x1 16 CKPT_SLOTS
+RegionNew i64x1 16 CKPT_REGION_CAP
+RegionNew u8x1 17 8
 %slot = 0
 Block
   Loop
-    $f34_il = CmpLt %slot CKPT_SLOTS
+    $f34_il = CmpLt %slot CKPT_REGION_CAP
     $f34_id = MaskNot $f34_il
     BrIf $f34_id 1
     RegionStore i64x1 16 %slot 0
@@ -1434,35 +1466,20 @@ Block
   End
 End
 
-%stop = 0
+%epfd = SysEpollCreate 0
+$f34_evin = ConstI64 EPOLLIN
+$f34_tok = ConstI64 1
+$f34_ep = LocalGet 3
+$f34_add = ConstI64 EPOLL_CTL_ADD
+$f34_fd = LocalGet 0
+CallArg $f34_evin $f34_tok
+SysEpollCtl $f34_ep $f34_add $f34_fd
+
 Block
   Loop
-    # Take over new connections
-    Block
-      Loop
-        %rc = ChanTryRecv CHAN_CKPT 0
-        $f34_closed = CmpEq %rc 0
-        If $f34_closed
-          %stop = 1
-        End
-        $f34_got = CmpEq %rc 1
-        $f34_none = MaskNot $f34_got
-        BrIf $f34_none 1
-        %msg = ChanRecvVal i64x1 a=0 b=0
-        %slot = ShrU %msg 56
-        %h = BitAnd %msg CKPT_HANDLE_MASK
-        $f34_old = RegionLoad i64x1 16 %slot
-        $f34_free = CmpEq $f34_old 0
-        $f34_used = MaskNot $f34_free
-        If $f34_used
-          FfiCall i64x1 a=7 b=$f34_old c=none d=none
-        End
-        RegionStore i64x1 16 %slot %h
-        Br 0
-      End
-    End
-    $f34_stopping = CmpEq %stop 1
-    BrIf $f34_stopping 1
+    %nev = Call 36()
+    $f34_stop = CmpEq %nev 1
+    BrIf $f34_stop 1
 
     %slot = 0
     Block
@@ -1484,17 +1501,34 @@ Block
           $f34_h = LocalGet 2
           CallArg i64x1 proof=1 a=$f34_nlog b=$f34_nck c=none
           FfiCall i64x1 a=3 b=$f34_h c=$f34_zdb d=$f34_mode
+          # A writer waiting for a hand-over waits for one checkpoint at most
+          Call 36()
         End
         %slot = Add %slot 1
         Br 0
       End
     End
-    $f34_ms = ConstI64 CKPT_INTERVAL_MS
-    FfiCall i64x1 a=9 b=$f34_ms c=none d=none
+
+    $f34_one = ConstI64 1
+    $f34_tmo = ConstI64 CKPT_INTERVAL_MS
+    $f34_epw = LocalGet 3
+    $f34_evoff = ConstI64 CKPT_EV_OFF
+    CallArg $f34_one $f34_tmo
+    %nev = SysEpollWait $f34_epw 16 $f34_evoff
+    $f34_woke = CmpGt %nev 0
+    If $f34_woke
+      SysRead %evfd 17 0 8
+    End
+    $f34_bad = CmpLt %nev 0
+    If $f34_bad
+      $f34_ms = ConstI64 CKPT_INTERVAL_MS
+      FfiCall i64x1 a=9 b=$f34_ms c=none d=none
+    End
     Br 0
   End
 End
 
+SysClose %epfd
 %slot = 0
 Block
   Loop
@@ -1565,6 +1599,7 @@ If $f35_ready
   %rc = ChanTrySend CHAN_CKPT $f35_msg
   $f35_sent = CmpEq %rc 0
   If $f35_sent
+    ChanRecv CHAN_CKPT_ACK 0
     $f35_off = ConstI64 CKPT_BACKSTOP_PAGES
     FfiCall i64x1 a=8 b=%db c=$f35_off d=none
     Return 1
@@ -1576,4 +1611,40 @@ $f35_some = MaskNot $f35_null
 If $f35_some
   FfiCall i64x1 a=7 b=%h c=none d=none
 End
+End 0
+
+# Func 36: ckpt_takeover() -> 1 once CHAN_CKPT is closed, else 0
+Func 36
+local %msg = 0
+local %slot = 1
+local %h = 2
+local %stop = 3
+local %rc = 4
+
+%stop = 0
+Block
+  Loop
+    %rc = ChanTryRecv CHAN_CKPT 0
+    $f36_closed = CmpEq %rc 0
+    If $f36_closed
+      %stop = 1
+    End
+    $f36_got = CmpEq %rc 1
+    $f36_none = MaskNot $f36_got
+    BrIf $f36_none 1
+    %msg = ChanRecvVal i64x1 a=0 b=0
+    %slot = ShrU %msg 56
+    %h = BitAnd %msg CKPT_HANDLE_MASK
+    $f36_old = RegionLoad i64x1 16 %slot
+    $f36_free = CmpEq $f36_old 0
+    $f36_used = MaskNot $f36_free
+    If $f36_used
+      FfiCall i64x1 a=7 b=$f36_old c=none d=none
+    End
+    RegionStore i64x1 16 %slot %h
+    ChanTrySend CHAN_CKPT_ACK 0
+    Br 0
+  End
+End
+Return %stop
 End 0
