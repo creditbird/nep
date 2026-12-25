@@ -12,7 +12,7 @@
 #
 # Regions owned by this module (4 total):
 #   - srv.epoll_ev  (slot 0, i64:plain, 0..512):      epoll_wait pairs [events, token]
-#   - srv.addr      (slot 1, u8:plain,  0..64):       sockaddr_in / eventfd / stderr scratch
+#   - srv.addr      (slot 1, u8:plain,  0..256):      sockaddr_in / eventfd / stderr scratch, pollfd, sigset
 #   - srv.conn_rx   (slot 2, u8:plain,  0..33554432): 64 slots x 524288 B:
 #       [0..523264)        per-fd HTTP/1.1 receive + keep-alive pipelining buffer (Wave 2 N3)
 #       [523264..524288)   per-slot async tail metadata (1024 B)
@@ -24,7 +24,7 @@ cap NET|CLOCK|STDIO|FS_READ|TASK|FFI|DIVERGE
 default fg=1 pol=simd
 
 const EPOLL_EV_CAP = 512
-const ADDR_CAP = 64
+const ADDR_CAP = 256
 const CONN_RX_CAP = 33554432
 # 64 slots x 8 words, then the embed queue counters
 const CONN_META_CAP = 520
@@ -37,7 +37,13 @@ const EMBQ_CAP = 16384
 const EMBQ_STRIDE = 96
 const EMBQ_BYTES = 1572864
 const EMBQ_WINDOW = 768
-const EMBQ_EXIT_STALL_NS = 30000000000
+# Stopping: one overall budget, then SIGALRM as the backstop (NEP #64)
+const EXIT_BUDGET_NS = 5000000000
+const EXIT_ALARM_S = 7
+const META_STOP_AT = 515
+const OFF_POLLFD = 80
+const OFF_SIGSET = 96
+const SIGSET_BYTES = 128
 const EMBQ_LOG_OFF = 4193792
 const MAX_CONNS = 64
 const CONN_RX_STRIDE = 524288
@@ -272,6 +278,11 @@ import func nep_canon::init 82
 import func nep_canon::sync_dir 83
 
 # Exported server entrypoint
+ffi 0 lib="libc.so.6" sym="sigpending" params=ptr_mut ret=i64 worker_safe=true
+ffi 1 lib="libc.so.6" sym="sigismember" params=ptr_mut,i64 ret=i64 worker_safe=true
+ffi 2 lib="libc.so.6" sym="poll" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
+ffi 3 lib="libc.so.6" sym="alarm" params=i64 ret=i64 worker_safe=true
+
 export func nep_server::serve 73
 export func nep_server::serve_stdio 80
 
@@ -531,6 +542,12 @@ proof auto rule=func_sig target=92 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=93 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=94 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=91 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=95 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=96 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=97 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=98 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=99 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=100 lo=0 hi=0 witness=i64
 
 # Imported function region effects (exact match)
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -630,6 +647,12 @@ func_region_effect func=92 slots=3,30,47 pre=owned post=owned
 func_region_effect func=93 slots=5,30 pre=owned post=owned
 func_region_effect func=94 slots=0..=47 pre=owned post=owned
 func_region_effect func=91 slots=2..=10 pre=owned post=owned
+func_region_effect func=95 slots=1 pre=owned post=owned
+func_region_effect func=96 slots=1,3 pre=owned post=owned
+func_region_effect func=97 slots=3 pre=owned post=owned
+func_region_effect func=98 slots=0..=47 pre=owned post=owned
+func_region_effect func=99 slots=1 pre=owned post=owned
+func_region_effect func=100 slots=3 pre=owned post=owned
 
 # Func 33: put_json_key(seg_off, seg_len) -> seg_len (copies key into json.out[0..seg_len])
 Func 33
@@ -6151,14 +6174,50 @@ Block
       End
     End
 
+    # NEP #64: on SIGTERM/SIGINT stop accepting, finish what is in flight, leave by the deadline
+    $f52_stop = Call 96()
+    $f52_stopping = CmpGt $f52_stop 0
+    If $f52_stopping
+      $f52_listening = CmpGt %lfd -1
+      If $f52_listening
+        SysClose %lfd
+        %lfd = -1
+      End
+      %s = Call 98(%epfd)
+      $f52_left = Call 100()
+      $f52_open = CmpGt %s 0
+      $f52_pend = CmpGt $f52_left 0
+      $f52_more = MaskOr $f52_open $f52_pend
+      $f52_idle = MaskNot $f52_more
+      BrIf $f52_idle 2
+      $f52_tn = SysClockGettime CLOCK_MONOTONIC
+      $f52_early = CmpLt $f52_tn $f52_stop
+      $f52_late = MaskNot $f52_early
+      BrIf $f52_late 2
+    End
     Br 0
   End
 End
-
+%rc = 0
+$f52_end = RegionLoad i64x1 3 META_STOP_AT
+$f52_ending = CmpGt $f52_end 0
+If $f52_ending
+  %s = Call 98(%epfd)
+  %next_req_id = Call 94(%epfd, %io_ep, %deb_evfd, %next_req_id)
+  $f52_rest = Call 100()
+  $f52_busy = Add %s $f52_rest
+  $f52_unclean = CmpGt $f52_busy 0
+  If $f52_unclean
+    %rc = 1
+  End
+End
 SysClose %io_ep
 SysClose %epfd
-SysClose %lfd
-End 0
+$f52_stillopen = CmpGt %lfd -1
+If $f52_stillopen
+  SysClose %lfd
+End
+End %rc
 
 # --- WAVE4: MCP --- Stdio transport and response hook
 # Func 78: mcp_out_hook(cfd) -> 0. Wraps a pending MCP tools/call response and frames Stdio output (Wave 4)
@@ -6359,6 +6418,18 @@ Block
       Call 51(%epfd, 0)
       Br 2
     End
+    $f79_stop = Call 96()
+    $f79_stopping = CmpGt $f79_stop 0
+    $f79_tn = SysClockGettime CLOCK_MONOTONIC
+    $f79_early = CmpLt $f79_tn $f79_stop
+    $f79_late = MaskNot $f79_early
+    $f79_expired = MaskAnd $f79_stopping $f79_late
+    If $f79_expired
+      Call http_wire::write_error(500, 5)
+      Call 50(%io_ep, 1)
+      Call 51(%epfd, 0)
+      Br 2
+    End
     $f79_t28 = ConstI64 64
     $f79_t29 = ConstI64 MAIN_EPOLL_TMO_MS
     $f79_t30 = LocalGet 0
@@ -6478,6 +6549,9 @@ SysWrite 2 1 0 LOG_MCP.len
 %skip = 0
 Block
   Loop
+    $f80_stop = Call 96()
+    $f80_stopping = CmpGt $f80_stop 0
+    BrIf $f80_stopping 1
     %nl = -1
     %i = Add %scan 0
     Block
@@ -6565,6 +6639,9 @@ Block
       %scan = 0
       %start = 0
     End
+    $f80_rdy = Call 99()
+    $f80_quiet = CmpEq $f80_rdy 0
+    BrIf $f80_quiet 0
     $f80_t48 = Sub MCP_LINE_CAP %have
     $f80_t49 = Add MCP_LINE_BUF %have
     %n = SysRead 0 2 $f80_t49 $f80_t48
@@ -6607,7 +6684,13 @@ End
 %nrid = Call 94(%epfd, %io_ep, %devfd, %nrid)
 SysClose %io_ep
 SysClose %epfd
-End 0
+%rc = 0
+$f80_left = Call 100()
+$f80_unclean = CmpGt $f80_left 0
+If $f80_unclean
+  %rc = 1
+End
+End %rc
 
 # Func 84: init_wave5_mcp() -> 0 (loads default entity from ext.buf[CFG_DEF_ENT] into srv.rx & inits canon)
 Func 84
@@ -7201,12 +7284,10 @@ local %io_ep = 1
 local %devfd = 2
 local %nrid = 3
 local %left = 4
-local %prev = 5
-local %since = 6
-local %now = 7
+local %stop = 5
+local %now = 6
 
-%prev = -1
-%since = SysClockGettime CLOCK_MONOTONIC
+%stop = Call 97()
 Block
   Loop
     Call 92()
@@ -7217,16 +7298,9 @@ Block
     $f94_done = MaskNot $f94_some
     BrIf $f94_done 1
     %now = SysClockGettime CLOCK_MONOTONIC
-    $f94_same = CmpEq %left %prev
-    $f94_moved = MaskNot $f94_same
-    If $f94_moved
-      %prev = Add %left 0
-      %since = Add %now 0
-    End
-    $f94_idle = Sub %now %since
-    $f94_wait = CmpLt $f94_idle EMBQ_EXIT_STALL_NS
-    $f94_stall = MaskNot $f94_wait
-    BrIf $f94_stall 1
+    $f94_early = CmpLt %now %stop
+    $f94_late = MaskNot $f94_early
+    BrIf $f94_late 1
     $f94_max = ConstI64 64
     $f94_tmo = ConstI64 MAIN_EPOLL_TMO_MS
     $f94_ep = LocalGet 0
@@ -7251,3 +7325,133 @@ If $f94_leftover
   SysWrite 2 5 EMBQ_LOG_OFF $f94_n
 End
 End %nrid
+
+# Func 95: stop_signalled() -> 1 if SIGTERM or SIGINT is pending (main blocks both before the workers start)
+Func 95
+local %a = 0
+local %b = 1
+$f95_off = ConstI64 OFF_SIGSET
+$f95_len = ConstI64 SIGSET_BYTES
+$f95_b0 = FfiBuf i64x1 a=1 b=ptr_mut c=$f95_off d=$f95_len
+$f95_rc = FfiCall i64x1 a=0 b=$f95_b0 c=none d=none
+$f95_term = ConstI64 15
+$f95_b1 = FfiBuf i64x1 a=1 b=ptr_mut c=$f95_off d=$f95_len
+# sigpending/sigismember return a C int: only the low 32 bits are defined
+$f95_r1 = FfiCall i64x1 a=1 b=$f95_b1 c=$f95_term d=none
+%a = BitAnd $f95_r1 4294967295
+$f95_int = ConstI64 2
+$f95_b2 = FfiBuf i64x1 a=1 b=ptr_mut c=$f95_off d=$f95_len
+$f95_r2 = FfiCall i64x1 a=1 b=$f95_b2 c=$f95_int d=none
+%b = BitAnd $f95_r2 4294967295
+$f95_x = CmpEq %a 1
+$f95_y = CmpEq %b 1
+$f95_any = MaskOr $f95_x $f95_y
+If $f95_any
+  Return 1
+End
+End 0
+
+# Func 96: stop_deadline() -> monotonic deadline in ns, 0 while no stop was requested
+Func 96
+$f96_at = RegionLoad i64x1 3 META_STOP_AT
+$f96_set = CmpGt $f96_at 0
+If $f96_set
+  Return $f96_at
+End
+$f96_sig = Call 95()
+$f96_got = CmpEq $f96_sig 1
+If $f96_got
+  $f96_new = Call 97()
+  Return $f96_new
+End
+End 0
+
+# Func 97: stop_begin() -> deadline. The first call starts the budget and arms alarm(2), whose default action
+# ends the process should the main thread be stuck past the deadline.
+Func 97
+$f97_at = RegionLoad i64x1 3 META_STOP_AT
+$f97_set = CmpGt $f97_at 0
+If $f97_set
+  Return $f97_at
+End
+$f97_now = SysClockGettime CLOCK_MONOTONIC
+$f97_new = Add $f97_now EXIT_BUDGET_NS
+RegionStore i64x1 3 META_STOP_AT $f97_new
+$f97_s = ConstI64 EXIT_ALARM_S
+_ = FfiCall i64x1 a=3 b=$f97_s c=none d=none
+End $f97_new
+
+# Func 98: close_idle(epfd) -> number of connections still busy (idle keep-alive ones are closed)
+Func 98
+local %epfd = 0
+local %s = 1
+local %open = 2
+%s = 0
+%open = 0
+Block
+  Loop
+    $f98_lt = CmpLt %s MAX_CONNS
+    $f98_dn = MaskNot $f98_lt
+    BrIf $f98_dn 1
+    $f98_base = Mul %s CONN_META_STRIDE
+    $f98_p1 = Add $f98_base 1
+    $f98_p2 = Add $f98_base 2
+    $f98_st = RegionLoad i64x1 3 $f98_p1
+    $f98_used = CmpGt $f98_st STATE_FREE
+    If $f98_used
+      $f98_rx = RegionLoad i64x1 3 $f98_p2
+      $f98_rd = CmpEq $f98_st STATE_READING
+      $f98_empty = CmpEq $f98_rx 0
+      $f98_idle = MaskAnd $f98_rd $f98_empty
+      If $f98_idle
+        Call 51(%epfd, %s)
+      Else
+        %open = Add %open 1
+      End
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+End %open
+
+# Func 99: stdin_ready() -> 1 if stdin has data or EOF, 0 after MAIN_EPOLL_TMO_MS of silence
+Func 99
+local %i = 0
+%i = 0
+Block
+  Loop
+    $f99_lt = CmpLt %i 8
+    $f99_dn = MaskNot $f99_lt
+    BrIf $f99_dn 1
+    $f99_p = Add OFF_POLLFD %i
+    $f99_in = CmpEq %i 4
+    $f99_z = Cast u8x1 0
+    RegionStore u8x1 1 $f99_p $f99_z
+    If $f99_in
+      $f99_one = Cast u8x1 1
+      RegionStore u8x1 1 $f99_p $f99_one
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f99_off = ConstI64 OFF_POLLFD
+$f99_len = ConstI64 8
+$f99_buf = FfiBuf i64x1 a=1 b=ptr_mut c=$f99_off d=$f99_len
+$f99_n = ConstI64 1
+$f99_tmo = ConstI64 MAIN_EPOLL_TMO_MS
+$f99_raw = FfiCall i64x1 a=2 b=$f99_buf c=$f99_n d=$f99_tmo
+$f99_rc = BitAnd $f99_raw 4294967295
+$f99_none = CmpEq $f99_rc 0
+If $f99_none
+  Return 0
+End
+End 1
+
+# Func 100: embeds_left() -> queued plus in-flight embeddings
+Func 100
+$f100_c = RegionLoad i64x1 3 META_EMBQ_COUNT
+$f100_f = RegionLoad i64x1 3 META_EMBQ_INFLIGHT
+$f100_l = Add $f100_c $f100_f
+End $f100_l

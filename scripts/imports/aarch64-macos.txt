@@ -3,6 +3,7 @@ libSystem ___getdirentries64
 libSystem __exit
 libSystem _accept
 libSystem _access
+libSystem _alarm
 libSystem _bind
 libSystem _chmod
 libSystem _clock_gettime
@@ -43,6 +44,9 @@ libSystem _recv
 libSystem _rename
 libSystem _send
 libSystem _setsockopt
+libSystem _sighold
+libSystem _sigismember
+libSystem _sigpending
 libSystem _socket
 libSystem _strlen
 libSystem _unlink

@@ -81,6 +81,7 @@ sqlite3.dll sqlite3_step
 sqlite3.dll sqlite3_wal_checkpoint_v2
 ucrtbase.dll __errno_location unresolved
 ucrtbase.dll access unresolved
+ucrtbase.dll alarm unresolved
 ucrtbase.dll chmod unresolved
 ucrtbase.dll close unresolved
 ucrtbase.dll connect unresolved
@@ -103,6 +104,9 @@ ucrtbase.dll realpath unresolved
 ucrtbase.dll recv unresolved
 ucrtbase.dll rename
 ucrtbase.dll send unresolved
+ucrtbase.dll sighold unresolved
+ucrtbase.dll sigismember unresolved
+ucrtbase.dll sigpending unresolved
 ucrtbase.dll socket unresolved
 ucrtbase.dll strlen
 ucrtbase.dll unlink unresolved
