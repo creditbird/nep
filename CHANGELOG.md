@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-26
+
 ### Fixed
 - The PII guard also rejects a backticked `bearer` token wrapped in brackets, quotes or emphasis marks (#60). A git SHA or UUID written that way right after `bearer` is now rejected too, as the plain backticked form already was.
 - Saves made faster than the embedder keeps up are no longer left without an embedding: pending embeddings now wait in an in-memory queue (up to 16384; anything beyond is logged), `nepd mcp` finishes them before exiting, and failed embeddings are logged. The queue is not persisted; see the shutdown entry below (#50).
@@ -14,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Content-only saves no longer slow down as an entity grows: the duplicate lookup uses a partial index on the text of active facts, created on the next open of an existing database. Databases with many such facts grow by about 23-28% (#35).
 - The server's write-ahead log is bounded: a long-running reader that blocks checkpoints can no longer fill the disk. Above 384 MiB the writer tries to restart the WAL without waiting; above 512 MiB, while that is not possible, it rejects write operations to that tenant with `503`. A restarted WAL shrinks to 64 MiB on the next write. CLI commands are not rejected (#51).
 - Saves in `nepd serve` no longer wait for most checkpoint syncs: a background thread checkpoints each open tenant database about every 100 ms, and the writer checkpoints only once the write-ahead log passes 64 MiB. Each open tenant database uses one more connection, the log normally grows to 64 MiB or more instead of a few MiB, and stopping the server waits for the writer thread. CLI commands are unchanged (#51).
+
+### Known limitations
+- Under a continuous stream of saves, individual saves can still stall for more than a second, less often than before. Recalls made during such a stream are slower than before (#51).
+- One very large transaction can take the write-ahead log past 512 MiB until the log restarts (#51).
+- macOS support is partial: no binary is published, only a smoke test runs, and outbound connections (LLM extraction, embeddings, Qdrant, the CLI's running-server probe) are not ported (#25).
+- Windows is not supported and no Windows binary is published: the cross-built executable exits at launch with `0xC0000139` (#21).
 
 ## [0.2.2] - 2026-12-24
 
@@ -113,7 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Async Extraction & Multi-Tenancy**: Sliding-window debounce queue (`30 s` / `6` messages / `session_end`), 1-call structured LLM extractor (OpenAI-compatible & Gemini), HTTP/TLS embedding client (Ollama / OpenAI / Gemini) with SSRF guards, secret zeroization, circuit breaker & offline FTS5 fallback, and multi-tenant LRU SQLite WAL pool (`--data-dir`, `X-Tenant-Id`).
 - **MCP Server, CLI Hooks, Qdrant & C-ABI**: Dual-transport MCP server (`nepd mcp` over `stdio` and `POST /mcp` Streamable HTTP, 5 tools), CLI lifecycle hooks (`nepd hook session-start|pre-invocation|on-stop`) with ready-made plugin in `plugins/nep/`, optional Qdrant REST adapter, `RLFX v1` C-ABI shared library (`libnep_core.so` + `nep_core.h`, `83/83` boundary checks), and 4-target AOT release binaries (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`).
 
-[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/creditbird/nep/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/creditbird/nep/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/creditbird/nep/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/creditbird/nep/compare/v0.1.0...v0.2.0
