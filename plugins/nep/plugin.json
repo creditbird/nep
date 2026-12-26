@@ -1,6 +1,6 @@
 {
   "name": "nep",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "NEP memory plugin: universal MCP server (8 tools), lifecycle hooks, rules, skills, and multi-agent configuration templates for Claude Code, Codex CLI, Cursor, Antigravity CLI, and OpenMausBot.",
   "license": "Apache-2.0 OR MIT",
   "components": {
