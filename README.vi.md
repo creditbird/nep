@@ -30,7 +30,7 @@
 
 NEP cung cấp bộ nhớ dài hạn cho trợ lý AI và bot chăm sóc khách hàng — phản hồi nhanh, nhớ lịch sử chính xác và giữ toàn bộ dữ liệu ngay trên máy của bạn.
 
-Toàn bộ hệ thống gói gọn trong một tệp nhị phân native khoảng `590 kB` (`nepd`) chạy trên một tệp SQLite (`WAL` + `FTS5`) duy nhất — không cần Docker, không cần graph database và **không gọi LLM** khi truy vấn ký ức.
+Toàn bộ hệ thống gói gọn trong một tệp nhị phân native khoảng `600 kB` (`nepd`) chạy trên một tệp SQLite (`WAL` + `FTS5`) duy nhất — không cần Docker, không cần graph database và **không gọi LLM** khi truy vấn ký ức.
 
 ## Vì sao chọn NEP
 
