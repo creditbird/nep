@@ -57,7 +57,9 @@ fi
 
 echo "==> serve --data-dir: tenant database write and read"
 data="$TMP_DIR/tenants"
-port=$((20000 + RANDOM % 20000))
+# Stay below the ephemeral ports (from 32768 on Linux, 49152 on macOS): a client socket that an
+# earlier test left in TIME_WAIT on the same port makes the server's bind fail.
+port=$((20000 + RANDOM % 12000))
 start_server() {
   "$NEPD_BIN" serve --data-dir "$data" --listen "127.0.0.1:$port" >"$TMP_DIR/serve.log" 2>&1 &
   SERVER_PID=$!
