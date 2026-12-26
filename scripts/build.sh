@@ -364,6 +364,7 @@ cmd_e2e() {
   fi
   bash ./tests/mcp_embed_e2e.sh
   bash ./tests/wal_limit_e2e.sh
+  bash ./tests/wal_checkpoint_e2e.sh
 }
 
 usage() {

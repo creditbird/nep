@@ -35,6 +35,7 @@ libSystem _pthread_cond_broadcast
 libSystem _pthread_cond_init
 libSystem _pthread_cond_wait
 libSystem _pthread_create
+libSystem _pthread_join
 libSystem _pthread_mutex_init
 libSystem _pthread_mutex_lock
 libSystem _pthread_mutex_unlock
@@ -67,6 +68,7 @@ libsqlite3 _sqlite3_bind_text
 libsqlite3 _sqlite3_busy_timeout
 libsqlite3 _sqlite3_changes
 libsqlite3 _sqlite3_clear_bindings
+libsqlite3 _sqlite3_close
 libsqlite3 _sqlite3_close_v2
 libsqlite3 _sqlite3_column_blob
 libsqlite3 _sqlite3_column_bytes
@@ -80,7 +82,9 @@ libsqlite3 _sqlite3_finalize
 libsqlite3 _sqlite3_open_v2
 libsqlite3 _sqlite3_prepare_v2
 libsqlite3 _sqlite3_reset
+libsqlite3 _sqlite3_sleep
 libsqlite3 _sqlite3_step
+libsqlite3 _sqlite3_wal_autocheckpoint
 libsqlite3 _sqlite3_wal_checkpoint_v2
 libssl _SSL_CTX_free
 libssl _SSL_CTX_load_verify_locations
