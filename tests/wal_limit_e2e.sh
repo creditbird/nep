@@ -105,7 +105,13 @@ try:
     with open(wal, "rb") as f:
         old_wal = f.read()
     reader.execute("COMMIT"); reader.close()
-    st, ids = save("blocked", 1, 100); assert st == 202, st
+    # 503 lasts until the pending checkpoint is through
+    deadline = time.monotonic() + 30
+    st, ids = save("blocked", 1, 100)
+    while st == 503 and time.monotonic() < deadline:
+        time.sleep(0.1)
+        st, ids = save("blocked", 1, 100)
+    assert st == 202, st
     acked |= ids
     assert size(wal) <= 64 * MB, f"WAL not shrunk: {size(wal)}"
 

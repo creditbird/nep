@@ -30,7 +30,7 @@
 
 NEP gives AI assistants and customer-facing bots long-term memory that stays fast, accurate, and private on your own machine.
 
-It ships as one `~590 kB` native binary (`nepd`) backed by a single SQLite (`WAL` + `FTS5`) database — no Docker, no graph database, and zero LLM calls on the read path.
+It ships as one `~600 kB` native binary (`nepd`) backed by a single SQLite (`WAL` + `FTS5`) database — no Docker, no graph database, and zero LLM calls on the read path.
 
 ## Why NEP
 
