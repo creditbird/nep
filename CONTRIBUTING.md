@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to **NEP** (`nepd`)!
 
-NEP is a single-binary, bi-temporal AI memory engine written in **100% pure [Rul](https://github.com/rul-lang/rul)** (`.rul` / `.rl`, v1.3.1+). Every contribution must keep the binary small, statically verified, and safe to run locally.
+NEP is a single-binary, bi-temporal AI memory engine written in **100% pure [Rul](https://github.com/rul-lang/rul)** (`.rul` / `.rl`, v1.3.3+). Every contribution must keep the binary small, statically verified, and safe to run locally.
 
 ## Where to Start
 
@@ -34,6 +34,7 @@ NEP is a single-binary, bi-temporal AI memory engine written in **100% pure [Rul
    ```bash
    export RUL_STDLIB=/path/to/rul/stdlib
    export RUL_EXT=/path/to/rul-ext
+   export RUL_ENZY=/path/to/enzy
 
    ./scripts/build.sh check      # O(N) static verification of all .rul modules
    ./scripts/build.sh test-core  # Tier 0 == Native AOT bit-exact differential suite

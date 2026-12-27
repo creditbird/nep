@@ -260,11 +260,12 @@ See [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md) for full methodolog
 
 ## Build from Source
 
-**Prerequisites**: [Rul](https://github.com/rul-lang/rul/releases) `v1.3.1+`, Rul `stdlib/` checkout (`RUL_STDLIB`), [`rul-ext`](https://github.com/rul-lang/rul-ext) checkout (`RUL_EXT`), SQLite 3 (`libsqlite3`), and OpenSSL 3 (`libssl`, `libcrypto`).
+**Prerequisites**: [Rul](https://github.com/rul-lang/rul/releases) `v1.3.3+`, Rul `stdlib/` checkout (`RUL_STDLIB`), [`rul-ext`](https://github.com/rul-lang/rul-ext) checkout (`RUL_EXT`), [`enzy`](https://github.com/creditbird/enzy) checkout (`RUL_ENZY`), SQLite 3 (`libsqlite3`), and OpenSSL 3 (`libssl`, `libcrypto`).
 
 ```bash
 export RUL_STDLIB=/path/to/rul/stdlib
 export RUL_EXT=/path/to/rul-ext
+export RUL_ENZY=/path/to/enzy
 
 ./scripts/build.sh          # check -> test-core (Tier 0 == AOT) -> build/nepd
 ./scripts/build.sh e2e      # full HTTP, MCP, hook & latency integration tests

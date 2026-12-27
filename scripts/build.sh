@@ -7,6 +7,7 @@ cd "$ROOT_DIR"
 RUL_BIN="${RUL_BIN:-rul}"
 RUL_STDLIB="${RUL_STDLIB:-}"
 RUL_EXT="${RUL_EXT:-}"
+RUL_ENZY="${RUL_ENZY:-}"
 MAX_REGIONS=64
 REGION_BUDGET="${REGION_BUDGET:-60}"
 
@@ -96,6 +97,32 @@ resolve_rul_ext() {
   exit 1
 }
 
+resolve_enzy() {
+  if [[ -n "$RUL_ENZY" ]]; then
+    if [[ ! -d "$RUL_ENZY" ]]; then
+      echo "error: RUL_ENZY directory does not exist: ${RUL_ENZY}" >&2
+      exit 1
+    fi
+    if [[ ! -f "${RUL_ENZY}/src/wire/enzy_wire.rul" || ! -f "${RUL_ENZY}/src/reactor/enzy_reactor.rul" ]]; then
+      echo "error: required Enzy modules not found under: ${RUL_ENZY}/src/{wire,reactor}" >&2
+      exit 1
+    fi
+    return 0
+  fi
+
+  local candidate
+  for candidate in "$ROOT_DIR/../enzy" "$ROOT_DIR/../../enzy"; do
+    if [[ -f "${candidate}/src/wire/enzy_wire.rul" && -f "${candidate}/src/reactor/enzy_reactor.rul" ]]; then
+      RUL_ENZY="$(cd "$candidate" && pwd)"
+      return 0
+    fi
+  done
+
+  echo "error: RUL_ENZY is not set and no relative ../enzy or ../../enzy directory was found." >&2
+  echo "hint: export RUL_ENZY=/path/to/enzy before running ./scripts/build.sh" >&2
+  exit 1
+}
+
 cmd_check() {
   require_rul
   local files=()
@@ -169,6 +196,7 @@ link_nepd() {
   require_rul
   resolve_stdlib
   resolve_rul_ext
+  resolve_enzy
   mkdir -p build
 
   local stdlib_files=(
@@ -187,11 +215,13 @@ link_nepd() {
     fi
   done
 
-  echo "==> Linking ${out} from ${src} (RUL_STDLIB=${RUL_STDLIB}, RUL_EXT=${RUL_EXT})..."
+  echo "==> Linking ${out} from ${src} (RUL_STDLIB=${RUL_STDLIB}, RUL_EXT=${RUL_EXT}, RUL_ENZY=${RUL_ENZY})..."
   local link_json
   if ! link_json="$("$RUL_BIN" link --json --optimize \
     "${stdlib_files[@]}" \
     "$RUL_EXT/time_iso/time_iso.rul" \
+    "$RUL_ENZY/src/wire/enzy_wire.rul" \
+    "$RUL_ENZY/src/reactor/enzy_reactor.rul" \
     "${CORE_MODULES[@]/#src/$src}" \
     "$src"/core/bitemporal.rul \
     "$src"/core/sqlite_repo.rul \
@@ -384,6 +414,7 @@ Environment variables:
   RUL_BIN        Path to rul compiler binary (default: rul)
   RUL_STDLIB     Path to rul stdlib directory (auto-detects ../rul/stdlib or ../../rul/stdlib if unset)
   RUL_EXT        Path to rul-ext repository (auto-detects ../rul-ext or ../../rul-ext if unset)
+  RUL_ENZY       Path to Enzy repository (auto-detects ../enzy or ../../enzy if unset)
   REGION_BUDGET  Wave static region budget ceiling (default: 60; hard limit: 64)
 EOF
 }

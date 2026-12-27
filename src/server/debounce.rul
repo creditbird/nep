@@ -266,7 +266,7 @@ proof auto rule=func_sig target=43 lo=0 hi=0 witness=i64
 
 # Exported function signatures (36..40)
 proof auto rule=func_sig target=debounce::init lo=0 hi=0 witness=i64
-proof auto rule=func_sig target=debounce::start lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=debounce::start lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=debounce::try_enqueue lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=debounce::try_recv_resp lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=debounce::shutdown lo=0 hi=0 witness=i64
@@ -1947,20 +1947,23 @@ RegionNew u8x1 0 DEB_PKT_CAP
 RegionNew i64x1 1 DEB_STATE_CAP
 End 0
 
-# Func 39: debounce::start() -> deb_resp_evfd (>= 3) or negative error
+# Func 45: debounce::start(ext_evfd) -> deb_resp_evfd (>= 3) or negative error
 # Caller writes 8192B ext.buf Config Block into ext.buf[0..8192) and srv.deb_pkt[8..8200).
+# If ext_evfd >= 0, binds CHAN_DEB_RESP to that shared eventfd (caller owns closing it).
 Func debounce::start
-local %rlen = 0
-local %evfd = 1
-local %rc = 2
-local %th4 = 3
-local %th3 = 4
-local %th2 = 5
-local %rrc = 6
-local %ack_op = 7
-local %ack_st = 8
-local %i = 9
-local %acks = 10
+local %ext_evfd = 0
+local %rlen = 1
+local %evfd = 2
+local %rc = 3
+local %th4 = 4
+local %th3 = 5
+local %th2 = 6
+local %rrc = 7
+local %ack_op = 8
+local %ack_st = 9
+local %i = 10
+local %acks = 11
+local %owned = 12
 
 %rlen = RegionLen 0
 $f37_small = CmpLt %rlen 8200
@@ -1973,19 +1976,29 @@ Call 27(0, 0)
 $f37_op1 = Cast u8x1 DEB_OP_INIT
 RegionStore u8x1 0 0 $f37_op1
 
-# Create non-blocking CLOEXEC eventfd and bind to CHAN_DEB_RESP
-$f37_z0 = ConstI64 0
-$f37_ef = ConstI64 EFD_FLAGS
-%evfd = SysEventfd $f37_z0 $f37_ef
-$f37_ebad = CmpLt %evfd 0
-If $f37_ebad
-  Return %evfd
+# Use caller-supplied shared eventfd if >= 0, else create a new non-blocking CLOEXEC eventfd
+$f37_ext = CmpLt %ext_evfd 0
+If $f37_ext
+  %owned = 1
+  $f37_z0 = ConstI64 0
+  $f37_ef = ConstI64 EFD_FLAGS
+  %evfd = SysEventfd $f37_z0 $f37_ef
+  $f37_ebad = CmpLt %evfd 0
+  If $f37_ebad
+    Return %evfd
+  End
+Else
+  %owned = 0
+  %evfd = Add %ext_evfd 0
 End
 
 %rc = ChanBindEventfd CHAN_DEB_RESP %evfd
 $f37_bbad = CmpLt %rc 0
 If $f37_bbad
-  SysClose %evfd
+  $f37_co0 = CmpEq %owned 1
+  If $f37_co0
+    SysClose %evfd
+  End
   Return %rc
 End
 
@@ -1993,7 +2006,10 @@ End
 %th4 = TaskSpawn 51 none none
 $f37_t4bad = CmpLt %th4 0
 If $f37_t4bad
-  SysClose %evfd
+  $f37_co1 = CmpEq %owned 1
+  If $f37_co1
+    SysClose %evfd
+  End
   Return %th4
 End
 
@@ -2001,7 +2017,10 @@ End
 $f37_t3bad = CmpLt %th3 0
 If $f37_t3bad
   ChanClose CHAN_QEMB_REQ
-  SysClose %evfd
+  $f37_co2 = CmpEq %owned 1
+  If $f37_co2
+    SysClose %evfd
+  End
   Return %th3
 End
 
@@ -2010,7 +2029,10 @@ $f37_t2bad = CmpLt %th2 0
 If $f37_t2bad
   ChanClose CHAN_EXT_REQ
   ChanClose CHAN_QEMB_REQ
-  SysClose %evfd
+  $f37_co3 = CmpEq %owned 1
+  If $f37_co3
+    SysClose %evfd
+  End
   Return %th2
 End
 
@@ -2021,7 +2043,10 @@ $f37_sbad = CmpLt %rc 0
 If $f37_sbad
   ChanClose CHAN_DEB_REQ
   ChanClose CHAN_QEMB_REQ
-  SysClose %evfd
+  $f37_co4 = CmpEq %owned 1
+  If $f37_co4
+    SysClose %evfd
+  End
   Return -5
 End
 
@@ -2047,7 +2072,10 @@ $f37_sbad2 = CmpLt %rc 0
 If $f37_sbad2
   ChanClose CHAN_DEB_REQ
   ChanClose CHAN_QEMB_REQ
-  SysClose %evfd
+  $f37_co5 = CmpEq %owned 1
+  If $f37_co5
+    SysClose %evfd
+  End
   Return -5
 End
 
@@ -2066,7 +2094,10 @@ Block
       RegionNew u8x1 0 DEB_PKT_CAP
       ChanClose CHAN_DEB_REQ
       ChanClose CHAN_QEMB_REQ
-      SysClose %evfd
+      $f37_co6 = CmpEq %owned 1
+      If $f37_co6
+        SysClose %evfd
+      End
       Return -5
     End
     $f37_aopb = RegionLoad u8x1 0 0
@@ -2080,7 +2111,10 @@ Block
       RegionNew u8x1 0 DEB_PKT_CAP
       ChanClose CHAN_DEB_REQ
       ChanClose CHAN_QEMB_REQ
-      SysClose %evfd
+      $f37_co7 = CmpEq %owned 1
+      If $f37_co7
+        SysClose %evfd
+      End
       Return -5
     End
     %acks = Add %acks 1
