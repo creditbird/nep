@@ -1251,6 +1251,35 @@ while True:
 exp_sk.close()
 assert b"HTTP/1.1 200 OK" in exp_raw and len(json.loads(exp_raw.split(b"\r\n\r\n", 1)[1])["hits"]) >= 1, exp_raw[:300]
 print("    PASS: HTTP/1.1 Transfer-Encoding: chunked & Expect: 100-continue")
+
+# 24. POST /mcp fail-closed 406 on Accept > 1024 B and duplicate Accept (plus duplicate Content-Type -> 415)
+mcp_ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+def mcp_raw_check(extra_hdrs, expected_status, expected_err):
+    sk = socket.create_connection((host, port), timeout=5)
+    sk.settimeout(5.0)
+    raw_req = (
+        f"POST /mcp HTTP/1.1\r\nHost: localhost\r\n"
+        f"{extra_hdrs}"
+        f"Content-Length: {len(mcp_ping)}\r\nConnection: close\r\n\r\n"
+    ).encode("ascii") + mcp_ping
+    sk.sendall(raw_req)
+    out = b""
+    while True:
+        c = sk.recv(4096)
+        if not c:
+            break
+        out += c
+    sk.close()
+    assert f"HTTP/1.1 {expected_status} ".encode("ascii") in out, (expected_status, out[:300])
+    body = json.loads(out.split(b"\r\n\r\n", 1)[1])
+    assert body.get("error") == expected_err and body.get("status") == expected_status, body
+
+long_html_accept = ", ".join(["text/html"] * 110)
+assert len(long_html_accept) > 1024
+mcp_raw_check(f"Content-Type: application/json\r\nAccept: {long_html_accept}\r\n", 406, "not_acceptable")
+mcp_raw_check("Content-Type: application/json\r\nAccept: text/html\r\nAccept: text/plain\r\n", 406, "not_acceptable")
+mcp_raw_check("Content-Type: application/json\r\nContent-Type: text/plain\r\nAccept: application/json\r\n", 415, "unsupported_media_type")
+print("    PASS: POST /mcp Accept >1024 B & duplicate Accept -> 406; duplicate Content-Type -> 415")
 PYEOF
 
 echo "==> [6/9] Checking Wave 1-2 process memory (VmRSS) & FD leak count"
@@ -4797,6 +4826,44 @@ for tbl in ("entity_summaries", "memories", "episodes", "memory_edges"):
     assert ents == ["good_ent"], (tbl, ents)
 con.close()
 print("    PASS: B5a regression (NEP_DEFAULT_ENTITY traversal falls back to 'default'; invalid entity_id skipped in all 4 import sections)")
+
+# --- B1 regression: nepd mcp memory_save under 300 ms SQLite BEGIN IMMEDIATE lock ---
+b1_db = os.path.join(reg_dir, "b1_lock.db")
+# Initialize DB schema first
+_init_b1 = mcp_stdio_call(
+    ["mcp", "--db", b1_db],
+    [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "memory_save",
+        "arguments": {"entity_id": "locked_ent", "facts": [{"action": "ADD", "tier": "core", "fact_text": "seed row"}]}
+    }}],
+    {},
+)
+assert json.loads(_init_b1[0]["result"]["content"][0]["text"])["entity_id"] == "locked_ent", _init_b1
+lock_ready = threading.Event()
+def release_lock():
+    lock_con = sqlite3.connect(b1_db, isolation_level=None, timeout=10.0)
+    lock_con.execute("BEGIN IMMEDIATE")
+    lock_ready.set()
+    time.sleep(0.3)
+    lock_con.execute("COMMIT")
+    lock_con.close()
+t_lock = threading.Thread(target=release_lock, daemon=True)
+t_lock.start()
+assert lock_ready.wait(2.0), "lock thread did not acquire BEGIN IMMEDIATE"
+t_b1_0 = time.monotonic()
+res_b1 = mcp_stdio_call(
+    ["mcp", "--db", b1_db],
+    [{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "memory_save",
+        "arguments": {"entity_id": "locked_ent", "facts": [{"action": "ADD", "tier": "core", "fact_text": "saved after 300ms write lock"}]}
+    }}],
+    {},
+)
+t_b1_dt = time.monotonic() - t_b1_0
+t_lock.join(5.0)
+pl_b1 = json.loads(res_b1[0]["result"]["content"][0]["text"])
+assert pl_b1.get("entity_id") == "locked_ent" and pl_b1.get("status") == "accepted", (pl_b1, t_b1_dt)
+print(f"    PASS: B1 regression (nepd mcp waits cleanly through 300 ms SQLite write lock -> 202 entity_id in {t_b1_dt:.2f}s)")
 
 # --- B5b: indented [mcp_servers.nep] TOML & chmod 555 skills dir fail-closed ---
 b5b_home = os.path.join(reg_dir, "b5b_home")

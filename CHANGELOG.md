@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Upgraded `nepd serve`'s HTTP/1.1 wire parser and event loop to `Enzy` (`enzy_wire` + `enzy_reactor`), adding support for `Transfer-Encoding: chunked`, `Expect: 100-continue`, non-blocking response writes, dedicated `/health` request slots, and unified wakeup handling for background workers (#71).
 
+### Fixed
+- Stopping `nepd serve` no longer cuts off a large answer that a slow client is still reading, even when the client has already sent its next request. Answered connections stay open until the client closes them, for 1 second at most, so a stop can take that much longer (#71).
+
 ## [0.2.4] - 2026-12-27
 
 ### Fixed

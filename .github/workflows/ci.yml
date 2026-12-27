@@ -20,7 +20,7 @@ jobs:
     env:
       RUL_VERSION: v1.3.3
       RUL_EXT_SHA: 0d9854a9905a2adef6cd276ca364d8ed4687018a
-      ENZY_VERSION: v0.1.0
+      ENZY_VERSION: v0.1.1
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -193,7 +193,7 @@ jobs:
     env:
       RUL_VERSION: v1.3.3
       RUL_EXT_SHA: 0d9854a9905a2adef6cd276ca364d8ed4687018a
-      ENZY_VERSION: v0.1.0
+      ENZY_VERSION: v0.1.1
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -249,7 +249,7 @@ jobs:
     env:
       RUL_VERSION: v1.3.3
       RUL_EXT_SHA: 0d9854a9905a2adef6cd276ca364d8ed4687018a
-      ENZY_VERSION: v0.1.0
+      ENZY_VERSION: v0.1.1
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

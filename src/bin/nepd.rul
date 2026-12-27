@@ -256,6 +256,7 @@ data seg 0 {
   ERR_WRITER = "nepd: failed to start single-writer worker thread\n"
   ERR_DEB = "nepd: failed to start debounce/extractor background workers\n"
   ERR_BIND = "nepd: failed to bind or listen on TCP address\n"
+  ERR_STDIO = "nepd: failed to set up the stdio event loop\n"
   ERR_SYNC = "nepd: failed to synchronize canonical directory\n"
   J_SYNC_0 = "{\"status\":\"ok\",\"scanned\":"
   J_SYNC_1 = ",\"inserted\":"
@@ -2993,7 +2994,11 @@ If $f32_clean
 End
 $f32_sbad = CmpLt %rc 0
 If $f32_sbad
-  Call 19(2, ERR_BIND.off, ERR_BIND.len)
+  If $w4_run_mcp
+    Call 19(2, ERR_STDIO.off, ERR_STDIO.len)
+  Else
+    Call 19(2, ERR_BIND.off, ERR_BIND.len)
+  End
   SysExit 1
 End
 SysExit 0
