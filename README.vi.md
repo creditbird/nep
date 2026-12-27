@@ -134,7 +134,7 @@ Hoặc kết nối qua Streamable HTTP tại `http://127.0.0.1:8080/mcp` khi đa
 
 **Khi lưu `content` không kèm `facts`** (`memory_save`, `POST /mcp`, `POST /v1/ingest`, `nepd hook on-stop --server`):
 
-- **Có cấu hình LLM** (`--llm-provider`): lượt hội thoại được xếp hàng và sự thật được trích xuất bất đồng bộ.
+- **Có cấu hình LLM** (`--llm-provider`): lượt hội thoại được lưu bền vào cơ sở dữ liệu và xếp hàng trích xuất bất đồng bộ; các lượt đang chờ được giữ qua lần khởi động lại và tự thử lại khi LLM lỗi tạm thời.
 - **Không có LLM**: văn bản được lưu thành sự thật `episodic` gắn với episode và truy xuất được ngay khi lời gọi trả về. Tới 8192 byte là một sự thật; dài hơn thì tách tại chỗ xuống dòng hoặc khoảng trắng nếu có (không cắt bỏ gì); quá 131072 byte bị từ chối với `413`. Gửi lại nội dung giống hệt không tạo ký ức hoạt động thứ hai.
 
 ### CLI Lifecycle Hooks

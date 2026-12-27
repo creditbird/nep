@@ -67,6 +67,15 @@ const TP_OFF_DATA_DIR = 0
 const TP_OFF_SINGLE_DB = 4096
 const TP_OFF_IN_TID = 13312
 
+const OP_PENDING = 9
+const DEB_OP_INGEST = 2
+const DEB_HDR_LEN = 744
+const DEB_PKT_CAP = 262144
+const MAX_BATCH_BYTES = 14336
+const MAX_DONE_IDS = 128
+const BT_PEND_OFF = 1046000
+const BT_DONE_N_OFF = 1046008
+const BT_DONE_IDS_OFF = 1046016
 const CHAN_REQ = 0
 const CHAN_RESP = 1
 const CHAN_EXT_WRITER_ACK = 2
@@ -103,6 +112,7 @@ const CKPT_INTERVAL_MS = 100
 const CKPT_BACKSTOP_PAGES = 16384
 # SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX (one thread uses the connection at a time)
 const CKPT_OPEN_FLAGS = 32770
+const CLOCK_REALTIME = 0
 const CLOCK_MONOTONIC = 1
 const EFD_FLAGS = 526336
 const EPOLLIN = 1
@@ -146,6 +156,7 @@ import region time_iso.out 10
 import region time_iso.meta 11
 import region nep.tp_meta 12
 import region nep.tp_buf 13
+import region srv.deb_pkt 18
 
 ffi 0 lib="libsqlite3.so.0" sym="sqlite3_db_filename" params=i64,ptr_nul ret=i64 worker_safe=true
 ffi 1 lib="libc.so.6" sym="strlen" params=i64 ret=i64 worker_safe=true
@@ -177,6 +188,8 @@ import func tenant_pool::configure_single 7
 import func tenant_pool::configure_dir 8
 import func tenant_pool::select_writer 9
 import func tenant_pool::close_all 10
+import func nep_bitemp::exec_pending 39
+import func debounce::try_enqueue 40
 
 # Exported writer worker API (23..30, exact frozen ABI)
 export func writer_worker::init 23
@@ -208,6 +221,7 @@ proof auto rule=region_decl target=14 lo=0 hi=WAL_BUF_CAP witness=u8:plain
 proof auto rule=region_decl target=15 lo=0 hi=WAL_STATE_CAP witness=i64:plain
 proof auto rule=region_decl target=16 lo=0 hi=CKPT_REGION_CAP witness=i64:plain
 proof auto rule=region_decl target=17 lo=0 hi=8 witness=u8:plain
+proof auto rule=region_decl target=18 lo=0 hi=DEB_PKT_CAP witness=u8:plain
 
 # Imported function signatures (0..10)
 proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -221,6 +235,8 @@ proof auto rule=func_sig target=7 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=8 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=9 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=10 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=39 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=40 lo=1 hi=i64 witness=i64
 
 # Local helper signatures (11..22)
 proof auto rule=func_sig target=11 lo=1 hi=i64 witness=i64
@@ -236,6 +252,12 @@ proof auto rule=func_sig target=20 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=21 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=22 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=31 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=46 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=45 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=44 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=43 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=42 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=41 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=32 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=33 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=34 lo=1 hi=i64 witness=i64
@@ -257,6 +279,8 @@ proof auto rule=func_sig target=writer_worker::exit_at lo=1 hi=i64 witness=i64
 # Imported function region effects (exact match with bitemporal.rul & tenant_pool.rul)
 func_region_effect func=0 slots=2..=11 pre=owned post=owned
 func_region_effect func=1 slots=2..=11 pre=owned post=owned
+func_region_effect func=39 slots=2..=11 pre=owned post=owned
+func_region_effect func=40 slot=18 pre=owned post=owned
 func_region_effect func=2 slots=2..=6 pre=owned post=owned
 func_region_effect func=3 slots=2..=6,9..=11 pre=owned post=owned
 func_region_effect func=4 slots=2..=6 pre=owned post=owned
@@ -279,7 +303,13 @@ func_region_effect func=18 slots=0,2 pre=owned post=owned
 func_region_effect func=19 slots=1,2 pre=owned post=owned
 func_region_effect func=20 slots=0,2..=7,12..=15 pre=owned post=owned
 func_region_effect func=21 slot=2 pre=owned post=owned
-func_region_effect func=22 slots=0..=15 pre=owned post=owned
+func_region_effect func=22 slots=0..=15,18 pre=owned post=owned
+func_region_effect func=41 slot=2 pre=owned post=owned
+func_region_effect func=42 slot=0 pre=owned post=owned
+func_region_effect func=43 slots=0,18 pre=owned post=owned
+func_region_effect func=44 slots=0,2 pre=owned post=owned
+func_region_effect func=45 slot=18 pre=owned post=owned
+func_region_effect func=46 slots=0,18 pre=owned post=owned
 func_region_effect func=31 slot=2 pre=owned post=owned
 func_region_effect func=32 slots=3,12,14,15 pre=owned post=owned
 func_region_effect func=33 slot=14 pre=owned post=owned
@@ -636,6 +666,7 @@ If $f22_ckfail
 End
 %running = 1
 
+RegionNew u8x1 18 DEB_PKT_CAP
 Block
   Loop
     $f22_stop = CmpEq %running 0
@@ -664,14 +695,16 @@ Block
     # Validate payload bounds inside received packet
     $f22_pneg = CmpLt %plen 0
     $f22_pbig = CmpGt %plen BT_IN_MAX
-    $f22_pend = Add REQ_HDR_LEN %plen
-    $f22_povf = CmpGt $f22_pend %pkt_cap
+    $f22_xpend = Add REQ_HDR_LEN %plen
+    $f22_povf = CmpGt $f22_xpend %pkt_cap
     $f22_pb0 = MaskOr $f22_pneg $f22_pbig
     $f22_pbad = MaskOr $f22_pb0 $f22_povf
     If $f22_pbad
       $f22_e7 = CmpEq %op OP_EXTRACTED_WRITE
       $f22_e8 = CmpEq %op OP_UPDATE_EMBEDDING
-      $f22_is_ext = MaskOr $f22_e7 $f22_e8
+      $f22_e9 = CmpEq %op OP_PENDING
+      $f22_is_ext0 = MaskOr $f22_e7 $f22_e8
+      $f22_is_ext = MaskOr $f22_is_ext0 $f22_e9
       If $f22_is_ext
         $f22_rnz0 = CmpEq %req_id 0
         $f22_rhas0 = MaskNot $f22_rnz0
@@ -802,7 +835,33 @@ Block
           RegionNew u8x1 1 RESP_PKT_CAP
         Else
           Call 18(%plen)
+          # Queue arguments: flags bit 0 = extract later, bit 1 = session ended
+          $f22_fl = RegionLoad u8x1 0 1
+          $f22_flw = Cast $f22_fl
+          $f22_pb = BitAnd $f22_flw 1
+          %rc = 0
+          $f22_q = CmpEq $f22_pb 1
+          If $f22_q
+            %rc = Call 42(4)
+          End
+          Call 41(BT_PEND_OFF, %rc)
+          Call 41(BT_DONE_N_OFF, 0)
           Call nep_bitemp::exec_ingest(%plen)
+          # Hand the written turn to the extraction queue before answering. If the
+          # queue is full the turn stays in the database and is picked up later.
+          If $f22_q
+            $f22_st = Call 17(BT_OUT_OFF)
+            $f22_okw = CmpEq $f22_st 202
+            If $f22_okw
+              $f22_ep = Call 17(BT_OUT_PAYLOAD_OFF)
+              $f22_epok = CmpGt $f22_ep 0
+              If $f22_epok
+                $f22_se0 = ShrU $f22_flw 1
+                $f22_se = BitAnd $f22_se0 1
+                Call 43($f22_ep, $f22_se)
+              End
+            End
+          End
           Call 19(OP_INGEST, %req_id)
           ChanSend CHAN_RESP 1
           RegionNew u8x1 1 RESP_PKT_CAP
@@ -928,9 +987,28 @@ Block
                       ChanSend CHAN_EXT_WRITER_ACK $f22_p7
                     End
                   Else
-                    Call 18(%plen)
-                    Call nep_bitemp::exec_ingest(%plen)
-                    Call 31(%req_id)
+                    # flags = number of turn ids after the payload; their queue rows
+                    # are removed in the same transaction as the result
+                    $f22_dn8 = RegionLoad u8x1 0 1
+                    $f22_dn = Cast $f22_dn8
+                    $f22_dnbig = CmpGt $f22_dn MAX_DONE_IDS
+                    $f22_dnbytes = Mul $f22_dn 8
+                    $f22_dntot = Add $f22_xpend $f22_dnbytes
+                    $f22_dnovf = CmpGt $f22_dntot %pkt_cap
+                    $f22_dnbad = MaskOr $f22_dnbig $f22_dnovf
+                    If $f22_dnbad
+                      $f22_r7z2 = CmpEq %req_id 0
+                      $f22_r7h2 = MaskNot $f22_r7z2
+                      If $f22_r7h2
+                        $f22_p7b = Shl 400 32
+                        ChanSend CHAN_EXT_WRITER_ACK $f22_p7b
+                      End
+                    Else
+                      Call 18(%plen)
+                      Call 44(%plen, $f22_dn)
+                      Call nep_bitemp::exec_ingest(%plen)
+                      Call 31(%req_id)
+                    End
                   End
                 Else
                   $f22_op8 = CmpEq %op OP_UPDATE_EMBEDDING
@@ -964,6 +1042,62 @@ Block
                       Call 21(%req_id)
                     End
                   Else
+                   $f22_op9 = CmpEq %op OP_PENDING
+                   If $f22_op9
+                    %status = 400
+                    $f22_p9lo = CmpLt %plen 16
+                    $f22_ib0 = Sub %plen 8
+                    $f22_rem9 = Rem $f22_ib0 8
+                    $f22_rem9nz = CmpEq $f22_rem9 0
+                    $f22_rem9bad = MaskNot $f22_rem9nz
+                    $f22_ni0 = Div $f22_ib0 8
+                    $f22_ni9big = CmpGt $f22_ni0 MAX_DONE_IDS
+                    $f22_p9b0 = MaskOr $f22_p9lo $f22_rem9bad
+                    $f22_p9bad = MaskOr $f22_p9b0 $f22_ni9big
+                    $f22_p9ok = MaskNot $f22_p9bad
+                    %err_code = 0
+                    If $f22_p9ok
+                      %rc = Call 20(%tid_len)
+                      %status = 500
+                      $f22_s9ok = CmpEq %rc 0
+                      If $f22_s9ok
+                        Call 18(%plen)
+                        $f22_k8 = RegionLoad u8x1 0 1
+                        $f22_k = Cast $f22_k8
+                        $f22_ns = SysClockGettime CLOCK_REALTIME
+                        $f22_now = Div $f22_ns 1000000000
+                        Call 41(BT_DONE_N_OFF, $f22_now)
+                        $f22_res = Call nep_bitemp::exec_pending($f22_k, $f22_ni0)
+                        Call 41(BT_DONE_N_OFF, 0)
+                        # 200 ok, 409 claim refused, 201 some turns were abandoned (count in low 32 bits), 500 error
+                        $f22_p9err = CmpLt $f22_res 0
+                        If $f22_p9err
+                          %status = 500
+                        Else
+                          %status = 200
+                          $f22_isf = CmpEq $f22_k 4
+                          If $f22_isf
+                            $f22_ab = CmpGt $f22_res 0
+                            If $f22_ab
+                              %status = 201
+                              %err_code = BitAnd $f22_res 4294967295
+                            End
+                          Else
+                            $f22_isd = CmpEq $f22_k 3
+                            $f22_notd = MaskNot $f22_isd
+                            $f22_ref = CmpEq $f22_res 0
+                            $f22_refused = MaskAnd $f22_notd $f22_ref
+                            If $f22_refused
+                              %status = 409
+                            End
+                          End
+                        End
+                      End
+                    End
+                    $f22_p9hi = Shl %status 32
+                    $f22_p9 = BitOr $f22_p9hi %err_code
+                    ChanSend CHAN_EXT_WRITER_ACK $f22_p9
+                   Else
                     Call 16(0, 0)
                     $f22_opbu = Cast u8x1 %op
                     RegionStore u8x1 1 0 $f22_opbu
@@ -973,6 +1107,7 @@ Block
                     Call 16(32, 0)
                     ChanSend CHAN_RESP 1
                     RegionNew u8x1 1 RESP_PKT_CAP
+                   End
                   End
                 End
               End
@@ -1695,5 +1830,233 @@ local %th = 1
 $f38_bad = CmpLt %th 0
 If $f38_bad
   Return %th
+End
+End 0
+
+# Func 41: bt_put_i64(off, val) -> 0 into nep.bt_buf
+Func 41
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f41_lt = CmpLt %i 8
+    $f41_dn = MaskNot $f41_lt
+    BrIf $f41_dn 1
+    $f41_sh = Mul %i 8
+    $f41_v = ShrU %val $f41_sh
+    $f41_b = BitAnd $f41_v 255
+    $f41_c = Cast u8x1 $f41_b
+    $f41_p = Add %off %i
+    RegionStore u8x1 2 $f41_p $f41_c
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 42: req_uint(off) -> little-endian u32 from srv.writer_pkt
+Func 42
+local %off = 0
+local %i = 1
+local %acc = 2
+%acc = 0
+%i = 0
+Block
+  Loop
+    $f42_lt = CmpLt %i 4
+    $f42_dn = MaskNot $f42_lt
+    BrIf $f42_dn 1
+    $f42_p = Add %off %i
+    $f42_b = RegionLoad u8x1 0 $f42_p
+    $f42_v = Cast $f42_b
+    $f42_sh = Mul %i 8
+    $f42_sv = Shl $f42_v $f42_sh
+    %acc = BitOr %acc $f42_sv
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %acc
+
+# Func 43: forward_turn(episode_id, session_end) -> 0
+# Rebuilds the queue packet of a written turn from the ingest request.
+Func 43
+local %ep = 0
+local %se = 1
+local %i = 2
+local %sp = 3
+local %len = 4
+local %dp = 5
+local %fld = 6
+local %tl = 7
+local %lim = 8
+%i = 0
+Block
+  Loop
+    $f43_zl = CmpLt %i DEB_HDR_LEN
+    $f43_zd = MaskNot $f43_zl
+    BrIf $f43_zd 1
+    $f43_z = Cast u8x1 0
+    RegionStore u8x1 18 %i $f43_z
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f43_op = Cast u8x1 DEB_OP_INGEST
+RegionStore u8x1 18 0 $f43_op
+$f43_fw = Cast u8x1 1
+RegionStore u8x1 18 1 $f43_fw
+$f43_se = Cast u8x1 %se
+RegionStore u8x1 18 24 $f43_se
+Call 45(8, %ep, 8)
+# now_sec (payload head)
+%i = 0
+Block
+  Loop
+    $f43_nl = CmpLt %i 8
+    $f43_nd = MaskNot $f43_nl
+    BrIf $f43_nd 1
+    $f43_ns = Add REQ_HDR_LEN %i
+    $f43_nb = RegionLoad u8x1 0 $f43_ns
+    $f43_np = Add 16 %i
+    RegionStore u8x1 18 $f43_np $f43_nb
+    %i = Add %i 1
+    Br 0
+  End
+End
+# tenant id
+%tl = Call 11(2)
+$f43_tlbad = CmpGt %tl 64
+If $f43_tlbad
+  Return 0
+End
+Call 45(26, %tl, 2)
+Call 46(REQ_TID_OFF, 28, %tl)
+# entity, session, source, reference_time: u16 length + bytes
+%sp = Add REQ_HDR_LEN 8
+%fld = 0
+Block
+  Loop
+    $f43_fl = CmpLt %fld 4
+    $f43_fd = MaskNot $f43_fl
+    BrIf $f43_fd 1
+    $f43_l0 = Call 42(%sp)
+    %len = BitAnd $f43_l0 65535
+    %sp = Add %sp 2
+    %dp = 92
+    %lim = 256
+    $f43_f1 = CmpEq %fld 1
+    If $f43_f1
+      %dp = 350
+    End
+    $f43_f2 = CmpEq %fld 2
+    If $f43_f2
+      %dp = 608
+      %lim = 64
+    End
+    $f43_f3 = CmpEq %fld 3
+    If $f43_f3
+      %dp = 674
+      %lim = 64
+    End
+    $f43_fbig = CmpGt %len %lim
+    If $f43_fbig
+      Return 0
+    End
+    Call 45(%dp, %len, 2)
+    $f43_dd = Add %dp 2
+    Call 46(%sp, $f43_dd, %len)
+    %sp = Add %sp %len
+    %fld = Add %fld 1
+    Br 0
+  End
+End
+%len = Call 42(%sp)
+%sp = Add %sp 4
+$f43_r0 = CmpLt %len 1
+$f43_r1 = CmpGt %len MAX_BATCH_BYTES
+$f43_rbad = MaskOr $f43_r0 $f43_r1
+If $f43_rbad
+  Return 0
+End
+Call 45(740, %len, 4)
+Call 46(%sp, DEB_HDR_LEN, %len)
+$f43_total = Add DEB_HDR_LEN %len
+Call debounce::try_enqueue($f43_total)
+End 0
+
+# Func 44: copy_done_ids(payload_len, n) -> 0 (ids follow the payload)
+Func 44
+local %plen = 0
+local %n = 1
+local %i = 2
+local %sp = 3
+local %dp = 4
+local %end = 5
+Call 41(BT_PEND_OFF, 0)
+Call 41(BT_DONE_N_OFF, %n)
+%end = Mul %n 8
+%sp = Add REQ_HDR_LEN %plen
+%i = 0
+Block
+  Loop
+    $f44_lt = CmpLt %i %end
+    $f44_dn = MaskNot $f44_lt
+    BrIf $f44_dn 1
+    $f44_s = Add %sp %i
+    $f44_b = RegionLoad u8x1 0 $f44_s
+    %dp = Add BT_DONE_IDS_OFF %i
+    RegionStore u8x1 2 %dp $f44_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 45: deb_put(off, val, width) -> 0 little-endian into srv.deb_pkt
+Func 45
+local %off = 0
+local %val = 1
+local %w = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $f45_lt = CmpLt %i %w
+    $f45_dn = MaskNot $f45_lt
+    BrIf $f45_dn 1
+    $f45_sh = Mul %i 8
+    $f45_v = ShrU %val $f45_sh
+    $f45_b = BitAnd $f45_v 255
+    $f45_c = Cast u8x1 $f45_b
+    $f45_p = Add %off %i
+    RegionStore u8x1 18 $f45_p $f45_c
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 46: deb_copy(from_writer_pkt, to_deb_pkt, len) -> 0
+Func 46
+local %from = 0
+local %to = 1
+local %len = 2
+local %i = 3
+%i = 0
+Block
+  Loop
+    $f46_lt = CmpLt %i %len
+    $f46_dn = MaskNot $f46_lt
+    BrIf $f46_dn 1
+    $f46_s = Add %from %i
+    $f46_b = RegionLoad u8x1 0 $f46_s
+    $f46_d = Add %to %i
+    RegionStore u8x1 18 $f46_d $f46_b
+    %i = Add %i 1
+    Br 0
+  End
 End
 End 0

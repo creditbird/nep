@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Stopping `nepd serve` no longer cuts off a large answer that a slow client is still reading, even when the client has already sent its next request. Answered connections stay open until the client closes them, for 1 second at most, so a stop can take that much longer (#71).
+- With an LLM configured, acknowledged turns (`202` / MCP `"status":"accepted"`) are no longer lost if `nepd` stops, is killed, closes early on MCP stdio, fills the in-memory debounce buffer, or hits an LLM or writer error. Each turn is recorded in a separate `extract_pending` table in the same SQLite transaction as its `episodes` row before entering the debounce queue, claimed atomically before calling the LLM, and cleared atomically when extracted facts commit (or when the LLM returns a valid empty answer). Failed calls retry with exponential backoff over more than 24 hours (up to 31 attempts; abandoning logs one line to stderr without conversation content), and `--data-dir` discovers pending turns as tenants are opened. Upgrading an existing database leaves `extract_pending` empty so old episodes are not sent to the LLM (#73).
 
 ## [0.2.4] - 2026-12-27
 

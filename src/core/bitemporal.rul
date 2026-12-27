@@ -51,6 +51,16 @@ const STMT_BUMP_ACCESS = 11
 const STMT_CHECK_WINDOW = 12
 const STMT_UPD_EMB = 13
 const STMT_SEL_DUP = 40
+const STMT_PEND_INS = 43
+const STMT_PEND_DEL = 44
+const STMT_PEND_CLAIM = 45
+const STMT_PEND_FAIL = 46
+const STMT_PEND_DROP = 47
+# Extraction queue arguments of the next exec_ingest, above any payload or result.
+# The writer sets all of them; every other caller leaves the zeroed region alone.
+const BT_PEND_OFF = 1046000
+const BT_DONE_N_OFF = 1046008
+const BT_DONE_IDS_OFF = 1046016
 
 # 1 exported region (exact frozen ABI)
 export region nep.bt_buf 0
@@ -104,13 +114,14 @@ export func nep_bitemp::exec_feedback 45
 export func nep_bitemp::exec_invalidate 46
 export func nep_bitemp::exec_bump_access 47
 export func nep_bitemp::exec_update_embedding 48
+export func nep_bitemp::exec_pending 49
 
 data seg 0 {
   SQL_PRAGMAS = "PRAGMA journal_size_limit=67108864;PRAGMA temp_store=MEMORY;PRAGMA mmap_size=268435456;PRAGMA cache_size=-64000;"
   SQL_DDL_1 = "CREATE TABLE IF NOT EXISTS entity_summaries(entity_id TEXT PRIMARY KEY,entity_type TEXT NOT NULL DEFAULT 'customer',summary_text TEXT NOT NULL DEFAULT '',last_summarized_memory_id INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS episodes(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_id TEXT NOT NULL,session_id TEXT NOT NULL,source_type TEXT NOT NULL DEFAULT 'chat',raw_content TEXT NOT NULL,reference_time TEXT NOT NULL,created_at INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS idx_episodes_entity_session ON episodes(entity_id,session_id,created_at DESC);"
   SQL_DDL_2 = "CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_id TEXT NOT NULL,fact_text TEXT NOT NULL,fact_normalized TEXT NOT NULL,tier TEXT NOT NULL DEFAULT 'episodic' CHECK(tier IN('core','preference','episodic','working')),access_count INTEGER NOT NULL DEFAULT 1,last_accessed_at INTEGER NOT NULL,feedback_weight REAL NOT NULL DEFAULT 0.5 CHECK(feedback_weight>=0.0 AND feedback_weight<=1.0),created_at INTEGER NOT NULL,valid_from TEXT NOT NULL,valid_until TEXT DEFAULT NULL,superseded_by INTEGER DEFAULT NULL REFERENCES memories(id),source_episode_id INTEGER DEFAULT NULL REFERENCES episodes(id),embedding BLOB DEFAULT NULL,embedding_model TEXT DEFAULT NULL);CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(entity_id,valid_until,tier);CREATE INDEX IF NOT EXISTS idx_memories_superseded ON memories(superseded_by) WHERE superseded_by IS NOT NULL;CREATE INDEX IF NOT EXISTS idx_memories_text ON memories(entity_id,fact_text) WHERE valid_until IS NULL;"
   SQL_DDL_3 = "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(fact_text,fact_normalized,entity_id UNINDEXED,content='memories',content_rowid='id',tokenize='unicode61 remove_diacritics 2',prefix='2 3');CREATE TRIGGER IF NOT EXISTS trg_memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid,fact_text,fact_normalized,entity_id) VALUES(new.id,new.fact_text,new.fact_normalized,new.entity_id);END;CREATE TRIGGER IF NOT EXISTS trg_memories_ad AFTER DELETE ON memories BEGIN INSERT INTO memories_fts(memories_fts,rowid,fact_text,fact_normalized,entity_id) VALUES('delete',old.id,old.fact_text,old.fact_normalized,old.entity_id);END;CREATE TRIGGER IF NOT EXISTS trg_memories_au AFTER UPDATE OF fact_text,fact_normalized ON memories BEGIN INSERT INTO memories_fts(memories_fts,rowid,fact_text,fact_normalized,entity_id) VALUES('delete',old.id,old.fact_text,old.fact_normalized,old.entity_id);INSERT INTO memories_fts(rowid,fact_text,fact_normalized,entity_id) VALUES(new.id,new.fact_text,new.fact_normalized,new.entity_id);END;"
-  SQL_DDL_4 = "CREATE TABLE IF NOT EXISTS memory_edges(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_id TEXT NOT NULL,subject_name TEXT NOT NULL,predicate TEXT NOT NULL,object_name TEXT NOT NULL,memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,valid_until TEXT DEFAULT NULL);CREATE INDEX IF NOT EXISTS idx_edges_lookup ON memory_edges(entity_id,subject_name,valid_until);CREATE INDEX IF NOT EXISTS idx_edges_reverse ON memory_edges(entity_id,object_name,valid_until);CREATE TABLE IF NOT EXISTS canonical_docs(doc_id TEXT PRIMARY KEY,category TEXT NOT NULL,title TEXT NOT NULL,content TEXT NOT NULL,content_normalized TEXT NOT NULL,file_hash TEXT NOT NULL,embedding BLOB DEFAULT NULL,updated_at INTEGER NOT NULL);CREATE VIRTUAL TABLE IF NOT EXISTS canonical_docs_fts USING fts5(title,content,content_normalized,category UNINDEXED,content='canonical_docs',content_rowid='rowid',tokenize='unicode61 remove_diacritics 2');CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_ai AFTER INSERT ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(rowid,title,content,content_normalized,category) VALUES(new.rowid,new.title,new.content,new.content_normalized,new.category);END;CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_ad AFTER DELETE ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(canonical_docs_fts,rowid,title,content,content_normalized,category) VALUES('delete',old.rowid,old.title,old.content,old.content_normalized,old.category);END;CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_au AFTER UPDATE OF title,content,content_normalized ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(canonical_docs_fts,rowid,title,content,content_normalized,category) VALUES('delete',old.rowid,old.title,old.content,old.content_normalized,old.category);INSERT INTO canonical_docs_fts(rowid,title,content,content_normalized,category) VALUES(new.rowid,new.title,new.content,new.content_normalized,new.category);END;"
+  SQL_DDL_4 = "CREATE TABLE IF NOT EXISTS memory_edges(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_id TEXT NOT NULL,subject_name TEXT NOT NULL,predicate TEXT NOT NULL,object_name TEXT NOT NULL,memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,valid_until TEXT DEFAULT NULL);CREATE INDEX IF NOT EXISTS idx_edges_lookup ON memory_edges(entity_id,subject_name,valid_until);CREATE INDEX IF NOT EXISTS idx_edges_reverse ON memory_edges(entity_id,object_name,valid_until);CREATE TABLE IF NOT EXISTS canonical_docs(doc_id TEXT PRIMARY KEY,category TEXT NOT NULL,title TEXT NOT NULL,content TEXT NOT NULL,content_normalized TEXT NOT NULL,file_hash TEXT NOT NULL,embedding BLOB DEFAULT NULL,updated_at INTEGER NOT NULL);CREATE VIRTUAL TABLE IF NOT EXISTS canonical_docs_fts USING fts5(title,content,content_normalized,category UNINDEXED,content='canonical_docs',content_rowid='rowid',tokenize='unicode61 remove_diacritics 2');CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_ai AFTER INSERT ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(rowid,title,content,content_normalized,category) VALUES(new.rowid,new.title,new.content,new.content_normalized,new.category);END;CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_ad AFTER DELETE ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(canonical_docs_fts,rowid,title,content,content_normalized,category) VALUES('delete',old.rowid,old.title,old.content,old.content_normalized,old.category);END;CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_au AFTER UPDATE OF title,content,content_normalized ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(canonical_docs_fts,rowid,title,content,content_normalized,category) VALUES('delete',old.rowid,old.title,old.content,old.content_normalized,old.category);INSERT INTO canonical_docs_fts(rowid,title,content,content_normalized,category) VALUES(new.rowid,new.title,new.content,new.content_normalized,new.category);END;CREATE TABLE IF NOT EXISTS extract_pending(episode_id INTEGER PRIMARY KEY,next_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0);CREATE INDEX IF NOT EXISTS idx_extract_pending_next ON extract_pending(next_at);"
   SQL_BEGIN = "BEGIN IMMEDIATE"
   SQL_COMMIT = "COMMIT"
   SQL_ROLLBACK = "ROLLBACK"
@@ -127,6 +138,11 @@ data seg 0 {
   Q_BUMP_ACCESS = "UPDATE memories SET access_count=access_count+1,last_accessed_at=?1 WHERE id=?2 AND (entity_id=?3 OR ?3='*')"
   Q_CHECK_WINDOW = "SELECT CASE WHEN unixepoch(valid_from) IS NOT NULL AND unixepoch(?1) < unixepoch(valid_from) THEN -1 ELSE 1 END FROM memories WHERE id=?2 AND entity_id=?3 AND valid_until IS NULL"
   Q_UPD_EMB = "UPDATE memories SET embedding=?1, embedding_model=?2 WHERE id=?3 AND entity_id=?4"
+  Q_PEND_INS = "INSERT OR IGNORE INTO extract_pending(episode_id,next_at) VALUES(?1,?2)"
+  Q_PEND_DEL = "DELETE FROM extract_pending WHERE episode_id=?1"
+  Q_PEND_CLAIM = "UPDATE extract_pending SET attempts=attempts+1,next_at=?2 WHERE episode_id=?1 AND (attempts=?4 OR next_at<=?3)"
+  Q_PEND_FAIL = "UPDATE extract_pending SET next_at=?2+CASE attempts WHEN 1 THEN 10 WHEN 2 THEN 30 WHEN 3 THEN 90 WHEN 4 THEN 270 WHEN 5 THEN 810 WHEN 6 THEN 2430 ELSE 3600 END WHERE episode_id=?1"
+  Q_PEND_DROP = "DELETE FROM extract_pending WHERE episode_id=?1 AND attempts>=31"
   Q_SEL_DUP = "SELECT id FROM memories WHERE entity_id=?1 AND fact_text=?2 AND valid_until IS NULL LIMIT 1"
   ISO_MIDNIGHT_SUFFIX = "T00:00:00Z"
   DEF_SESSION = "default"
@@ -204,6 +220,8 @@ proof auto rule=func_sig target=nep_bitemp::exec_feedback lo=1 hi=i64 witness=i6
 proof auto rule=func_sig target=nep_bitemp::exec_invalidate lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_bitemp::exec_bump_access lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_bitemp::exec_update_embedding lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_bitemp::exec_pending lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=50 lo=2 hi=i64,i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=4 pre=owned post=owned
@@ -248,6 +266,7 @@ func_region_effect func=36 slots=1,3 pre=owned post=owned
 func_region_effect func=37 slots=1,3,6 pre=owned post=owned
 func_region_effect func=38 slot=1 pre=owned post=owned
 func_region_effect func=39 slots=0,5 pre=owned post=owned
+func_region_effect func=50 slots=0,1,3 pre=owned post=owned
 
 # Exported function region effects (exact frozen ABI)
 func_region_effect func=nep_bitemp::init slots=0..=9 pre=owned post=owned
@@ -255,6 +274,7 @@ func_region_effect func=nep_bitemp::open_db slots=0..=4 pre=owned post=owned
 func_region_effect func=nep_bitemp::close_db slot=1 pre=owned post=owned
 func_region_effect func=nep_bitemp::normalize_iso slots=0,7,8,9 pre=owned post=owned
 func_region_effect func=nep_bitemp::exec_ingest slots=0..=9 pre=owned post=owned
+func_region_effect func=nep_bitemp::exec_pending slots=0..=9 pre=owned post=owned
 func_region_effect func=nep_bitemp::exec_feedback slots=0..=4 pre=owned post=owned
 func_region_effect func=nep_bitemp::exec_invalidate slots=0..=4,7..=9 pre=owned post=owned
 func_region_effect func=nep_bitemp::exec_bump_access slots=0..=4 pre=owned post=owned
@@ -764,6 +784,36 @@ End
 $f41_p13 = CmpEq %rc 0
 $f41_np13 = MaskNot $f41_p13
 If $f41_np13
+  Return %rc
+End
+%rc = Call 33(Q_PEND_INS.off, Q_PEND_INS.len, STMT_PEND_INS)
+$f41_q0 = CmpEq %rc 0
+$f41_nq0 = MaskNot $f41_q0
+If $f41_nq0
+  Return %rc
+End
+%rc = Call 33(Q_PEND_DEL.off, Q_PEND_DEL.len, STMT_PEND_DEL)
+$f41_q1 = CmpEq %rc 0
+$f41_nq1 = MaskNot $f41_q1
+If $f41_nq1
+  Return %rc
+End
+%rc = Call 33(Q_PEND_CLAIM.off, Q_PEND_CLAIM.len, STMT_PEND_CLAIM)
+$f41_q2 = CmpEq %rc 0
+$f41_nq2 = MaskNot $f41_q2
+If $f41_nq2
+  Return %rc
+End
+%rc = Call 33(Q_PEND_FAIL.off, Q_PEND_FAIL.len, STMT_PEND_FAIL)
+$f41_q3 = CmpEq %rc 0
+$f41_nq3 = MaskNot $f41_q3
+If $f41_nq3
+  Return %rc
+End
+%rc = Call 33(Q_PEND_DROP.off, Q_PEND_DROP.len, STMT_PEND_DROP)
+$f41_q4 = CmpEq %rc 0
+$f41_nq4 = MaskNot $f41_q4
+If $f41_nq4
   Return %rc
 End
 %rc = Call 33(Q_SEL_DUP.off, Q_SEL_DUP.len, STMT_SEL_DUP)
@@ -1806,6 +1856,15 @@ If $f44_whs
   End
 End
 
+# Queue this episode for extraction, or clear the ones just extracted, atomically
+$f44_pq = Call 50(%ep_id, %now_sec)
+$f44_pqbad = CmpLt $f44_pq 0
+If $f44_pqbad
+  Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  Call 31(500, ERR_DB, 0)
+  Return -500
+End
+
 # Commit atomic transaction
 %rc = Call 32(SQL_COMMIT.off, SQL_COMMIT.len)
 $f44_cmok = CmpEq %rc 0
@@ -2435,3 +2494,183 @@ Call 31(200, ERR_OK, 8)
 End 0
 
 output $fn_upd_emb
+
+# Func 49: exec_pending(kind, n) over ids at bt[8..], argument at bt[0..8).
+# kind 1 claim new turns, 2 claim due retries (both: argument = hold seconds,
+# all or nothing, returns 1 if claimed, 0 if refused, -1 on SQLite error),
+# 3 done (0 on ok, -1 on SQLite error),
+# 4 failed (returns how many were abandoned, or -1 on SQLite error).
+# The writer passes the current time at bt[BT_DONE_N_OFF].
+Func nep_bitemp::exec_pending
+local %kind = 0
+local %n = 1
+local %i = 2
+local %id = 3
+local %now = 4
+local %arg = 5
+local %res = 6
+local %off = 7
+local %stmt = 8
+%now = Call 28(BT_DONE_N_OFF)
+%arg = Call 28(0)
+%res = 0
+$f49_c1 = CmpEq %kind 1
+$f49_c2 = CmpEq %kind 2
+$f49_claim = MaskOr $f49_c1 $f49_c2
+If $f49_claim
+  $f49_bg = Call 32(SQL_BEGIN.off, SQL_BEGIN.len)
+  $f49_bgok = CmpEq $f49_bg 0
+  $f49_bgbad = MaskNot $f49_bgok
+  If $f49_bgbad
+    Return -1
+  End
+  %res = 1
+End
+%i = 0
+Block
+  Loop
+    $f49_lt = CmpLt %i %n
+    $f49_dn = MaskNot $f49_lt
+    BrIf $f49_dn 1
+    $f49_o8 = Mul %i 8
+    %off = Add $f49_o8 8
+    %id = Call 28(%off)
+    If $f49_claim
+      Call sqlitx::reset(STMT_PEND_CLAIM)
+      Call sqlitx::bind_int64(STMT_PEND_CLAIM, 1, %id)
+      $f49_hold = Add %now %arg
+      Call sqlitx::bind_int64(STMT_PEND_CLAIM, 2, $f49_hold)
+      If $f49_c1
+        # A new turn may be claimed before its time if nobody has tried it
+        Call sqlitx::bind_int64(STMT_PEND_CLAIM, 3, -1)
+        Call sqlitx::bind_int64(STMT_PEND_CLAIM, 4, 0)
+      Else
+        Call sqlitx::bind_int64(STMT_PEND_CLAIM, 3, %now)
+        Call sqlitx::bind_int64(STMT_PEND_CLAIM, 4, -1)
+      End
+      $f49_rc = Call sqlitx::step(STMT_PEND_CLAIM)
+      Call sqlitx::reset(STMT_PEND_CLAIM)
+      $f49_ch = Call sqlitx::changes()
+      $f49_done = CmpEq $f49_rc SQLITE_DONE
+      $f49_one = CmpEq $f49_ch 1
+      $f49_ok = MaskAnd $f49_done $f49_one
+      $f49_nok = MaskNot $f49_ok
+      If $f49_nok
+        If $f49_done
+          %res = 0
+        Else
+          %res = -1
+        End
+        Br 3
+      End
+    Else
+      $f49_isdone = CmpEq %kind 3
+      If $f49_isdone
+        Call sqlitx::reset(STMT_PEND_DEL)
+        Call sqlitx::bind_int64(STMT_PEND_DEL, 1, %id)
+        $f49_xrc = Call sqlitx::step(STMT_PEND_DEL)
+        Call sqlitx::reset(STMT_PEND_DEL)
+        $f49_xd = CmpEq $f49_xrc SQLITE_DONE
+        $f49_xbad = MaskNot $f49_xd
+        If $f49_xbad
+          Return -1
+        End
+      Else
+        Call sqlitx::reset(STMT_PEND_DROP)
+        Call sqlitx::bind_int64(STMT_PEND_DROP, 1, %id)
+        $f49_drc = Call sqlitx::step(STMT_PEND_DROP)
+        Call sqlitx::reset(STMT_PEND_DROP)
+        $f49_dd = CmpEq $f49_drc SQLITE_DONE
+        $f49_dbad = MaskNot $f49_dd
+        If $f49_dbad
+          Return -1
+        End
+        $f49_dch = Call sqlitx::changes()
+        $f49_d1 = CmpEq $f49_dch 1
+        If $f49_d1
+          %res = Add %res 1
+        Else
+          Call sqlitx::reset(STMT_PEND_FAIL)
+          Call sqlitx::bind_int64(STMT_PEND_FAIL, 1, %id)
+          Call sqlitx::bind_int64(STMT_PEND_FAIL, 2, %now)
+          $f49_frc = Call sqlitx::step(STMT_PEND_FAIL)
+          Call sqlitx::reset(STMT_PEND_FAIL)
+          $f49_fd = CmpEq $f49_frc SQLITE_DONE
+          $f49_fbad = MaskNot $f49_fd
+          If $f49_fbad
+            Return -1
+          End
+        End
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+If $f49_claim
+  $f49_keep = CmpEq %res 1
+  If $f49_keep
+    $f49_cm = Call 32(SQL_COMMIT.off, SQL_COMMIT.len)
+    $f49_cmok = CmpEq $f49_cm 0
+    $f49_cmbad = MaskNot $f49_cmok
+    If $f49_cmbad
+      %res = -1
+      Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+    End
+  Else
+    Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
+  End
+End
+End %res
+
+# Func 50: pend_apply(ep_id, now) inside the ingest transaction -> 0 | -1
+Func 50
+local %ep = 0
+local %now = 1
+local %delay = 2
+local %n = 3
+local %i = 4
+local %off = 5
+local %id = 6
+%delay = Call 28(BT_PEND_OFF)
+$h50_ins0 = CmpGt %delay 0
+$h50_ins1 = CmpGt %ep 0
+$h50_ins = MaskAnd $h50_ins0 $h50_ins1
+If $h50_ins
+  Call sqlitx::reset(STMT_PEND_INS)
+  Call sqlitx::bind_int64(STMT_PEND_INS, 1, %ep)
+  $h50_at = Add %now %delay
+  Call sqlitx::bind_int64(STMT_PEND_INS, 2, $h50_at)
+  $h50_rc = Call sqlitx::step(STMT_PEND_INS)
+  Call sqlitx::reset(STMT_PEND_INS)
+  $h50_ok = CmpEq $h50_rc SQLITE_DONE
+  $h50_bad = MaskNot $h50_ok
+  If $h50_bad
+    Return -1
+  End
+End
+%n = Call 28(BT_DONE_N_OFF)
+%i = 0
+Block
+  Loop
+    $h50_lt = CmpLt %i %n
+    $h50_dn = MaskNot $h50_lt
+    BrIf $h50_dn 1
+    $h50_o8 = Mul %i 8
+    %off = Add BT_DONE_IDS_OFF $h50_o8
+    %id = Call 28(%off)
+    Call sqlitx::reset(STMT_PEND_DEL)
+    Call sqlitx::bind_int64(STMT_PEND_DEL, 1, %id)
+    $h50_drc = Call sqlitx::step(STMT_PEND_DEL)
+    Call sqlitx::reset(STMT_PEND_DEL)
+    $h50_dok = CmpEq $h50_drc SQLITE_DONE
+    $h50_dbad = MaskNot $h50_dok
+    If $h50_dbad
+      Return -1
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
