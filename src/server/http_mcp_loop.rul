@@ -127,7 +127,13 @@ const TENANT_DST_OFF = 787456
 
 const CFG_LLM_PROV = 0
 const CFG_EMB_PROV = 8
+const CFG_DEB_MS = 40
+const CFG_DEB_MAX = 48
 const CFG_TEN_MODE = 64
+const DEB_OP_TOUCH_TENANT = 8
+const TEN_CACHE_BASE = 136192
+const FNV_OFFSET = -3750763034362895579
+const FNV_PRIME = 1099511628211
 
 const MAX_TID_LEN = 64
 const MAX_ENTITY_LEN = 256
@@ -617,6 +623,7 @@ proof auto rule=func_sig target=120 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=121 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=122 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=123 lo=3 hi=i64,i64,i64 witness=i64
+proof auto rule=func_sig target=124 lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match)
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -706,8 +713,8 @@ func_region_effect func=78 slots=0,4..=6 pre=owned post=owned
 func_region_effect func=79 slots=0..=47 pre=owned post=owned
 func_region_effect func=nep_server::serve_stdio slots=0..=47 pre=owned post=owned
 func_region_effect func=84 slots=4,6,27,41..=46 pre=owned post=owned
-func_region_effect func=85 slots=4..=17,27..=29 pre=owned post=owned
-func_region_effect func=86 slots=4..=17,27..=29,41..=46 pre=owned post=owned
+func_region_effect func=85 slots=0,4..=17,27..=30 pre=owned post=owned
+func_region_effect func=86 slots=0,4..=17,27..=30,41..=46 pre=owned post=owned
 func_region_effect func=87 slot=10 pre=owned post=owned
 func_region_effect func=88 slot=10 pre=owned post=owned
 func_region_effect func=89 slots=7..=10,25 pre=owned post=owned
@@ -745,6 +752,7 @@ func_region_effect func=120 slots=0..=3 pre=owned post=owned
 func_region_effect func=121 slot=0 pre=owned post=owned
 func_region_effect func=122 slot=0 pre=owned post=owned
 func_region_effect func=123 slot=0 pre=owned post=owned
+func_region_effect func=124 slots=0,27,29,30 pre=owned post=owned
 
 # Func 1: enzy_init_lits() -> 0. Stages static route/header/body literals into enzy.buf[256..1024).
 Func 1
@@ -1638,6 +1646,7 @@ If $f46_srbad
   End
   Return 0
 End
+Call 124(%tid_len)
 
 # 1. Required string field: entity_id
 Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
@@ -2114,6 +2123,9 @@ local %llm_prov = 42
 local %emb_prov = 43
 local %flags = 44
 local %tbase = 45
+local %p_dms = 46
+local %p_dmx = 47
+local %p_del = 48
 
 %boff = RegionLoad i64x1 6 META_BODY_OFF
 %ka = RegionLoad i64x1 6 META_KEEP_ALIVE
@@ -3140,16 +3152,28 @@ If $f47_hw_any
 End
 Call 64(%slot, TAIL_FLAGS, %flags)
 
-# If LLM extractor is configured and skip_deb == 0 and (has_raw || session_end):
-# stage into background Debounce Queue first (fail-closed 503/413, < 0.05ms RAM ack)
+# Write-first, queue-after (#73):
+# - When LLM is configured and raw_content is present: reject >14KiB fail-closed (413), then write
+#   episode + extract_pending row atomically via writer_worker, which forwards the turn (with episode_id)
+#   to debounce before answering 202.
+# - When LLM is configured and ONLY session_end=true (has_raw == 0): stage directly into debounce to flush.
 %llm_prov = Call 59(CFG_LLM_PROV)
 $f47_sd0 = CmpEq %skip_deb 0
 $f47_lp_on = CmpGt %llm_prov 0
-$f47_has_deb0 = CmpGt %has_raw 0
+$f47_has_r = CmpGt %has_raw 0
+$f47_no_r = CmpEq %has_raw 0
 $f47_has_deb1 = CmpEq %sess_end 1
-$f47_has_deb = MaskOr $f47_has_deb0 $f47_has_deb1
-$f47_do_d0 = MaskAnd $f47_sd0 $f47_lp_on
-$f47_do_deb = MaskAnd $f47_do_d0 $f47_has_deb
+$f47_do_ext0 = MaskAnd $f47_sd0 $f47_lp_on
+$f47_do_ext = MaskAnd $f47_do_ext0 $f47_has_r
+If $f47_do_ext
+  $f47_rbig2 = CmpGt %raw_len MAX_BATCH_BYTES
+  If $f47_rbig2
+    Call http_wire::write_error(413, 19)
+    Return 0
+  End
+End
+$f47_pure_se0 = MaskAnd $f47_do_ext0 $f47_no_r
+$f47_do_deb = MaskAnd $f47_pure_se0 $f47_has_deb1
 If $f47_do_deb
   $f47_rbig = CmpGt %raw_len MAX_BATCH_BYTES
   If $f47_rbig
@@ -3303,10 +3327,43 @@ End
 
 $f47_plen = Sub %wp REQ_HDR_LEN
 Call 67(OP_INGEST, %req_id, $f47_plen, %tid_len)
+If $f47_do_ext
+  # Initial retry delay covers the full sliding debounce window: debounce_ms * debounce_max_msgs (+1s rounding)
+  %p_dms = Call 59(CFG_DEB_MS)
+  $f47_dm0 = CmpLt %p_dms 1
+  If $f47_dm0
+    %p_dms = 30000
+  End
+  %p_dmx = Call 59(CFG_DEB_MAX)
+  $f47_dx0 = CmpLt %p_dmx 1
+  If $f47_dx0
+    %p_dmx = 6
+  End
+  $f47_wms = Mul %p_dms %p_dmx
+  $f47_w999 = Add $f47_wms 999
+  $f47_wsec = Div $f47_w999 1000
+  %p_del = Add $f47_wsec 1
+  $f47_dlo = CmpLt %p_del 2
+  If $f47_dlo
+    %p_del = 2
+  End
+  $f47_dhi = CmpGt %p_del 86400
+  If $f47_dhi
+    %p_del = 86400
+  End
+  $f47_se2 = Shl %sess_end 1
+  $f47_wfl = BitOr 1 $f47_se2
+  $f47_wflb = Cast u8x1 $f47_wfl
+  RegionStore u8x1 25 1 $f47_wflb
+  Call 39(4, %p_del)
+End
 
 %erc = Call writer_worker::try_enqueue(%wp)
 $f47_eok2 = CmpEq %erc 0
 If $f47_eok2
+  If $f47_do_ext
+    Call 124(%tid_len)
+  End
   Call 64(%slot, TAIL_STATE, STATE_WAIT_WRITER)
   Call 64(%slot, TAIL_KA, %ka)
   Call 64(%slot, TAIL_REQ_ID, %req_id)
@@ -5528,6 +5585,7 @@ If $f71_r2
     %sr_rc = Call tenant_pool::select_reader(%tid_len)
     $f71_srok = CmpEq %sr_rc 0
     If $f71_srok
+      Call 124(%tid_len)
       %eoff = RegionLoad i64x1 6 META_ENTITY_OFF
       %elen = RegionLoad i64x1 6 META_ENTITY_LEN
       %i = 0
@@ -6549,6 +6607,7 @@ End
 %sr_rc = Call tenant_pool::select_reader(%tid_len)
 $f85_ok = CmpEq %sr_rc 0
 If $f85_ok
+  Call 124(%tid_len)
   %rlen = Call nep_repo::list_entities()
   $f85_err = CmpLt %rlen 0
   If $f85_err
@@ -6619,6 +6678,7 @@ If $f86_nok
   End
   Return 0
 End
+Call 124(%tid_len)
 $f86_b0 = RegionLoad u8x1 27 CFG_CANON_DIR
 $f86_p1 = Add CFG_CANON_DIR 1
 $f86_b1 = RegionLoad u8x1 27 $f86_p1
@@ -7325,3 +7385,135 @@ End
 $f123_hi = Shl %dst 32
 $f123_sp2 = BitOr $f123_hi %slen
 End $f123_sp2
+
+# Func 124: touch_tenant(tid_len) -> 0
+# In --data-dir mode with LLM configured, notifies Worker 3 once when a tenant is opened so its
+# extract_pending table is scanned for waiting turns (#73). Uses a 64-slot hash cache in enzy.buf.
+Func 124
+local %tid_len = 0
+local %tmode = 1
+local %llm = 2
+local %h = 3
+local %i = 4
+local %idx = 5
+local %coff = 6
+local %cached = 7
+local %rc = 8
+
+%tmode = Call 59(CFG_TEN_MODE)
+$f124_mt = CmpEq %tmode 1
+$f124_nmt = MaskNot $f124_mt
+If $f124_nmt
+  Return 0
+End
+%llm = Call 59(CFG_LLM_PROV)
+$f124_nl = CmpLt %llm 1
+If $f124_nl
+  Return 0
+End
+$f124_t0 = CmpLt %tid_len 1
+$f124_t1 = CmpGt %tid_len MAX_TID_LEN
+$f124_tb = MaskOr $f124_t0 $f124_t1
+If $f124_tb
+  Return 0
+End
+
+# Compute non-zero FNV-1a hash of nep.tp_buf[TP_TID_OFF..+tid_len)
+%h = FNV_OFFSET
+%i = 0
+Block
+  Loop
+    $f124_hl = CmpLt %i %tid_len
+    $f124_hd = MaskNot $f124_hl
+    BrIf $f124_hd 1
+    $f124_sp = Add TP_TID_OFF %i
+    $f124_b = RegionLoad u8x1 29 $f124_sp
+    $f124_v = Cast $f124_b
+    %h = BitXor %h $f124_v
+    %h = Mul %h FNV_PRIME
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f124_hz = CmpEq %h 0
+If $f124_hz
+  %h = 1
+End
+
+# Direct-mapped 64-entry cache at enzy.buf[TEN_CACHE_BASE + idx*8]
+%idx = BitAnd %h 63
+$f124_i8 = Mul %idx 8
+%coff = Add TEN_CACHE_BASE $f124_i8
+%cached = 0
+%i = 0
+Block
+  Loop
+    $f124_cl = CmpLt %i 8
+    $f124_cd = MaskNot $f124_cl
+    BrIf $f124_cd 1
+    $f124_cp = Add %coff %i
+    $f124_cb = RegionLoad u8x1 0 $f124_cp
+    $f124_cv = Cast $f124_cb
+    $f124_sh = Mul %i 8
+    $f124_sv = Shl $f124_cv $f124_sh
+    %cached = BitOr %cached $f124_sv
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f124_hit = CmpEq %cached %h
+If $f124_hit
+  Return 0
+End
+
+# Build 92B DEB_OP_TOUCH_TENANT packet in srv.deb_pkt
+$f124_z = Cast u8x1 0
+%i = 0
+Block
+  Loop
+    $f124_zl = CmpLt %i 92
+    $f124_zd = MaskNot $f124_zl
+    BrIf $f124_zd 1
+    RegionStore u8x1 30 %i $f124_z
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f124_op8 = Cast u8x1 DEB_OP_TOUCH_TENANT
+RegionStore u8x1 30 0 $f124_op8
+Call 62(26, %tid_len)
+%i = 0
+Block
+  Loop
+    $f124_tl = CmpLt %i %tid_len
+    $f124_td = MaskNot $f124_tl
+    BrIf $f124_td 1
+    $f124_tsp = Add TP_TID_OFF %i
+    $f124_tb2 = RegionLoad u8x1 29 $f124_tsp
+    $f124_tdp = Add 28 %i
+    RegionStore u8x1 30 $f124_tdp $f124_tb2
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call debounce::try_enqueue(92)
+$f124_ok = CmpEq %rc 0
+If $f124_ok
+  %i = 0
+  Block
+    Loop
+      $f124_wl = CmpLt %i 8
+      $f124_wd = MaskNot $f124_wl
+      BrIf $f124_wd 1
+      $f124_wsh = Mul %i 8
+      $f124_ws = ShrU %h $f124_wsh
+      $f124_wm = BitAnd $f124_ws 255
+      $f124_wb = Cast u8x1 $f124_wm
+      $f124_wp = Add %coff %i
+      RegionStore u8x1 0 $f124_wp $f124_wb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+End
+End 0

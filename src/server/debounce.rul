@@ -17,7 +17,7 @@
 #   - srv.deb_pkt   (slot 0, u8:plain,  0..262144): MPMC request/response/batch packet buffer
 #   - srv.deb_state (slot 1, i64:plain, 0..4096):   worker-local debounce table & epoll buffer
 
-cap NET|CLOCK|TASK|FFI|DIVERGE
+cap NET|CLOCK|STDIO|TASK|FFI|DIVERGE
 default fg=1 pol=simd
 
 const DEB_PKT_CAP = 262144
@@ -26,6 +26,8 @@ const WRITER_PKT_CAP = 524288
 const WRITER_HDR_LEN = 96
 
 const SLAB_STRIDE = 16384
+const SLAB_IDS_OFF = 15360
+const MAX_BATCH_IDS = 128
 const MAX_SESSIONS = 64
 const STATE_SLOTS_BASE = 64
 const STATE_SLOT_STRIDE = 8
@@ -79,18 +81,35 @@ const DEB_OP_FLUSH = 3
 const DEB_OP_EMBED_MEM = 4
 const DEB_OP_SHUTDOWN = 5
 const DEB_OP_EMBED_QUERY = 6
+const DEB_OP_TOUCH_TENANT = 8
 
 const EXT_OP_BATCH = 10
 const EXT_OP_FLUSH_BARRIER = 11
 const EXT_OP_EMBED_MEM = 12
+const EXT_OP_TOUCH_TENANT = 13
 
 const OP_EXTRACTED_WRITE = 7
 const OP_UPDATE_EMBEDDING = 8
+const OP_PENDING = 9
 
 const EFD_FLAGS = 526336
 const EPOLL_CTL_ADD = 1
 const EPOLLIN = 1
+const CLOCK_REALTIME = 0
 const CLOCK_MONOTONIC = 1
+const W3_EPOLL_TMO_MS = 250
+const CFG_LLM_PROV = 0
+const CFG_CONN_TO = 24
+const CFG_READ_TO = 32
+const OFF_PEND_EP = 200000
+const OFF_PEND_NEXT = 200008
+const OFF_PEND_BLEN = 200016
+const OFF_PEND_LOG = 200128
+const OFF_PEND_TID = 200512
+const OFF_PEND_IDS = 201024
+const OFF_PEND_TENANTS = 204800
+const PEND_TEN_CAP = 64
+const PEND_TEN_STRIDE = 80
 const DEB_OP_QD_DEACT = 7
 const CFG_RECALL_DL = 80
 const CFG_BRK_CD = 88
@@ -176,6 +195,7 @@ import func nep_ext::qd_mirror_mem 52
 import func nep_fstats::add 53
 import func nep_fstats::take 54
 import func nep_ext::load_mem_text 55
+import func nep_ext::load_due_pending 56
 
 # Exported debounce pipeline API (36..40, exact frozen ABI)
 export func debounce::init 44
@@ -183,6 +203,12 @@ export func debounce::start 45
 export func debounce::try_enqueue 46
 export func debounce::try_recv_resp 47
 export func debounce::shutdown 48
+
+data seg 0 {
+  LOG_ABANDON_0 = "nepd: extraction abandoned after max attempts tenant="
+  LOG_ABANDON_1 = " episode_id="
+  LOG_DEF_TEN = "default"
+}
 
 # Region declarations (local 0..1 + imported 2..28)
 proof auto rule=region_decl target=0 lo=0 hi=DEB_PKT_CAP witness=u8:plain
@@ -256,7 +282,7 @@ proof auto rule=func_sig target=33 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=34 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=35 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=36 lo=4 hi=i64,i64,i64,i64 witness=i64
-proof auto rule=func_sig target=37 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=37 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=38 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=39 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=40 lo=0 hi=0 witness=i64
@@ -273,6 +299,14 @@ proof auto rule=func_sig target=debounce::shutdown lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=49 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=50 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=55 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=56 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=57 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=58 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=59 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=60 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=61 lo=2 hi=i64,i64 witness=i64
+proof auto rule=func_sig target=62 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=63 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=51 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep_fstats::add lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_fstats::take lo=1 hi=i64 witness=i64
@@ -304,6 +338,7 @@ func_region_effect func=nep_codec::brk_open_until slot=none pre=owned post=owned
 func_region_effect func=nep_ext::apply_deadline slot=4 pre=owned post=owned
 func_region_effect func=nep_ext::qd_mirror_mem slots=4,7..=9,11..=27 pre=owned post=owned
 func_region_effect func=55 slots=4,7,11..=14 pre=owned post=owned
+func_region_effect func=56 slots=4,11..=14 pre=owned post=owned
 func_region_effect func=nep_fstats::add slot=1 pre=owned post=owned
 func_region_effect func=nep_fstats::take slot=1 pre=owned post=owned
 
@@ -336,6 +371,13 @@ func_region_effect func=debounce::shutdown slot=none pre=owned post=owned
 func_region_effect func=49 slot=1 pre=owned post=owned
 func_region_effect func=50 slot=1 pre=owned post=owned
 func_region_effect func=51 slots=0,4,7..=9,15..=27 pre=owned post=owned
+func_region_effect func=57 slot=3 pre=owned post=owned
+func_region_effect func=58 slot=4 pre=owned post=owned
+func_region_effect func=59 slots=4,28 pre=owned post=owned
+func_region_effect func=60 slot=4 pre=owned post=owned
+func_region_effect func=61 slot=4 pre=owned post=owned
+func_region_effect func=62 slots=1,4..=28 pre=owned post=owned
+func_region_effect func=63 slots=1,4..=28 pre=owned post=owned
 
 # Func 16: pkt_load_u16(off) -> u16 LE from srv.deb_pkt
 Func 24
@@ -633,13 +675,16 @@ ChanSend CHAN_DEB_RESP 0
 RegionNew u8x1 0 DEB_PKT_CAP
 End 0
 
-# Func 29: pack_slab_to_ext_pkt(slab_off, txt_len) -> 0
-# Copies slab.data[slab_off..slab_off+744+txt_len) into srv.deb_pkt[0..) and sets op=EXT_OP_BATCH
+# Func 29: pack_slab_to_ext_pkt(slab_off, txt_len, id_cnt) -> 0
+# Copies slab.data[slab_off..slab_off+744+txt_len) into srv.deb_pkt[0..), appends id_cnt*8B episode ids,
+# sets op=EXT_OP_BATCH, [1]=id_cnt, [2]=1 (claim kind: new live turn).
 Func 37
 local %soff = 0
 local %tlen = 1
-local %total = 2
-local %i = 3
+local %id_cnt = 2
+local %total = 3
+local %i = 4
+local %id_bytes = 5
 %total = Add BATCH_HDR_LEN %tlen
 %i = 0
 Block
@@ -654,8 +699,36 @@ Block
     Br 0
   End
 End
+$f29_icbig = CmpGt %id_cnt MAX_BATCH_IDS
+If $f29_icbig
+  %id_cnt = MAX_BATCH_IDS
+End
+$f29_icneg = CmpLt %id_cnt 0
+If $f29_icneg
+  %id_cnt = 0
+End
+%id_bytes = Mul %id_cnt 8
+%i = 0
+Block
+  Loop
+    $f29_ilt = CmpLt %i %id_bytes
+    $f29_idn = MaskNot $f29_ilt
+    BrIf $f29_idn 1
+    $f29_is0 = Add %soff SLAB_IDS_OFF
+    $f29_isp = Add $f29_is0 %i
+    $f29_ib = RegionLoad u8x1 3 $f29_isp
+    $f29_idp = Add %total %i
+    RegionStore u8x1 0 $f29_idp $f29_ib
+    %i = Add %i 1
+    Br 0
+  End
+End
 $f29_opb = Cast u8x1 EXT_OP_BATCH
 RegionStore u8x1 0 0 $f29_opb
+$f29_icb = Cast u8x1 %id_cnt
+RegionStore u8x1 0 1 $f29_icb
+$f29_ckb = Cast u8x1 1
+RegionStore u8x1 0 2 $f29_ckb
 End 0
 
 # Func 30: w2_handle_ingest(pkt_cap) -> 0
@@ -687,13 +760,26 @@ local %now_ns = 22
 local %max_msgs = 23
 local %need_sep = 24
 local %dst_off = 25
+local %is_fwd = 26
+local %ep_id = 27
+local %prev_ids = 28
+local %new_ids = 29
 
 $f30_short = CmpLt %pkt_cap BATCH_HDR_LEN
 If $f30_short
   Return 0
 End
 
-%req_id = Call 26(8)
+$f30_flb = RegionLoad u8x1 0 1
+%is_fwd = Cast $f30_flb
+$f30_isf = CmpEq %is_fwd 1
+If $f30_isf
+  %ep_id = Call 26(8)
+  %req_id = 0
+Else
+  %ep_id = 0
+  %req_id = Call 26(8)
+End
 $f30_seb = RegionLoad u8x1 0 24
 %sess_end = Cast $f30_seb
 %tid_len = Call 24(26)
@@ -822,6 +908,17 @@ If $f30_is_new
     $f30_hr2 = CmpGt %req_id 0
     If $f30_hr2
       Call 36(DEB_OP_INGEST, %req_id, 503, ERR_CODE_DEBFULL)
+    Else
+      $f30_fwf = CmpEq %is_fwd 1
+      If $f30_fwf
+        $f30_op13 = Cast u8x1 EXT_OP_TOUCH_TENANT
+        RegionStore u8x1 0 0 $f30_op13
+        $f30_trc = ChanTrySend CHAN_EXT_REQ 0
+        $f30_tok = CmpEq $f30_trc 0
+        If $f30_tok
+          RegionNew u8x1 0 DEB_PKT_CAP
+        End
+      End
     End
     Return 0
   End
@@ -867,9 +964,12 @@ If $f30_is_new
   %sbase = Add STATE_SLOTS_BASE $f30_nsm
   %prev_cnt = 0
   %prev_blen = 0
+  %prev_ids = 0
   RegionStore i64x1 1 %sbase %handle
   $f30_np4 = Add %sbase 4
   RegionStore i64x1 1 $f30_np4 %khash
+  $f30_np6 = Add %sbase 6
+  RegionStore i64x1 1 $f30_np6 0
 Else
   $f30_esm = Mul %found STATE_SLOT_STRIDE
   %sbase = Add STATE_SLOTS_BASE $f30_esm
@@ -877,11 +977,13 @@ Else
   %soff = Call slab::offset(%handle)
   $f30_ep2 = Add %sbase 2
   $f30_ep3 = Add %sbase 3
+  $f30_ep6 = Add %sbase 6
   %prev_cnt = RegionLoad i64x1 1 $f30_ep2
   %prev_blen = RegionLoad i64x1 1 $f30_ep3
+  %prev_ids = RegionLoad i64x1 1 $f30_ep6
 End
 
-# Check batch byte cap (prev_blen + sep + msg_len <= 14336)
+# Check batch byte cap (prev_blen + sep + msg_len <= 14336) and id cap
 %need_sep = 0
 $f30_has_prev = CmpGt %prev_blen 0
 $f30_has_msg = CmpGt %msg_len 0
@@ -891,11 +993,27 @@ If $f30_both
 End
 $f30_tmp_len = Add %prev_blen %need_sep
 %new_blen = Add $f30_tmp_len %msg_len
-$f30_ovf = CmpGt %new_blen MAX_BATCH_BYTES
+$f30_ovf0 = CmpGt %new_blen MAX_BATCH_BYTES
+$f30_hepid = CmpGt %ep_id 0
+$f30_idlt = CmpLt %prev_ids MAX_BATCH_IDS
+$f30_idge = MaskNot $f30_idlt
+$f30_idovf = MaskAnd $f30_hepid $f30_idge
+$f30_ovf = MaskOr $f30_ovf0 $f30_idovf
 If $f30_ovf
   $f30_hr5 = CmpGt %req_id 0
   If $f30_hr5
     Call 36(DEB_OP_INGEST, %req_id, 413, ERR_CODE_BATCH)
+  Else
+    $f30_fwo = CmpEq %is_fwd 1
+    If $f30_fwo
+      $f30_op13b = Cast u8x1 EXT_OP_TOUCH_TENANT
+      RegionStore u8x1 0 0 $f30_op13b
+      $f30_trcb = ChanTrySend CHAN_EXT_REQ 0
+      $f30_tokb = CmpEq $f30_trcb 0
+      If $f30_tokb
+        RegionNew u8x1 0 DEB_PKT_CAP
+      End
+    End
   End
   Return 0
 End
@@ -978,15 +1096,28 @@ End
 $f30_lo740 = Add %soff 740
 Call 31($f30_lo740, %new_blen)
 
+# Append episode_id into slab slot id array [SLAB_IDS_OFF..] when present
+%new_ids = %prev_ids
+$f30_has_ep = CmpGt %ep_id 0
+If $f30_has_ep
+  $f30_id8 = Mul %prev_ids 8
+  $f30_id0 = Add %soff SLAB_IDS_OFF
+  $f30_idp = Add $f30_id0 $f30_id8
+  Call 57($f30_idp, %ep_id)
+  %new_ids = Add %prev_ids 1
+End
+
 # Update deb_state slot counters
 %now_ns = SysClockGettime CLOCK_MONOTONIC
 %new_cnt = Add %prev_cnt 1
 $f30_sp1 = Add %sbase 1
 $f30_sp2 = Add %sbase 2
 $f30_sp3 = Add %sbase 3
+$f30_sp6 = Add %sbase 6
 RegionStore i64x1 1 $f30_sp1 %now_ns
 RegionStore i64x1 1 $f30_sp2 %new_cnt
 RegionStore i64x1 1 $f30_sp3 %new_blen
+RegionStore i64x1 1 $f30_sp6 %new_ids
 
 # Check immediate flush trigger: msg_count >= debounce_max_msgs OR session_end == 1
 %max_msgs = RegionLoad i64x1 1 1
@@ -995,7 +1126,7 @@ $f30_hit_max = MaskNot $f30_lt_max
 $f30_hit_end = CmpEq %sess_end 1
 $f30_flush = MaskOr $f30_hit_max $f30_hit_end
 If $f30_flush
-  Call 37(%soff, %new_blen)
+  Call 37(%soff, %new_blen, %new_ids)
   %rc = ChanTrySend CHAN_EXT_REQ 0
   $f30_sent = CmpEq %rc 0
   If $f30_sent
@@ -1007,6 +1138,7 @@ If $f30_flush
     RegionStore i64x1 1 $f30_sp3 0
     $f30_sp4 = Add %sbase 4
     RegionStore i64x1 1 $f30_sp4 0
+    RegionStore i64x1 1 $f30_sp6 0
     $f30_hr6 = CmpGt %req_id 0
     If $f30_hr6
       Call 36(DEB_OP_INGEST, %req_id, 202, 0)
@@ -1022,10 +1154,12 @@ If $f30_flush
       RegionStore i64x1 1 $f30_sp3 0
       $f30_sp4b = Add %sbase 4
       RegionStore i64x1 1 $f30_sp4b 0
+      RegionStore i64x1 1 $f30_sp6 0
     Else
       Call 31($f30_lo740, %prev_blen)
       RegionStore i64x1 1 $f30_sp2 %prev_cnt
       RegionStore i64x1 1 $f30_sp3 %prev_blen
+      RegionStore i64x1 1 $f30_sp6 %prev_ids
     End
     $f30_hr7 = CmpGt %req_id 0
     If $f30_hr7
@@ -1178,11 +1312,13 @@ Block
       %handle = RegionLoad i64x1 1 %sbase
       $f31_f3 = Add %sbase 3
       %blen = RegionLoad i64x1 1 $f31_f3
+      $f31_f6 = Add %sbase 6
+      $f31_ic = RegionLoad i64x1 1 $f31_f6
       %soff = Call slab::offset(%handle)
       $f31_ok2 = CmpLt %soff 0
       $f31_v2 = MaskNot $f31_ok2
       If $f31_v2
-        Call 37(%soff, %blen)
+        Call 37(%soff, %blen, $f31_ic)
         %rc = ChanSend CHAN_EXT_REQ 0
         RegionNew u8x1 0 DEB_PKT_CAP
         $f31_ok_s = CmpEq %rc 0
@@ -1200,6 +1336,7 @@ Block
       RegionStore i64x1 1 $f31_f3 0
       RegionStore i64x1 1 $f31_f4 0
       RegionStore i64x1 1 $f31_f5 0
+      RegionStore i64x1 1 $f31_f6 0
     End
     %s = Add %s 1
     Br 0
@@ -1253,11 +1390,13 @@ Block
       If $f32_exp
         $f32_p3 = Add %sbase 3
         %blen = RegionLoad i64x1 1 $f32_p3
+        $f32_p6 = Add %sbase 6
+        $f32_ic = RegionLoad i64x1 1 $f32_p6
         %soff = Call slab::offset(%handle)
         $f32_sb = CmpLt %soff 0
         $f32_sv = MaskNot $f32_sb
         If $f32_sv
-          Call 37(%soff, %blen)
+          Call 37(%soff, %blen, $f32_ic)
           %rc = ChanTrySend CHAN_EXT_REQ 0
           $f32_ok = CmpEq %rc 0
           If $f32_ok
@@ -1270,6 +1409,7 @@ Block
             RegionStore i64x1 1 $f32_p2 0
             RegionStore i64x1 1 $f32_p3 0
             RegionStore i64x1 1 $f32_p4 0
+            RegionStore i64x1 1 $f32_p6 0
           End
         Else
           RegionStore i64x1 1 %sbase 0
@@ -1459,6 +1599,17 @@ Block
                 If $f34_is5
                   %stop = 1
                   Br 6
+                Else
+                  $f34_is8 = CmpEq %op DEB_OP_TOUCH_TENANT
+                  If $f34_is8
+                    $f34_op13 = Cast u8x1 EXT_OP_TOUCH_TENANT
+                    RegionStore u8x1 0 0 $f34_op13
+                    $f34_tr8 = ChanTrySend CHAN_EXT_REQ 0
+                    $f34_ok8 = CmpEq $f34_tr8 0
+                    If $f34_ok8
+                      RegionNew u8x1 0 DEB_PKT_CAP
+                    End
+                  End
                 End
               End
             End
@@ -1542,6 +1693,13 @@ local %qd_dim = 23
 local %n_ids = 24
 local %k = 25
 local %qd_on = 26
+local %epfd = 27
+local %ext_evfd = 28
+local %llm_on = 29
+local %id_cnt = 30
+local %ckind = 31
+local %nev = 32
+local %did = 33
 
 RegionNew u8x1 0 DEB_PKT_CAP
 RegionNew i64x1 1 DEB_STATE_CAP
@@ -1553,10 +1711,90 @@ RegionNew u8x1 28 WRITER_PKT_CAP
 Call sqlitx::init()
 Call nep_ext::init()
 
+# Zero Worker 3 pending-tenant table in ext.buf[OFF_PEND_TENANTS..+5120)
+$f35n_z0 = Cast u8x1 0
+%i = 0
+Block
+  Loop
+    $f35n_zlt = CmpLt %i 5120
+    $f35n_zdn = MaskNot $f35n_zlt
+    BrIf $f35n_zdn 1
+    $f35n_zp = Add OFF_PEND_TENANTS %i
+    RegionStore u8x1 4 $f35n_zp $f35n_z0
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# Setup eventfd + epoll for non-blocking wakeup on CHAN_EXT_REQ when LLM is enabled
+%epfd = -1
+%ext_evfd = -1
+$f35n_ez = ConstI64 0
+$f35n_ef = ConstI64 EFD_FLAGS
+%ext_evfd = SysEventfd $f35n_ez $f35n_ef
+$f35n_eok = CmpLt %ext_evfd 0
+$f35n_evg = MaskNot $f35n_eok
+If $f35n_evg
+  %rc = ChanBindEventfd CHAN_EXT_REQ %ext_evfd
+  $f35n_bok = CmpEq %rc 0
+  If $f35n_bok
+    %epfd = SysEpollCreate 0
+    $f35n_epok = CmpLt %epfd 0
+    $f35n_epg = MaskNot $f35n_epok
+    If $f35n_epg
+      $f35n_evin = ConstI64 EPOLLIN
+      $f35n_tok1 = ConstI64 1
+      $f35n_ep1 = LocalGet 27
+      $f35n_opadd = ConstI64 EPOLL_CTL_ADD
+      $f35n_rf1 = LocalGet 28
+      CallArg $f35n_evin $f35n_tok1
+      %rc = SysEpollCtl $f35n_ep1 $f35n_opadd $f35n_rf1
+      $f35n_cbad = CmpLt %rc 0
+      If $f35n_cbad
+        SysClose %epfd
+        %epfd = -1
+      End
+    End
+  End
+End
+%llm_on = 0
+
 Block
   Loop
     RegionDrop u8x1 0
-    %rrc = ChanRecv CHAN_EXT_REQ 0
+    $f35n_in0 = RegionLoad i64x1 1 3
+    $f35n_in1 = CmpEq $f35n_in0 1
+    $f35n_lon = CmpGt %llm_on 0
+    $f35n_epv = CmpLt %epfd 0
+    $f35n_epok2 = MaskNot $f35n_epv
+    $f35n_pol0 = MaskAnd $f35n_in1 $f35n_lon
+    $f35n_poll = MaskAnd $f35n_pol0 $f35n_epok2
+    If $f35n_poll
+      %rrc = ChanTryRecv CHAN_EXT_REQ 0
+      $f35n_eag = CmpEq %rrc ERR_EAGAIN
+      If $f35n_eag
+        RegionNew u8x1 0 DEB_PKT_CAP
+        # Priority: only scan DB backlog when CHAN_EXT_REQ is empty; 1 due turn then re-check channel
+        %did = Call 63()
+        $f35n_dw = CmpEq %did 1
+        If $f35n_dw
+          Br 3
+        End
+        $f35n_maxev = ConstI64 8
+        $f35n_tmo = ConstI64 W3_EPOLL_TMO_MS
+        $f35n_epw = LocalGet 27
+        $f35n_evoff = ConstI64 EPOLL_EV_OFF
+        CallArg $f35n_maxev $f35n_tmo
+        %nev = SysEpollWait $f35n_epw 1 $f35n_evoff
+        $f35n_woke = CmpGt %nev 0
+        If $f35n_woke
+          SysRead %ext_evfd 0 0 8
+        End
+        Br 2
+      End
+    Else
+      %rrc = ChanRecv CHAN_EXT_REQ 0
+    End
     $f35_got = CmpEq %rrc 1
     $f35_closed = MaskNot $f35_got
     BrIf $f35_closed 1
@@ -1651,12 +1889,22 @@ Block
         If $f35_init_ok
           RegionStore i64x1 1 2 %tmode
           RegionStore i64x1 1 3 1
+          %llm_on = Call 29(CFG_LLM_PROV)
+          RegionStore i64x1 1 5 %llm_on
+          RegionStore i64x1 1 6 0
+          # In single-db mode with LLM enabled, register the single DB for pending scans at startup
+          $f35n_s0 = CmpEq %tmode 0
+          $f35n_l0 = CmpGt %llm_on 0
+          $f35n_reg0 = MaskAnd $f35n_s0 $f35n_l0
+          If $f35n_reg0
+            Call 61(0, 0)
+          End
           %st = 200
         End
       End
       Call 36(DEB_OP_INIT, 0, %st, 0)
     Else
-      # OP 10: EXT_OP_BATCH (select tenant reader, extract_and_pack, send OP_EXTRACTED_WRITE)
+      # OP 10: EXT_OP_BATCH (live debounce batch -> unified w3_extract_batch)
       $f35_is10 = CmpEq %op EXT_OP_BATCH
       If $f35_is10
         $f35_inited = RegionLoad i64x1 1 3
@@ -1667,16 +1915,27 @@ Block
         If $f35_can10
           %tid_len = Call 24(26)
           %txt_len = Call 25(740)
+          $f35n_ic8 = RegionLoad u8x1 0 1
+          %id_cnt = Cast $f35n_ic8
+          $f35n_ck8 = RegionLoad u8x1 0 2
+          %ckind = Cast $f35n_ck8
+          $f35n_ck0 = CmpEq %ckind 0
+          If $f35n_ck0
+            %ckind = 1
+          End
           $f35_tbad = CmpGt %tid_len MAX_TID_LEN
           $f35_xbad = CmpGt %txt_len MAX_BATCH_BYTES
+          $f35n_ibad = CmpGt %id_cnt MAX_BATCH_IDS
           %batch_len = Add BATCH_HDR_LEN %txt_len
-          $f35_cbad10 = CmpGt %batch_len %pkt_cap
+          $f35n_idb = Mul %id_cnt 8
+          $f35n_end = Add %batch_len $f35n_idb
+          $f35_cbad10 = CmpGt $f35n_end %pkt_cap
           $f35_b10a = MaskOr $f35_tbad $f35_xbad
-          $f35_b10 = MaskOr $f35_b10a $f35_cbad10
+          $f35_b10b = MaskOr $f35n_ibad $f35_cbad10
+          $f35_b10 = MaskOr $f35_b10a $f35_b10b
           $f35_v10 = MaskNot $f35_b10
           If $f35_v10
-            %tid_hash = Call 34(%tid_len, 0, 0)
-            # Copy tenant_id into nep.tp_buf[13312..13312+tid_len) and select reader
+            # Copy tenant_id -> ext.buf[OFF_PEND_TID..]
             %i = 0
             Block
               Loop
@@ -1685,129 +1944,42 @@ Block
                 BrIf $f35_tdn 1
                 $f35_tsp = Add 28 %i
                 $f35_tb = RegionLoad u8x1 0 $f35_tsp
-                $f35_tdp = Add TP_TID_OFF %i
-                RegionStore u8x1 6 $f35_tdp $f35_tb
+                $f35n_tdp = Add OFF_PEND_TID %i
+                RegionStore u8x1 4 $f35n_tdp $f35_tb
                 %i = Add %i 1
                 Br 0
               End
             End
-
-            %rc = Call tenant_pool::select_reader(%tid_len)
-            $f35_srok = CmpEq %rc 0
-            If $f35_srok
-              # Pack 744B header + concatenated messages into ext.buf[16384..16384+batch_len)
-              %i = 0
-              Block
-                Loop
-                  $f35_blt = CmpLt %i %batch_len
-                  $f35_bdn = MaskNot $f35_blt
-                  BrIf $f35_bdn 1
-                  $f35_bb = RegionLoad u8x1 0 %i
-                  $f35_bdp = Add EXT_BATCH_OFF %i
-                  RegionStore u8x1 4 $f35_bdp $f35_bb
-                  %i = Add %i 1
-                  Br 0
-                End
-              End
-
-              %plen = Call nep_ext::extract_and_pack(EXT_BATCH_OFF, %batch_len)
-
-              # Per-tenant isolated counters (B3): always record PII blocks; count kept_facts after 2xx commit
-              %kept = Call 29(EXT_STATS_OFF)
-              $f35_o8 = Add EXT_STATS_OFF 8
-              %pii_f = Call 29($f35_o8)
-              $f35_o24 = Add EXT_STATS_OFF 24
-              %pii_s = Call 29($f35_o24)
-              $f35_pii_tot = Add %pii_f %pii_s
-              Call 49(%tid_hash, 0, $f35_pii_tot)
-
-              $f35_has_pl = CmpGt %plen 0
-              If $f35_has_pl
-                Call 41(OP_EXTRACTED_WRITE, %tid_len, %plen)
-                %tot_wp = Add WRITER_HDR_LEN %plen
-                %rc = Call writer_worker::send_blocking(%tot_wp)
-                $f35_w0 = CmpEq %rc 0
-                If $f35_w0
-                  $f35_ack = Call writer_worker::recv_ext_ack()
-                  $f35_ast = ShrU $f35_ack 32
-                  $f35_a200 = CmpLt $f35_ast 200
-                  $f35_a300 = CmpGt $f35_ast 299
-                  $f35_abad = MaskOr $f35_a200 $f35_a300
-                  $f35_aok = MaskNot $f35_abad
-                  If $f35_aok
-                    Call 49(%tid_hash, %kept, 0)
-                    # --- WAVE4: mirror the extractor-created facts to Qdrant (best effort, breaker-gated) ---
-                    # The writer follows a 2xx ack with n extra acks, one new memory id each (n in the low 32 bits).
-                    %n_ids = BitAnd $f35_ack 4294967295
-                    $f35m_nbig = CmpGt %n_ids 64
-                    If $f35m_nbig
-                      %n_ids = 64
-                    End
-                    $f35m_qen3 = Call 29(CFG_QD_EN)
-                    %qd_on = CmpEq $f35m_qen3 1
-                    $f35m_nhas = CmpGt %n_ids 0
-                    $f35m_qgo = MaskAnd %qd_on $f35m_nhas
-                    %ent_len = 0
-                    If $f35m_qgo
-                      # entity (batch header: u16 len at +92, bytes at +94) -> ext.buf[EXT_UPD_ENT_OFF..]
-                      $f35m_el_o = Add EXT_BATCH_OFF 92
-                      %ent_len = Call 28($f35m_el_o)
-                      $f35m_elbig = CmpGt %ent_len 256
-                      If $f35m_elbig
-                        %ent_len = 256
-                      End
-                      %i = 0
-                      Block
-                        Loop
-                          $f35m_elt = CmpLt %i %ent_len
-                          $f35m_edn = MaskNot $f35m_elt
-                          BrIf $f35m_edn 1
-                          $f35m_esp0 = Add EXT_BATCH_OFF 94
-                          $f35m_esp = Add $f35m_esp0 %i
-                          $f35m_eb = RegionLoad u8x1 4 $f35m_esp
-                          $f35m_edp = Add EXT_UPD_ENT_OFF %i
-                          RegionStore u8x1 4 $f35m_edp $f35m_eb
-                          %i = Add %i 1
-                          Br 0
-                        End
-                      End
-                      # tenant -> ext.buf[OFF_QD_TEN..]
-                      %i = 0
-                      Block
-                        Loop
-                          $f35m_xtl = CmpLt %i %tid_len
-                          $f35m_xtd = MaskNot $f35m_xtl
-                          BrIf $f35m_xtd 1
-                          $f35m_xsp = Add 28 %i
-                          $f35m_xtb = RegionLoad u8x1 0 $f35m_xsp
-                          $f35m_xdp = Add OFF_QD_TEN %i
-                          RegionStore u8x1 4 $f35m_xdp $f35m_xtb
-                          %i = Add %i 1
-                          Br 0
-                        End
-                      End
-                    End
-                    %k = 0
-                    Block
-                      Loop
-                        $f35m_klt = CmpLt %k %n_ids
-                        $f35m_kdn = MaskNot $f35m_klt
-                        BrIf $f35m_kdn 1
-                        %mem_id = Call writer_worker::recv_ext_ack()
-                        $f35m_mpos = CmpGt %mem_id 0
-                        $f35m_mgo = MaskAnd $f35m_mpos %qd_on
-                        If $f35m_mgo
-                          Call nep_ext::qd_mirror_mem(%mem_id, %ent_len, %tid_len)
-                        End
-                        %k = Add %k 1
-                        Br 0
-                      End
-                    End
-                    # --- end WAVE4 ---
-                  End
-                End
+            # Copy 744B header + messages -> ext.buf[EXT_BATCH_OFF..]
+            %i = 0
+            Block
+              Loop
+                $f35_blt = CmpLt %i %batch_len
+                $f35_bdn = MaskNot $f35_blt
+                BrIf $f35_bdn 1
+                $f35_bb = RegionLoad u8x1 0 %i
+                $f35_bdp = Add EXT_BATCH_OFF %i
+                RegionStore u8x1 4 $f35_bdp $f35_bb
+                %i = Add %i 1
+                Br 0
               End
             End
+            # Copy id_cnt*8B episode ids -> ext.buf[OFF_PEND_IDS..]
+            %i = 0
+            Block
+              Loop
+                $f35n_ilt = CmpLt %i $f35n_idb
+                $f35n_idn = MaskNot $f35n_ilt
+                BrIf $f35n_idn 1
+                $f35n_isp = Add %batch_len %i
+                $f35n_ib = RegionLoad u8x1 0 $f35n_isp
+                $f35n_idp = Add OFF_PEND_IDS %i
+                RegionStore u8x1 4 $f35n_idp $f35n_ib
+                %i = Add %i 1
+                Br 0
+              End
+            End
+            Call 62(%tid_len, %batch_len, %id_cnt, %ckind)
           End
         End
       Else
@@ -1925,6 +2097,40 @@ Block
             RegionStore u8x1 0 0 $f35_opd
             ChanSend CHAN_DEB_RESP 0
             RegionNew u8x1 0 DEB_PKT_CAP
+          Else
+            # OP 13: EXT_OP_TOUCH_TENANT (register opened tenant for pending extraction scans)
+            $f35n_is13 = CmpEq %op EXT_OP_TOUCH_TENANT
+            If $f35n_is13
+              $f35n_in13 = RegionLoad i64x1 1 3
+              $f35n_ok13a = CmpEq $f35n_in13 1
+              $f35n_ok13b = CmpGt %llm_on 0
+              $f35n_ok13c = CmpLt %pkt_cap 92
+              $f35n_ok13d = MaskNot $f35n_ok13c
+              $f35n_ok13ab = MaskAnd $f35n_ok13a $f35n_ok13b
+              $f35n_ok13 = MaskAnd $f35n_ok13ab $f35n_ok13d
+              If $f35n_ok13
+                %tid_len = Call 24(26)
+                $f35n_t13ok = CmpGt %tid_len MAX_TID_LEN
+                $f35n_t13v = MaskNot $f35n_t13ok
+                If $f35n_t13v
+                  %i = 0
+                  Block
+                    Loop
+                      $f35n_13l = CmpLt %i %tid_len
+                      $f35n_13d = MaskNot $f35n_13l
+                      BrIf $f35n_13d 1
+                      $f35n_13s = Add 28 %i
+                      $f35n_13b = RegionLoad u8x1 0 $f35n_13s
+                      $f35n_13p = Add OFF_PEND_TID %i
+                      RegionStore u8x1 4 $f35n_13p $f35n_13b
+                      %i = Add %i 1
+                      Br 0
+                    End
+                  End
+                  Call 61(%tid_len, 0)
+                End
+              End
+            End
           End
         End
       End
@@ -1933,6 +2139,16 @@ Block
   End
 End
 
+$f35n_epc = CmpLt %epfd 0
+$f35n_epc2 = MaskNot $f35n_epc
+If $f35n_epc2
+  SysClose %epfd
+End
+$f35n_evc = CmpLt %ext_evfd 0
+$f35n_evc2 = MaskNot $f35n_evc
+If $f35n_evc2
+  SysClose %ext_evfd
+End
 $f35_was_init = RegionLoad i64x1 1 3
 $f35_cl_ok = CmpEq $f35_was_init 1
 If $f35_cl_ok
@@ -2522,4 +2738,813 @@ Block
 End
 
 RegionNew u8x1 0 DEB_PKT_CAP
+End 0
+
+# Func 57: slab_store_i64(off, val) -> 0 LE into slab.data (slot 3)
+Func 57
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f57_lt = CmpLt %i 8
+    $f57_dn = MaskNot $f57_lt
+    BrIf $f57_dn 1
+    $f57_sh = Mul %i 8
+    $f57_s = ShrU %val $f57_sh
+    $f57_m = BitAnd $f57_s 255
+    $f57_b = Cast u8x1 $f57_m
+    $f57_p = Add %off %i
+    RegionStore u8x1 3 $f57_p $f57_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 58: ext_store_i64(off, val) -> 0 LE into ext.buf (slot 4)
+Func 58
+local %off = 0
+local %val = 1
+local %i = 2
+%i = 0
+Block
+  Loop
+    $f58_lt = CmpLt %i 8
+    $f58_dn = MaskNot $f58_lt
+    BrIf $f58_dn 1
+    $f58_sh = Mul %i 8
+    $f58_s = ShrU %val $f58_sh
+    $f58_m = BitAnd $f58_s 255
+    $f58_b = Cast u8x1 $f58_m
+    $f58_p = Add %off %i
+    RegionStore u8x1 4 $f58_p $f58_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 59: w3_pending_op(kind, arg, tid_len, id_cnt) -> packed ack ((status<<32)|lo) | 0
+# Sends OP_PENDING to writer_worker using tenant at ext.buf[OFF_PEND_TID..] and ids at ext.buf[OFF_PEND_IDS..].
+Func 59
+local %kind = 0
+local %arg = 1
+local %tid_len = 2
+local %id_cnt = 3
+local %i = 4
+local %id_bytes = 5
+local %plen = 6
+local %tot = 7
+local %rc = 8
+
+$f59_ic0 = CmpLt %id_cnt 1
+$f59_ic1 = CmpGt %id_cnt MAX_BATCH_IDS
+$f59_icb = MaskOr $f59_ic0 $f59_ic1
+If $f59_icb
+  Return 0
+End
+%id_bytes = Mul %id_cnt 8
+%plen = Add 8 %id_bytes
+%tot = Add WRITER_HDR_LEN %plen
+
+$f59_z = Cast u8x1 0
+%i = 0
+Block
+  Loop
+    $f59_lt0 = CmpLt %i WRITER_HDR_LEN
+    $f59_dn0 = MaskNot $f59_lt0
+    BrIf $f59_dn0 1
+    RegionStore u8x1 28 %i $f59_z
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f59_op = Cast u8x1 OP_PENDING
+RegionStore u8x1 28 0 $f59_op
+$f59_kd = Cast u8x1 %kind
+RegionStore u8x1 28 1 $f59_kd
+Call 32(2, %tid_len)
+Call 33(8, 1)
+Call 33(16, %plen)
+%i = 0
+Block
+  Loop
+    $f59_lt1 = CmpLt %i %tid_len
+    $f59_dn1 = MaskNot $f59_lt1
+    BrIf $f59_dn1 1
+    $f59_sp1 = Add OFF_PEND_TID %i
+    $f59_b1 = RegionLoad u8x1 4 $f59_sp1
+    $f59_dp1 = Add 24 %i
+    RegionStore u8x1 28 $f59_dp1 $f59_b1
+    %i = Add %i 1
+    Br 0
+  End
+End
+Call 33(WRITER_HDR_LEN, %arg)
+%i = 0
+Block
+  Loop
+    $f59_lt2 = CmpLt %i %id_bytes
+    $f59_dn2 = MaskNot $f59_lt2
+    BrIf $f59_dn2 1
+    $f59_sp2 = Add OFF_PEND_IDS %i
+    $f59_b2 = RegionLoad u8x1 4 $f59_sp2
+    $f59_d0 = Add WRITER_HDR_LEN 8
+    $f59_dp2 = Add $f59_d0 %i
+    RegionStore u8x1 28 $f59_dp2 $f59_b2
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call writer_worker::send_blocking(%tot)
+$f59_sbad = CmpLt %rc 0
+If $f59_sbad
+  Return 0
+End
+$f59_ack = Call writer_worker::recv_ext_ack()
+End $f59_ack
+
+# Func 60: w3_log_abandoned(tid_len, ep_id) -> 0
+# Writes one line to stderr when a turn is abandoned after max retries (never includes conversation content).
+Func 60
+local %tid_len = 0
+local %ep_id = 1
+local %pos = 2
+local %i = 3
+local %n = 4
+local %v = 5
+
+%pos = OFF_PEND_LOG
+%i = 0
+Block
+  Loop
+    $f60_lt0 = CmpLt %i LOG_ABANDON_0.len
+    $f60_dn0 = MaskNot $f60_lt0
+    BrIf $f60_dn0 1
+    $f60_s0 = Add LOG_ABANDON_0.off %i
+    $f60_b0 = ConstDataLoad u8x1 0 $f60_s0
+    RegionStore u8x1 4 %pos $f60_b0
+    %pos = Add %pos 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f60_ht = CmpGt %tid_len 0
+If $f60_ht
+  %i = 0
+  Block
+    Loop
+      $f60_lt1 = CmpLt %i %tid_len
+      $f60_dn1 = MaskNot $f60_lt1
+      BrIf $f60_dn1 1
+      $f60_s1 = Add OFF_PEND_TID %i
+      $f60_b1 = RegionLoad u8x1 4 $f60_s1
+      RegionStore u8x1 4 %pos $f60_b1
+      %pos = Add %pos 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+Else
+  %i = 0
+  Block
+    Loop
+      $f60_lt1d = CmpLt %i LOG_DEF_TEN.len
+      $f60_dn1d = MaskNot $f60_lt1d
+      BrIf $f60_dn1d 1
+      $f60_s1d = Add LOG_DEF_TEN.off %i
+      $f60_b1d = ConstDataLoad u8x1 0 $f60_s1d
+      RegionStore u8x1 4 %pos $f60_b1d
+      %pos = Add %pos 1
+      %i = Add %i 1
+      Br 0
+    End
+  End
+End
+%i = 0
+Block
+  Loop
+    $f60_lt2 = CmpLt %i LOG_ABANDON_1.len
+    $f60_dn2 = MaskNot $f60_lt2
+    BrIf $f60_dn2 1
+    $f60_s2 = Add LOG_ABANDON_1.off %i
+    $f60_b2 = ConstDataLoad u8x1 0 $f60_s2
+    RegionStore u8x1 4 %pos $f60_b2
+    %pos = Add %pos 1
+    %i = Add %i 1
+    Br 0
+  End
+End
+# Format ep_id decimal digits in reverse at OFF_PEND_LOG + 200
+%v = %ep_id
+$f60_neg = CmpLt %v 0
+If $f60_neg
+  %v = 0
+End
+%n = 0
+$f60_ez = CmpEq %v 0
+If $f60_ez
+  $f60_ch0 = Cast u8x1 48
+  RegionStore u8x1 4 %pos $f60_ch0
+  %pos = Add %pos 1
+Else
+  Block
+    Loop
+      $f60_gt0 = CmpGt %v 0
+      $f60_dn3 = MaskNot $f60_gt0
+      BrIf $f60_dn3 1
+      $f60_rem = Rem %v 10
+      $f60_dig = Add $f60_rem 48
+      $f60_ch = Cast u8x1 $f60_dig
+      $f60_rp0 = Add OFF_PEND_LOG 200
+      $f60_rp = Add $f60_rp0 %n
+      RegionStore u8x1 4 $f60_rp $f60_ch
+      %v = Div %v 10
+      %n = Add %n 1
+      Br 0
+    End
+  End
+  %i = %n
+  Block
+    Loop
+      $f60_gt1 = CmpGt %i 0
+      $f60_dn4 = MaskNot $f60_gt1
+      BrIf $f60_dn4 1
+      %i = Sub %i 1
+      $f60_fp0 = Add OFF_PEND_LOG 200
+      $f60_fp = Add $f60_fp0 %i
+      $f60_fb = RegionLoad u8x1 4 $f60_fp
+      RegionStore u8x1 4 %pos $f60_fb
+      %pos = Add %pos 1
+      Br 0
+    End
+  End
+End
+$f60_nl = Cast u8x1 10
+RegionStore u8x1 4 %pos $f60_nl
+%pos = Add %pos 1
+$f60_len = Sub %pos OFF_PEND_LOG
+SysWrite 2 4 OFF_PEND_LOG $f60_len
+End 0
+
+# Func 61: w3_touch_tenant(tid_len, check_at) -> 0
+# Registers or updates tenant (bytes in ext.buf[OFF_PEND_TID..+tid_len)) in ext.buf[OFF_PEND_TENANTS..].
+Func 61
+local %tid_len = 0
+local %check_at = 1
+local %s = 2
+local %base = 3
+local %free_s = 4
+local %idle_s = 5
+local %i = 6
+local %eq = 7
+local %cur_at = 8
+
+$f61_tbad = CmpGt %tid_len MAX_TID_LEN
+If $f61_tbad
+  Return 0
+End
+%free_s = -1
+%idle_s = -1
+%s = 0
+Block
+  Loop
+    $f61_lt = CmpLt %s PEND_TEN_CAP
+    $f61_dn = MaskNot $f61_lt
+    BrIf $f61_dn 1
+    $f61_sm = Mul %s PEND_TEN_STRIDE
+    %base = Add OFF_PEND_TENANTS $f61_sm
+    $f61_u8p = Add %base 8
+    $f61_u8 = RegionLoad u8x1 4 $f61_u8p
+    $f61_u = Cast $f61_u8
+    $f61_is0 = CmpEq $f61_u 0
+    If $f61_is0
+      $f61_nf = CmpLt %free_s 0
+      If $f61_nf
+        %free_s = %s
+      End
+    Else
+      $f61_hp9 = Add %base 9
+      $f61_hp8 = RegionLoad u8x1 4 $f61_hp9
+      $f61_hp = Cast $f61_hp8
+      $f61_hp0 = CmpEq $f61_hp 0
+      If $f61_hp0
+        $f61_ni = CmpLt %idle_s 0
+        If $f61_ni
+          %idle_s = %s
+        End
+      End
+      $f61_lp = Add %base 10
+      $f61_sl = Call 28($f61_lp)
+      $f61_leq = CmpEq $f61_sl %tid_len
+      If $f61_leq
+        %eq = 1
+        %i = 0
+        Block
+          Loop
+            $f61_cl = CmpLt %i %tid_len
+            $f61_cd = MaskNot $f61_cl
+            BrIf $f61_cd 1
+            $f61_p0 = Add %base 16
+            $f61_p1 = Add $f61_p0 %i
+            $f61_p2 = Add OFF_PEND_TID %i
+            $f61_b0 = RegionLoad u8x1 4 $f61_p1
+            $f61_b1 = RegionLoad u8x1 4 $f61_p2
+            $f61_c0 = Cast $f61_b0
+            $f61_c1 = Cast $f61_b1
+            $f61_be = CmpEq $f61_c0 $f61_c1
+            $f61_bn = MaskNot $f61_be
+            If $f61_bn
+              %eq = 0
+              Br 2
+            End
+            %i = Add %i 1
+            Br 0
+          End
+        End
+        $f61_hit = CmpEq %eq 1
+        If $f61_hit
+          %cur_at = Call 29(%base)
+          $f61_sooner = CmpLt %check_at %cur_at
+          If $f61_sooner
+            Call 58(%base, %check_at)
+          End
+          Return 0
+        End
+      End
+    End
+    %s = Add %s 1
+    Br 0
+  End
+End
+
+# Insert into free slot, else idle (no pending) slot, else slot 0
+%s = %free_s
+$f61_nof = CmpLt %s 0
+If $f61_nof
+  %s = %idle_s
+  $f61_noi = CmpLt %s 0
+  If $f61_noi
+    %s = 0
+  End
+End
+$f61_sm2 = Mul %s PEND_TEN_STRIDE
+%base = Add OFF_PEND_TENANTS $f61_sm2
+Call 58(%base, %check_at)
+$f61_one = Cast u8x1 1
+$f61_p8 = Add %base 8
+$f61_p9 = Add %base 9
+RegionStore u8x1 4 $f61_p8 $f61_one
+RegionStore u8x1 4 $f61_p9 $f61_one
+$f61_lo = BitAnd %tid_len 255
+$f61_hi = ShrU %tid_len 8
+$f61_b0w = Cast u8x1 $f61_lo
+$f61_b1w = Cast u8x1 $f61_hi
+$f61_p10 = Add %base 10
+$f61_p11 = Add %base 11
+RegionStore u8x1 4 $f61_p10 $f61_b0w
+RegionStore u8x1 4 $f61_p11 $f61_b1w
+%i = 0
+Block
+  Loop
+    $f61_wl = CmpLt %i %tid_len
+    $f61_wd = MaskNot $f61_wl
+    BrIf $f61_wd 1
+    $f61_ws = Add OFF_PEND_TID %i
+    $f61_wb = RegionLoad u8x1 4 $f61_ws
+    $f61_wd0 = Add %base 16
+    $f61_wdp = Add $f61_wd0 %i
+    RegionStore u8x1 4 $f61_wdp $f61_wb
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 0
+
+# Func 62: w3_extract_batch(tid_len, batch_len, id_cnt, claim_kind) -> 0
+# Unified extraction flow for both live batches (claim_kind=1) and recovered pending turns (claim_kind=2).
+# Expects tid in ext.buf[OFF_PEND_TID..], batch in ext.buf[EXT_BATCH_OFF..], ids in ext.buf[OFF_PEND_IDS..].
+Func 62
+local %tid_len = 0
+local %batch_len = 1
+local %id_cnt = 2
+local %ckind = 3
+local %i = 4
+local %rc = 5
+local %tid_hash = 6
+local %conn_ms = 7
+local %read_ms = 8
+local %hold_sec = 9
+local %plen = 10
+local %kept = 11
+local %pii_f = 12
+local %pii_s = 13
+local %id_bytes = 14
+local %tot_wp = 15
+local %ok = 16
+local %n_ids = 17
+local %qd_on = 18
+local %ent_len = 19
+local %k = 20
+local %mem_id = 21
+local %now_sec = 22
+
+# Copy tid -> nep.tp_buf[TP_TID_OFF..] and select reader
+%i = 0
+Block
+  Loop
+    $f62_tl = CmpLt %i %tid_len
+    $f62_td = MaskNot $f62_tl
+    BrIf $f62_td 1
+    $f62_ts = Add OFF_PEND_TID %i
+    $f62_tb = RegionLoad u8x1 4 $f62_ts
+    $f62_tp = Add TP_TID_OFF %i
+    RegionStore u8x1 6 $f62_tp $f62_tb
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call tenant_pool::select_reader(%tid_len)
+$f62_sbad = CmpEq %rc 0
+$f62_sfail = MaskNot $f62_sbad
+If $f62_sfail
+  Return 0
+End
+
+# Compute FNV-1a tid_hash matching Func 34(tid_len, 0, 0)
+%tid_hash = FNV_OFFSET
+%i = 0
+Block
+  Loop
+    $f62_hl = CmpLt %i %tid_len
+    $f62_hd = MaskNot $f62_hl
+    BrIf $f62_hd 1
+    $f62_hs = Add OFF_PEND_TID %i
+    $f62_hb = RegionLoad u8x1 4 $f62_hs
+    $f62_hv = Cast $f62_hb
+    %tid_hash = BitXor %tid_hash $f62_hv
+    %tid_hash = Mul %tid_hash FNV_PRIME
+    %i = Add %i 1
+    Br 0
+  End
+End
+%tid_hash = BitXor %tid_hash 255
+%tid_hash = Mul %tid_hash FNV_PRIME
+%tid_hash = BitXor %tid_hash 255
+%tid_hash = Mul %tid_hash FNV_PRIME
+
+# Atomic claim BEFORE calling LLM (hold_sec > max configured connect + read timeout)
+$f62_hids = CmpGt %id_cnt 0
+If $f62_hids
+  %conn_ms = Call 29(CFG_CONN_TO)
+  $f62_cm0 = CmpLt %conn_ms 1
+  If $f62_cm0
+    %conn_ms = 10000
+  End
+  %read_ms = Call 29(CFG_READ_TO)
+  $f62_rm0 = CmpLt %read_ms 1
+  If $f62_rm0
+    %read_ms = 30000
+  End
+  $f62_sum = Add %conn_ms %read_ms
+  $f62_s999 = Add $f62_sum 999
+  $f62_ssec = Div $f62_s999 1000
+  %hold_sec = Add $f62_ssec 30
+  $f62_cack = Call 59(%ckind, %hold_sec, %tid_len, %id_cnt)
+  $f62_cst = ShrU $f62_cack 32
+  $f62_cok = CmpEq $f62_cst 200
+  $f62_cno = MaskNot $f62_cok
+  If $f62_cno
+    Return 0
+  End
+End
+
+# Call LLM extractor
+%plen = Call nep_ext::extract_and_pack(EXT_BATCH_OFF, %batch_len)
+
+# Record PII blocks in per-tenant flush counters
+%kept = Call 29(EXT_STATS_OFF)
+$f62_o8 = Add EXT_STATS_OFF 8
+%pii_f = Call 29($f62_o8)
+$f62_o24 = Add EXT_STATS_OFF 24
+%pii_s = Call 29($f62_o24)
+$f62_ptot = Add %pii_f %pii_s
+Call 49(%tid_hash, 0, $f62_ptot)
+
+$f62_has_pl = CmpGt %plen 0
+If $f62_has_pl
+  %id_bytes = Mul %id_cnt 8
+  %tot_wp = Add WRITER_HDR_LEN %plen
+  %tot_wp = Add %tot_wp %id_bytes
+  %ok = 0
+  $f62_wfit = CmpGt %tot_wp WRITER_PKT_CAP
+  $f62_wcan = MaskNot $f62_wfit
+  If $f62_wcan
+    # Fill 96B writer header in srv.writer_pkt (with flags=id_cnt and tid from ext.buf[OFF_PEND_TID..])
+    $f62_z = Cast u8x1 0
+    %i = 0
+    Block
+      Loop
+        $f62_zl = CmpLt %i WRITER_HDR_LEN
+        $f62_zd = MaskNot $f62_zl
+        BrIf $f62_zd 1
+        RegionStore u8x1 28 %i $f62_z
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    $f62_op7 = Cast u8x1 OP_EXTRACTED_WRITE
+    RegionStore u8x1 28 0 $f62_op7
+    $f62_icb = Cast u8x1 %id_cnt
+    RegionStore u8x1 28 1 $f62_icb
+    Call 32(2, %tid_len)
+    Call 33(8, 1)
+    Call 33(16, %plen)
+    %i = 0
+    Block
+      Loop
+        $f62_wtl = CmpLt %i %tid_len
+        $f62_wtd = MaskNot $f62_wtl
+        BrIf $f62_wtd 1
+        $f62_wts = Add OFF_PEND_TID %i
+        $f62_wtb = RegionLoad u8x1 4 $f62_wts
+        $f62_wtp = Add 24 %i
+        RegionStore u8x1 28 $f62_wtp $f62_wtb
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    # Append done_ids right after payload so bitemporal::exec_ingest deletes extract_pending atomically
+    %i = 0
+    Block
+      Loop
+        $f62_idl = CmpLt %i %id_bytes
+        $f62_idd = MaskNot $f62_idl
+        BrIf $f62_idd 1
+        $f62_ids = Add OFF_PEND_IDS %i
+        $f62_idb = RegionLoad u8x1 4 $f62_ids
+        $f62_id0 = Add WRITER_HDR_LEN %plen
+        $f62_idp = Add $f62_id0 %i
+        RegionStore u8x1 28 $f62_idp $f62_idb
+        %i = Add %i 1
+        Br 0
+      End
+    End
+
+    %rc = Call writer_worker::send_blocking(%tot_wp)
+    $f62_w0 = CmpEq %rc 0
+    If $f62_w0
+      $f62_ack = Call writer_worker::recv_ext_ack()
+      $f62_ast = ShrU $f62_ack 32
+      $f62_a200 = CmpLt $f62_ast 200
+      $f62_a300 = CmpGt $f62_ast 299
+      $f62_abad = MaskOr $f62_a200 $f62_a300
+      $f62_aok = MaskNot $f62_abad
+      If $f62_aok
+        %ok = 1
+        Call 49(%tid_hash, %kept, 0)
+        # Mirror newly created facts to Qdrant (best effort)
+        %n_ids = BitAnd $f62_ack 4294967295
+        $f62m_nbig = CmpGt %n_ids 64
+        If $f62m_nbig
+          %n_ids = 64
+        End
+        $f62m_qen3 = Call 29(CFG_QD_EN)
+        %qd_on = CmpEq $f62m_qen3 1
+        $f62m_nhas = CmpGt %n_ids 0
+        $f62m_qgo = MaskAnd %qd_on $f62m_nhas
+        %ent_len = 0
+        If $f62m_qgo
+          $f62m_el_o = Add EXT_BATCH_OFF 92
+          %ent_len = Call 28($f62m_el_o)
+          $f62m_elbig = CmpGt %ent_len 256
+          If $f62m_elbig
+            %ent_len = 256
+          End
+          %i = 0
+          Block
+            Loop
+              $f62m_elt = CmpLt %i %ent_len
+              $f62m_edn = MaskNot $f62m_elt
+              BrIf $f62m_edn 1
+              $f62m_esp0 = Add EXT_BATCH_OFF 94
+              $f62m_esp = Add $f62m_esp0 %i
+              $f62m_eb = RegionLoad u8x1 4 $f62m_esp
+              $f62m_edp = Add EXT_UPD_ENT_OFF %i
+              RegionStore u8x1 4 $f62m_edp $f62m_eb
+              %i = Add %i 1
+              Br 0
+            End
+          End
+          %i = 0
+          Block
+            Loop
+              $f62m_xtl = CmpLt %i %tid_len
+              $f62m_xtd = MaskNot $f62m_xtl
+              BrIf $f62m_xtd 1
+              $f62m_xsp = Add OFF_PEND_TID %i
+              $f62m_xtb = RegionLoad u8x1 4 $f62m_xsp
+              $f62m_xdp = Add OFF_QD_TEN %i
+              RegionStore u8x1 4 $f62m_xdp $f62m_xtb
+              %i = Add %i 1
+              Br 0
+            End
+          End
+        End
+        %k = 0
+        Block
+          Loop
+            $f62m_klt = CmpLt %k %n_ids
+            $f62m_kdn = MaskNot $f62m_klt
+            BrIf $f62m_kdn 1
+            %mem_id = Call writer_worker::recv_ext_ack()
+            $f62m_mpos = CmpGt %mem_id 0
+            $f62m_mgo = MaskAnd $f62m_mpos %qd_on
+            If $f62m_mgo
+              Call nep_ext::qd_mirror_mem(%mem_id, %ent_len, %tid_len)
+            End
+            %k = Add %k 1
+            Br 0
+          End
+        End
+      End
+    End
+  End
+  # Writer rejected or send failed -> schedule retry backoff
+  $f62_wfail = CmpEq %ok 0
+  $f62_wretry = MaskAnd $f62_wfail $f62_hids
+  If $f62_wretry
+    $f62_fack1 = Call 59(4, 0, %tid_len, %id_cnt)
+    $f62_fst1 = ShrU $f62_fack1 32
+    $f62_ab1 = CmpEq $f62_fst1 201
+    If $f62_ab1
+      $f62_ep1 = Call 29(OFF_PEND_IDS)
+      Call 60(%tid_len, $f62_ep1)
+    End
+    $f62_ns1 = SysClockGettime CLOCK_REALTIME
+    %now_sec = Div $f62_ns1 1000000000
+    $f62_nc1 = Add %now_sec 1
+    Call 61(%tid_len, $f62_nc1)
+  End
+Else
+  $f62_is0 = CmpEq %plen 0
+  If $f62_is0
+    # Valid LLM reply with nothing clean to store -> done, clear pending rows (no retry)
+    If $f62_hids
+      Call 59(3, 0, %tid_len, %id_cnt)
+    End
+  Else
+    # LLM call failed (<0) -> schedule backoff retry, log once on abandonment
+    If $f62_hids
+      $f62_fack2 = Call 59(4, 0, %tid_len, %id_cnt)
+      $f62_fst2 = ShrU $f62_fack2 32
+      $f62_ab2 = CmpEq $f62_fst2 201
+      If $f62_ab2
+        $f62_ep2 = Call 29(OFF_PEND_IDS)
+        Call 60(%tid_len, $f62_ep2)
+      End
+      $f62_ns2 = SysClockGettime CLOCK_REALTIME
+      %now_sec = Div $f62_ns2 1000000000
+      $f62_nc2 = Add %now_sec 1
+      Call 61(%tid_len, $f62_nc2)
+    End
+  End
+End
+End 0
+
+# Func 63: w3_scan_one_pending() -> 1 if processed one due/orphan row, 0 if nothing due
+Func 63
+local %now = 0
+local %tmode = 1
+local %cur = 2
+local %cnt = 3
+local %s = 4
+local %base = 5
+local %tid_len = 6
+local %i = 7
+local %rc = 8
+local %st = 9
+local %ep = 10
+local %blen = 11
+local %nat = 12
+
+$f63_ns = SysClockGettime CLOCK_REALTIME
+%now = Div $f63_ns 1000000000
+%tmode = RegionLoad i64x1 1 2
+%cur = RegionLoad i64x1 1 6
+
+%cnt = 0
+Block
+  Loop
+    $f63_lt = CmpLt %cnt PEND_TEN_CAP
+    $f63_dn = MaskNot $f63_lt
+    BrIf $f63_dn 1
+    $f63_s0 = Add %cur %cnt
+    %s = Rem $f63_s0 PEND_TEN_CAP
+    $f63_sm = Mul %s PEND_TEN_STRIDE
+    %base = Add OFF_PEND_TENANTS $f63_sm
+    $f63_p8 = Add %base 8
+    $f63_u8 = RegionLoad u8x1 4 $f63_p8
+    $f63_u = Cast $f63_u8
+    $f63_live = CmpEq $f63_u 1
+    If $f63_live
+      %nat = Call 29(%base)
+      $f63_due = CmpGt %nat %now
+      $f63_isdue = MaskNot $f63_due
+      If $f63_isdue
+        $f63_nxt = Add %s 1
+        $f63_nxtm = Rem $f63_nxt PEND_TEN_CAP
+        RegionStore i64x1 1 6 $f63_nxtm
+        $f63_p10 = Add %base 10
+        %tid_len = Call 28($f63_p10)
+        $f63_tbad = CmpGt %tid_len MAX_TID_LEN
+        If $f63_tbad
+          $f63_z0 = Cast u8x1 0
+          RegionStore u8x1 4 $f63_p8 $f63_z0
+        Else
+          %i = 0
+          Block
+            Loop
+              $f63_cl = CmpLt %i %tid_len
+              $f63_cd = MaskNot $f63_cl
+              BrIf $f63_cd 1
+              $f63_s0b = Add %base 16
+              $f63_sb = Add $f63_s0b %i
+              $f63_by = RegionLoad u8x1 4 $f63_sb
+              $f63_dp1 = Add OFF_PEND_TID %i
+              $f63_dp2 = Add TP_TID_OFF %i
+              RegionStore u8x1 4 $f63_dp1 $f63_by
+              RegionStore u8x1 6 $f63_dp2 $f63_by
+              %i = Add %i 1
+              Br 0
+            End
+          End
+          %rc = Call tenant_pool::select_reader(%tid_len)
+          $f63_srok = CmpEq %rc 0
+          If $f63_srok
+            %st = Call nep_ext::load_due_pending(%now)
+            $f63_p9 = Add %base 9
+            $f63_is0 = CmpEq %st 0
+            If $f63_is0
+              $f63_z9 = Cast u8x1 0
+              RegionStore u8x1 4 $f63_p9 $f63_z9
+              $f63_isd = CmpEq %tmode 1
+              If $f63_isd
+                $f63_n5 = Add %now 5
+                Call 58(%base, $f63_n5)
+              Else
+                $f63_n2 = Add %now 2
+                Call 58(%base, $f63_n2)
+              End
+            Else
+              $f63_is1 = CmpEq %st 1
+              If $f63_is1
+                $f63_o9 = Cast u8x1 1
+                RegionStore u8x1 4 $f63_p9 $f63_o9
+                %nat = Call 29(OFF_PEND_NEXT)
+                Call 58(%base, %nat)
+              Else
+                $f63_is3 = CmpEq %st 3
+                If $f63_is3
+                  $f63_o9b = Cast u8x1 1
+                  RegionStore u8x1 4 $f63_p9 $f63_o9b
+                  %ep = Call 29(OFF_PEND_EP)
+                  Call 58(OFF_PEND_IDS, %ep)
+                  Call 59(3, 0, %tid_len, 1)
+                  Call 58(%base, 0)
+                  Return 1
+                Else
+                  $f63_is2 = CmpEq %st 2
+                  If $f63_is2
+                    $f63_o9c = Cast u8x1 1
+                    RegionStore u8x1 4 $f63_p9 $f63_o9c
+                    %ep = Call 29(OFF_PEND_EP)
+                    %blen = Call 29(OFF_PEND_BLEN)
+                    Call 58(OFF_PEND_IDS, %ep)
+                    Call 62(%tid_len, %blen, 1, 2)
+                    Call 58(%base, 0)
+                    Return 1
+                  Else
+                    $f63_n5b = Add %now 5
+                    Call 58(%base, $f63_n5b)
+                  End
+                End
+              End
+            End
+          Else
+            $f63_p9e = Add %base 9
+            $f63_z9e = Cast u8x1 0
+            RegionStore u8x1 4 $f63_p9e $f63_z9e
+            $f63_n10 = Add %now 10
+            Call 58(%base, $f63_n10)
+          End
+        End
+      End
+    End
+    %cnt = Add %cnt 1
+    Br 0
+  End
+End
 End 0

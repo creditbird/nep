@@ -90,6 +90,12 @@ const OFF_STATS_FROZEN = 8192
 const OFF_UPD_ENT = 8192
 const OFF_CTX_SUMMARY = 32768
 const OFF_CTX_MEMS = 40960
+const EXT_BATCH_OFF = 16384
+const BATCH_HDR_LEN = 744
+const MAX_BATCH_BYTES = 14336
+const OFF_PEND_EP = 200000
+const OFF_PEND_NEXT = 200008
+const OFF_PEND_BLEN = 200016
 
 const WRITER_PKT_CAP = 524288
 const WRITER_PAYLOAD_OFF = 96
@@ -214,6 +220,7 @@ export func nep_ext::apply_deadline 80
 export func nep_ext::qd_mirror_mem 84
 export func nep_ext::post_ingest 85
 export func nep_ext::load_mem_text 86
+export func nep_ext::load_due_pending 87
 
 # libc FFI imports (all worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getaddrinfo" params=ptr_nul,ptr_nul,ptr_ro,ptr_mut ret=i64 worker_safe=true
@@ -254,6 +261,7 @@ data seg 0 {
   Q_EXT_MEMS = "SELECT id, tier, fact_text FROM memories WHERE entity_id = ?1 AND valid_until IS NULL ORDER BY id DESC LIMIT 20"
   Q_EXT_EMB = "SELECT embedding FROM memories WHERE id = ?1 AND embedding IS NOT NULL"
   Q_EXT_TEXT = "SELECT entity_id, fact_text FROM memories WHERE id = ?1 AND embedding IS NULL"
+  Q_PEND_DUE = "SELECT p.episode_id,p.next_at,COALESCE(e.entity_id,''),COALESCE(e.session_id,''),COALESCE(e.source_type,'chat'),COALESCE(e.raw_content,''),COALESCE(e.reference_time,''),COALESCE(e.created_at,0),CASE WHEN e.id IS NULL THEN 0 ELSE 1 END FROM extract_pending p LEFT JOIN episodes e ON e.id=p.episode_id ORDER BY p.next_at ASC,p.episode_id ASC LIMIT 1"
   S_HEX = "0123456789abcdef"
   S_U00 = "\\u00"
   J_MODEL_PFX = "{\"model\":\""
@@ -397,6 +405,7 @@ proof auto rule=func_sig target=nep_ext::apply_deadline lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=nep_ext::qd_mirror_mem lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=nep_ext::post_ingest lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep_ext::load_mem_text lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep_ext::load_due_pending lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=5 pre=owned post=owned
@@ -490,6 +499,7 @@ func_region_effect func=nep_ext::apply_deadline slot=0 pre=owned post=owned
 func_region_effect func=nep_ext::qd_mirror_mem slots=0..=16,18..=21 pre=owned post=owned
 func_region_effect func=nep_ext::post_ingest slots=0..=10,14,15 pre=owned post=owned
 func_region_effect func=nep_ext::load_mem_text slots=0,14,18..=21 pre=owned post=owned
+func_region_effect func=nep_ext::load_due_pending slots=0,18..=21 pre=owned post=owned
 
 # ============================================================================
 # Local Helpers (35..60)
@@ -3519,7 +3529,11 @@ End
 %resp_len = Call 65(CFG_LLM_URL, CFG_LLM_KEY, %lkind, %wp)
 $f64_rbad = CmpLt %resp_len 2
 If $f64_rbad
-  Return %resp_len
+  $f64_rneg = CmpLt %resp_len 0
+  If $f64_rneg
+    Return %resp_len
+  End
+  Return -41
 End
 
 # Parse LLM JSON + MANDATORY PII gate into nep.scratch_b[256..)
@@ -4615,4 +4629,264 @@ _ = Call sqlitx::finalize(STMT_EXT_EMB)
 $f86_hi = Mul %el 100000
 $f86_res = Add $f86_hi %tl
 Return $f86_res
+End
+
+# Func 87: nep_ext::load_due_pending(now_sec) -> 0 (empty) | 1 (not due, next_at at OFF_PEND_NEXT) |
+#          2 (due batch packed at ext.buf[EXT_BATCH_OFF..], ep_id at OFF_PEND_EP, len at OFF_PEND_BLEN) |
+#          3 (orphan/empty row, ep_id at OFF_PEND_EP -> delete) | <0 (error)
+Func nep_ext::load_due_pending
+local %now = 0
+local %rc = 1
+local %i = 2
+local %ep = 3
+local %nat = 4
+local %len = 5
+local %has_ep = 6
+local %created = 7
+
+$f87_db = RegionLoad i64x1 18 0
+$f87_dbz = CmpEq $f87_db 0
+If $f87_dbz
+  Return -1
+End
+$f87_sl = RegionLen 19
+$f87_ssm = CmpLt $f87_sl 512
+If $f87_ssm
+  $f87_sgr = Sub 512 $f87_sl
+  RegionGrow 19 $f87_sgr
+End
+%i = 0
+Block
+  Loop
+    $f87_q = CmpLt %i Q_PEND_DUE.len
+    $f87_d = MaskNot $f87_q
+    BrIf $f87_d 1
+    $f87_s = Add Q_PEND_DUE.off %i
+    $f87_b = ConstDataLoad u8x1 0 $f87_s
+    RegionStore u8x1 19 %i $f87_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+%rc = Call sqlitx::prepare(Q_PEND_DUE.len, STMT_EXT_EMB)
+$f87_pok = CmpEq %rc 0
+$f87_pbad = MaskNot $f87_pok
+If $f87_pbad
+  Return -2
+End
+%rc = Call sqlitx::step(STMT_EXT_EMB)
+$f87_row = CmpEq %rc SQLITE_ROW
+$f87_norow = MaskNot $f87_row
+If $f87_norow
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+  Return 0
+End
+
+%ep = Call sqlitx::column_int64(STMT_EXT_EMB, 0)
+%nat = Call sqlitx::column_int64(STMT_EXT_EMB, 1)
+_ = Call 47(OFF_PEND_EP, %ep)
+_ = Call 47(OFF_PEND_NEXT, %nat)
+
+$f87_wait = CmpGt %nat %now
+If $f87_wait
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+  Return 1
+End
+
+%has_ep = Call sqlitx::column_int64(STMT_EXT_EMB, 8)
+$f87_orph = CmpEq %has_ep 0
+If $f87_orph
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+  Return 3
+End
+
+# Zero 744B batch header at ext.buf[EXT_BATCH_OFF..]
+$f87_z = Cast u8x1 0
+%i = 0
+Block
+  Loop
+    $f87_zl = CmpLt %i BATCH_HDR_LEN
+    $f87_zd = MaskNot $f87_zl
+    BrIf $f87_zd 1
+    $f87_zp = Add EXT_BATCH_OFF %i
+    RegionStore u8x1 0 $f87_zp $f87_z
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# created_at -> [+16..+24)
+%created = Call sqlitx::column_int64(STMT_EXT_EMB, 7)
+$f87_c0 = CmpLt %created 1
+If $f87_c0
+  %created = %now
+End
+$f87_c16 = Add EXT_BATCH_OFF 16
+_ = Call 47($f87_c16, %created)
+
+# entity_id (col 2, 1..256) -> [+92..+94) + [+94..)
+%len = Call sqlitx::column_text(STMT_EXT_EMB, 2)
+$f87_e0 = CmpLt %len 1
+If $f87_e0
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+  Return 3
+End
+$f87_ebig = CmpGt %len 256
+If $f87_ebig
+  %len = 256
+End
+$f87_el0 = BitAnd %len 255
+$f87_el1 = ShrU %len 8
+$f87_eb0 = Cast u8x1 $f87_el0
+$f87_eb1 = Cast u8x1 $f87_el1
+$f87_o92 = Add EXT_BATCH_OFF 92
+$f87_o93 = Add EXT_BATCH_OFF 93
+RegionStore u8x1 0 $f87_o92 $f87_eb0
+RegionStore u8x1 0 $f87_o93 $f87_eb1
+%i = 0
+Block
+  Loop
+    $f87_elt = CmpLt %i %len
+    $f87_edn = MaskNot $f87_elt
+    BrIf $f87_edn 1
+    $f87_by = RegionLoad u8x1 20 %i
+    $f87_d0 = Add EXT_BATCH_OFF 94
+    $f87_dp = Add $f87_d0 %i
+    RegionStore u8x1 0 $f87_dp $f87_by
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# session_id (col 3, 0..256) -> [+350..+352) + [+352..)
+%len = Call sqlitx::column_text(STMT_EXT_EMB, 3)
+$f87_s0 = CmpLt %len 0
+If $f87_s0
+  %len = 0
+End
+$f87_sbig = CmpGt %len 256
+If $f87_sbig
+  %len = 256
+End
+$f87_sl0 = BitAnd %len 255
+$f87_sl1 = ShrU %len 8
+$f87_sb0 = Cast u8x1 $f87_sl0
+$f87_sb1 = Cast u8x1 $f87_sl1
+$f87_o350 = Add EXT_BATCH_OFF 350
+$f87_o351 = Add EXT_BATCH_OFF 351
+RegionStore u8x1 0 $f87_o350 $f87_sb0
+RegionStore u8x1 0 $f87_o351 $f87_sb1
+%i = 0
+Block
+  Loop
+    $f87_slt = CmpLt %i %len
+    $f87_sdn = MaskNot $f87_slt
+    BrIf $f87_sdn 1
+    $f87_sby = RegionLoad u8x1 20 %i
+    $f87_sd0 = Add EXT_BATCH_OFF 352
+    $f87_sdp = Add $f87_sd0 %i
+    RegionStore u8x1 0 $f87_sdp $f87_sby
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# source_type (col 4, 0..64) -> [+608..+610) + [+610..)
+%len = Call sqlitx::column_text(STMT_EXT_EMB, 4)
+$f87_sr0 = CmpLt %len 0
+If $f87_sr0
+  %len = 0
+End
+$f87_srbig = CmpGt %len 64
+If $f87_srbig
+  %len = 64
+End
+$f87_srl0 = BitAnd %len 255
+$f87_srl1 = ShrU %len 8
+$f87_srb0 = Cast u8x1 $f87_srl0
+$f87_srb1 = Cast u8x1 $f87_srl1
+$f87_o608 = Add EXT_BATCH_OFF 608
+$f87_o609 = Add EXT_BATCH_OFF 609
+RegionStore u8x1 0 $f87_o608 $f87_srb0
+RegionStore u8x1 0 $f87_o609 $f87_srb1
+%i = 0
+Block
+  Loop
+    $f87_srlt = CmpLt %i %len
+    $f87_srdn = MaskNot $f87_srlt
+    BrIf $f87_srdn 1
+    $f87_srby = RegionLoad u8x1 20 %i
+    $f87_srd0 = Add EXT_BATCH_OFF 610
+    $f87_srdp = Add $f87_srd0 %i
+    RegionStore u8x1 0 $f87_srdp $f87_srby
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# reference_time (col 6, 0..64) -> [+674..+676) + [+676..)
+%len = Call sqlitx::column_text(STMT_EXT_EMB, 6)
+$f87_rf0 = CmpLt %len 0
+If $f87_rf0
+  %len = 0
+End
+$f87_rfbig = CmpGt %len 64
+If $f87_rfbig
+  %len = 64
+End
+$f87_rfl0 = BitAnd %len 255
+$f87_rfl1 = ShrU %len 8
+$f87_rfb0 = Cast u8x1 $f87_rfl0
+$f87_rfb1 = Cast u8x1 $f87_rfl1
+$f87_o674 = Add EXT_BATCH_OFF 674
+$f87_o675 = Add EXT_BATCH_OFF 675
+RegionStore u8x1 0 $f87_o674 $f87_rfb0
+RegionStore u8x1 0 $f87_o675 $f87_rfb1
+%i = 0
+Block
+  Loop
+    $f87_rflt = CmpLt %i %len
+    $f87_rfdn = MaskNot $f87_rflt
+    BrIf $f87_rfdn 1
+    $f87_rfby = RegionLoad u8x1 20 %i
+    $f87_rfd0 = Add EXT_BATCH_OFF 676
+    $f87_rfdp = Add $f87_rfd0 %i
+    RegionStore u8x1 0 $f87_rfdp $f87_rfby
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+# raw_content (col 5, 1..MAX_BATCH_BYTES) -> [+740..+744) + [+744..)
+%len = Call sqlitx::column_text(STMT_EXT_EMB, 5)
+$f87_rw0 = CmpLt %len 1
+If $f87_rw0
+  _ = Call sqlitx::finalize(STMT_EXT_EMB)
+  Return 3
+End
+$f87_rwbig = CmpGt %len MAX_BATCH_BYTES
+If $f87_rwbig
+  %len = MAX_BATCH_BYTES
+End
+$f87_o740 = Add EXT_BATCH_OFF 740
+_ = Call 46($f87_o740, %len)
+%i = 0
+Block
+  Loop
+    $f87_rwlt = CmpLt %i %len
+    $f87_rwdn = MaskNot $f87_rwlt
+    BrIf $f87_rwdn 1
+    $f87_rwby = RegionLoad u8x1 20 %i
+    $f87_rwd0 = Add EXT_BATCH_OFF 744
+    $f87_rwdp = Add $f87_rwd0 %i
+    RegionStore u8x1 0 $f87_rwdp $f87_rwby
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+_ = Call sqlitx::finalize(STMT_EXT_EMB)
+$f87_bl = Add BATCH_HDR_LEN %len
+_ = Call 47(OFF_PEND_BLEN, $f87_bl)
+Return 2
 End
