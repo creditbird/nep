@@ -54,16 +54,16 @@ const CFG_CANON_DIR = 256512
 const TP_DIR_OFF = 0
 const TP_SINGLE_OFF = 4096
 const CLOCK_MONOTONIC = 1
-const META_STOP_AT = 515
+const META_STOP_AT = 63
 
 # 1 region owned by this module
 export region srv.cli_arg 0
 
-# Imported regions (exact frozen ABI, 0 new regions)
-import region srv.epoll_ev 1
-import region srv.addr 2
-import region srv.conn_rx 3
-import region srv.conn_meta 4
+# Imported regions (exact frozen ABI, Enzy transport replaces legacy epoll regions)
+import region enzy.buf 1
+import region enzy.meta 2
+import region enzy.slots 3
+import region enzy.events 4
 import region srv.rx 5
 import region srv.tx 6
 import region srv.req_meta 7
@@ -256,6 +256,7 @@ data seg 0 {
   ERR_WRITER = "nepd: failed to start single-writer worker thread\n"
   ERR_DEB = "nepd: failed to start debounce/extractor background workers\n"
   ERR_BIND = "nepd: failed to bind or listen on TCP address\n"
+  ERR_STDIO = "nepd: failed to set up the stdio event loop\n"
   ERR_SYNC = "nepd: failed to synchronize canonical directory\n"
   J_SYNC_0 = "{\"status\":\"ok\",\"scanned\":"
   J_SYNC_1 = ",\"inserted\":"
@@ -267,10 +268,10 @@ data seg 0 {
 
 # Region declarations (local 0 + imported 1..47)
 proof auto rule=region_decl target=0 lo=0 hi=CLI_ARG_CAP witness=u8:plain
-proof auto rule=region_decl target=1 lo=0 hi=512 witness=i64:plain
-proof auto rule=region_decl target=2 lo=0 hi=256 witness=u8:plain
-proof auto rule=region_decl target=3 lo=0 hi=33554432 witness=u8:plain
-proof auto rule=region_decl target=4 lo=0 hi=520 witness=i64:plain
+proof auto rule=region_decl target=1 lo=0 hi=204472320 witness=u8:plain
+proof auto rule=region_decl target=2 lo=0 hi=65536 witness=i64:plain
+proof auto rule=region_decl target=3 lo=0 hi=4096 witness=i64:plain
+proof auto rule=region_decl target=4 lo=0 hi=1024 witness=i64:plain
 proof auto rule=region_decl target=5 lo=0 hi=1048576 witness=u8:plain
 proof auto rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
 proof auto rule=region_decl target=7 lo=0 hi=64 witness=i64:plain
@@ -340,7 +341,7 @@ proof auto rule=func_sig target=13 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=14 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=15 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=16 lo=0 hi=0 witness=i64
-proof auto rule=func_sig target=17 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=17 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=18 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=35 lo=2 hi=i64,i64 witness=i64
 
@@ -2954,7 +2955,7 @@ Block
     Br 0
   End
 End
-%deb_evfd = Call debounce::start()
+%deb_evfd = Call debounce::start(%writer_evfd)
 $f32_dfail = CmpLt %deb_evfd 0
 If $f32_dfail
   Call writer_worker::shutdown()
@@ -2964,19 +2965,19 @@ If $f32_dfail
   SysExit 1
 End
 
-# Run non-blocking HTTP/1.1 epoll server
+# Run non-blocking HTTP/1.1 Enzy reactor server (shared wakeup eventfd)
 # --- WAVE4: MCP --- Stdio mode returns on stdin EOF
 $w4_run_mcp = CmpEq %is_mcp 1
 If $w4_run_mcp
-  %rc = Call nep_server::serve_stdio(%writer_evfd, %deb_evfd)
+  %rc = Call nep_server::serve_stdio(%writer_evfd, 0)
 Else
-  %rc = Call nep_server::serve(%ipv4, %port, %writer_evfd, %deb_evfd)
+  %rc = Call nep_server::serve(%ipv4, %port, %writer_evfd, 0)
 End
 %stop_at = 0
-$f32_mlen = RegionLen 4
+$f32_mlen = RegionLen 7
 $f32_has_m = CmpGt $f32_mlen META_STOP_AT
 If $f32_has_m
-  %stop_at = RegionLoad i64x1 4 META_STOP_AT
+  %stop_at = RegionLoad i64x1 7 META_STOP_AT
 End
 $f32_wd = CmpGt %stop_at 0
 If $f32_wd
@@ -2984,7 +2985,6 @@ If $f32_wd
 End
 Call debounce::shutdown()
 Call writer_worker::shutdown()
-SysClose %deb_evfd
 SysClose %writer_evfd
 # rc 1: the time limit cut work off and a worker may still hold a database; SQLite recovers the WAL on open
 $f32_cut = CmpEq %rc 1
@@ -2994,7 +2994,11 @@ If $f32_clean
 End
 $f32_sbad = CmpLt %rc 0
 If $f32_sbad
-  Call 19(2, ERR_BIND.off, ERR_BIND.len)
+  If $w4_run_mcp
+    Call 19(2, ERR_STDIO.off, ERR_STDIO.len)
+  Else
+    Call 19(2, ERR_BIND.off, ERR_BIND.len)
+  End
   SysExit 1
 End
 SysExit 0

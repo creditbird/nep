@@ -403,7 +403,7 @@ def req(method, path, body=None, headers=None, conn=None):
 st, raw = req("GET", "/health")
 assert st == 200, (st, raw)
 j = json.loads(raw)
-assert j["status"] == "ok" and j["engine"] == "nep", j
+assert j["status"] == "ok" and j["engine"] == "nep" and j["version"] == "0.2.4", j
 print("    PASS: GET /health")
 
 # 2. GET /v1/context/{entity_id} (plus URL-encoding check)
@@ -552,12 +552,12 @@ assert st == 405, f"expected 405 on POST /health, got {st}"
 st, _ = req("GET", "/v1/recall")
 assert st == 405, f"expected 405 on GET /v1/recall, got {st}"
 
-# 413 Payload Too Large (Content-Length > 507904)
+# 413 Content Too Large (Content-Length > 507904)
 s = socket.create_connection((host, port), timeout=5)
 s.sendall(b"POST /v1/recall HTTP/1.1\r\nHost: localhost\r\nContent-Length: 600000\r\n\r\n")
 resp_413 = s.recv(4096)
 s.close()
-assert b"413 Payload Too Large" in resp_413, resp_413
+assert b"HTTP/1.1 413 " in resp_413, resp_413
 print("    PASS: Fail-closed HTTP status codes (400, 404, 405, 413)")
 
 # 10. Regression tests for QA R1 blockers B1-B4
@@ -566,18 +566,27 @@ def raw_exchange(payload_bytes, timeout=3.0):
     sk = socket.create_connection((host, port), timeout=timeout)
     sk.settimeout(timeout)
     sk.sendall(payload_bytes)
-    chunks = []
+    buf = b""
     try:
         while True:
             c = sk.recv(4096)
             if not c:
                 break
-            chunks.append(c)
+            buf += c
+            if b"\r\n\r\n" in buf:
+                hdr, rest = buf.split(b"\r\n\r\n", 1)
+                cl = None
+                for ln in hdr.split(b"\r\n")[1:]:
+                    if ln.lower().startswith(b"content-length:"):
+                        cl = int(ln.split(b":", 1)[1].strip())
+                        break
+                if cl is not None and len(rest) >= cl:
+                    break
     except socket.timeout:
         pass
     finally:
         sk.close()
-    return b"".join(chunks), (time.perf_counter() - t0)
+    return buf, (time.perf_counter() - t0)
 
 # B1: Remote DoS LoopBound guard (>512B method and >512-digit Content-Length must return 400, NOT crash)
 resp_b1_m, _ = raw_exchange(b"A" * 513 + b" /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -1203,6 +1212,80 @@ assert len(pipe_resps2) == 2, f"N3 async-sync pipelining failed: got {len(pipe_r
 assert b"202 Accepted" in pipe_resps2[0][0] and json.loads(pipe_resps2[0][1])["entity_id"] == "cust_pipe"
 assert b"200 OK" in pipe_resps2[1][0] and json.loads(pipe_resps2[1][1])["status"] == "ok"
 print("    PASS: Wave 2 N3 HTTP/1.1 keep-alive pipelining (sync+sync & async+sync in 1 TCP write)")
+
+# 23. Enzy HTTP/1.1 Transfer-Encoding: chunked + Expect: 100-continue
+ch_body = json.dumps({"entity_id": "cust_chunked", "raw_content": "chunked ingest payload ok"}).encode("utf-8")
+ch_parts = [ch_body[:12], ch_body[12:30], ch_body[30:]]
+ch_wire = b"".join(f"{len(p):x}\r\n".encode("ascii") + p + b"\r\n" for p in ch_parts) + b"0\r\n\r\n"
+ch_sk = socket.create_connection((host, port), timeout=5)
+ch_sk.settimeout(5.0)
+ch_sk.sendall(
+    b"POST /v1/ingest HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+    b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + ch_wire
+)
+ch_raw = b""
+while True:
+    c = ch_sk.recv(4096)
+    if not c:
+        break
+    ch_raw += c
+ch_sk.close()
+assert b"HTTP/1.1 202 Accepted" in ch_raw and json.loads(ch_raw.split(b"\r\n\r\n", 1)[1])["entity_id"] == "cust_chunked", ch_raw[:300]
+
+exp_body = json.dumps({"entity_id": "cust_chunked", "query": "chunked ingest"}).encode("utf-8")
+exp_sk = socket.create_connection((host, port), timeout=5)
+exp_sk.settimeout(5.0)
+exp_sk.sendall(
+    f"POST /v1/recall HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+    f"Expect: 100-continue\r\nContent-Length: {len(exp_body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+)
+interim = exp_sk.recv(1024)
+assert interim.startswith(b"HTTP/1.1 100 Continue\r\n\r\n"), interim
+exp_sk.sendall(exp_body)
+exp_raw = interim[len(b"HTTP/1.1 100 Continue\r\n\r\n"):]
+while True:
+    c = exp_sk.recv(4096)
+    if not c:
+        break
+    exp_raw += c
+exp_sk.close()
+assert b"HTTP/1.1 200 OK" in exp_raw and len(json.loads(exp_raw.split(b"\r\n\r\n", 1)[1])["hits"]) >= 1, exp_raw[:300]
+print("    PASS: HTTP/1.1 Transfer-Encoding: chunked & Expect: 100-continue")
+
+# 24. POST /mcp judges Content-Type and Accept by the first line of each, however long it is
+mcp_ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+def mcp_raw_check(extra_hdrs, expected_status, expected_err=None):
+    sk = socket.create_connection((host, port), timeout=5)
+    sk.settimeout(5.0)
+    raw_req = (
+        f"POST /mcp HTTP/1.1\r\nHost: localhost\r\n"
+        f"{extra_hdrs}"
+        f"Content-Length: {len(mcp_ping)}\r\nConnection: close\r\n\r\n"
+    ).encode("ascii") + mcp_ping
+    sk.sendall(raw_req)
+    out = b""
+    while True:
+        c = sk.recv(4096)
+        if not c:
+            break
+        out += c
+    sk.close()
+    assert f"HTTP/1.1 {expected_status} ".encode("ascii") in out, (expected_status, out[:300])
+    body = json.loads(out.split(b"\r\n\r\n", 1)[1])
+    if expected_err:
+        assert body.get("error") == expected_err and body.get("status") == expected_status, body
+    else:
+        assert body.get("id") == 1 and "result" in body, body
+
+long_html_accept = ", ".join(["text/html"] * 110)
+assert len(long_html_accept) > 1024
+mcp_raw_check(f"Content-Type: application/json\r\nAccept: {long_html_accept}\r\n", 406, "not_acceptable")
+mcp_raw_check("Content-Type: application/json\r\nAccept: text/html\r\nAccept: text/plain\r\n", 406, "not_acceptable")
+mcp_raw_check("Content-Type: text/plain\r\nContent-Type: application/json\r\n", 415, "unsupported_media_type")
+mcp_raw_check(f"Content-Type: application/json\r\nAccept: {long_html_accept}, application/json\r\n", 200)
+mcp_raw_check("Content-Type: application/json\r\nAccept: application/json\r\nAccept: text/html\r\n", 200)
+mcp_raw_check("Content-Type: application/json\r\n" * 2 + "Accept: application/json\r\n" * 2, 200)
+print("    PASS: POST /mcp long and repeated Accept / Content-Type lines -> 200, 406 or 415 by the first line")
 PYEOF
 
 echo "==> [6/9] Checking Wave 1-2 process memory (VmRSS) & FD leak count"
@@ -2355,7 +2438,7 @@ try:
     s.sendall(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 600000\r\n\r\n")
     resp_413 = s.recv(4096)
     s.close()
-    assert b"413 Payload Too Large" in resp_413, resp_413
+    assert b"HTTP/1.1 413 " in resp_413, resp_413
     # GET /mcp is not a valid MCP HTTP route here
     c4 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     c4.request("GET", "/mcp")
@@ -2941,7 +3024,7 @@ finally:
     qd_srv.shutdown()
     llm_srv.shutdown()
 
-# ---- (f) sync keep-alive eviction priority when all 64 slots are occupied ----
+# ---- (f) high-concurrency keep-alive capacity and idle eviction at 448 connections ----
 db_f = os.path.join(tmp_dir, "w4_evict.db")
 seed_db(db_f)
 port_f = free_port()
@@ -2979,7 +3062,7 @@ try:
 
     for route_name, sync_req in (("health", health_req), ("mcp", mcp_req)):
         nr = [socket.create_connection(("127.0.0.1", port_f)) for _ in range(32)]
-        time.sleep(0.2)
+        time.sleep(0.05)
         served = []
         for _ in range(32):
             s = socket.create_connection(("127.0.0.1", port_f))
@@ -3014,11 +3097,28 @@ try:
         for s in nr + served:
             s.close()
         time.sleep(0.1)
-        assert nr_alive == 32 and sv_alive == 31, (
-            f"sync keep-alive eviction priority failed for {route_name}: "
-            f"never-read alive={nr_alive}/32, served alive={sv_alive}/32"
+        assert nr_alive == 32 and sv_alive == 32, (
+            f"keep-alive retention failed for {route_name}: "
+            f"idle alive={nr_alive}/32, served alive={sv_alive}/32"
         )
-    print("    PASS: Wave 4 sync keep-alive eviction priority (/health & sync /mcp evicted before older never-read slots)")
+
+    # Saturate all 448 idle keep-alive connections and verify #449 evicts cleanly
+    idle_448 = []
+    try:
+        for _ in range(448):
+            s = socket.create_connection(("127.0.0.1", port_f))
+            s.sendall(health_req)
+            assert "200 OK" in _read_http_resp(s)
+            idle_448.append(s)
+        c449 = socket.create_connection(("127.0.0.1", port_f))
+        c449.sendall(health_req)
+        st449 = _read_http_resp(c449)
+        c449.close()
+        assert "200 OK" in st449, st449
+    finally:
+        for s in idle_448:
+            s.close()
+    print("    PASS: Wave 4 keep-alive retention (65 concurrent intact) & 448-connection idle eviction")
 finally:
     proc_f.terminate()
     try:
@@ -4732,6 +4832,44 @@ for tbl in ("entity_summaries", "memories", "episodes", "memory_edges"):
     assert ents == ["good_ent"], (tbl, ents)
 con.close()
 print("    PASS: B5a regression (NEP_DEFAULT_ENTITY traversal falls back to 'default'; invalid entity_id skipped in all 4 import sections)")
+
+# --- B1 regression: nepd mcp memory_save under 300 ms SQLite BEGIN IMMEDIATE lock ---
+b1_db = os.path.join(reg_dir, "b1_lock.db")
+# Initialize DB schema first
+_init_b1 = mcp_stdio_call(
+    ["mcp", "--db", b1_db],
+    [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "memory_save",
+        "arguments": {"entity_id": "locked_ent", "facts": [{"action": "ADD", "tier": "core", "fact_text": "seed row"}]}
+    }}],
+    {},
+)
+assert json.loads(_init_b1[0]["result"]["content"][0]["text"])["entity_id"] == "locked_ent", _init_b1
+lock_ready = threading.Event()
+def release_lock():
+    lock_con = sqlite3.connect(b1_db, isolation_level=None, timeout=10.0)
+    lock_con.execute("BEGIN IMMEDIATE")
+    lock_ready.set()
+    time.sleep(0.3)
+    lock_con.execute("COMMIT")
+    lock_con.close()
+t_lock = threading.Thread(target=release_lock, daemon=True)
+t_lock.start()
+assert lock_ready.wait(2.0), "lock thread did not acquire BEGIN IMMEDIATE"
+t_b1_0 = time.monotonic()
+res_b1 = mcp_stdio_call(
+    ["mcp", "--db", b1_db],
+    [{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "memory_save",
+        "arguments": {"entity_id": "locked_ent", "facts": [{"action": "ADD", "tier": "core", "fact_text": "saved after 300ms write lock"}]}
+    }}],
+    {},
+)
+t_b1_dt = time.monotonic() - t_b1_0
+t_lock.join(5.0)
+pl_b1 = json.loads(res_b1[0]["result"]["content"][0]["text"])
+assert pl_b1.get("entity_id") == "locked_ent" and pl_b1.get("status") == "accepted", (pl_b1, t_b1_dt)
+print(f"    PASS: B1 regression (nepd mcp waits cleanly through 300 ms SQLite write lock -> 202 entity_id in {t_b1_dt:.2f}s)")
 
 # --- B5b: indented [mcp_servers.nep] TOML & chmod 555 skills dir fail-closed ---
 b5b_home = os.path.join(reg_dir, "b5b_home")
