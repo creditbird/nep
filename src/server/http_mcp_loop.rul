@@ -132,6 +132,7 @@ const CFG_DEB_MAX = 48
 const CFG_TEN_MODE = 64
 const DEB_OP_TOUCH_TENANT = 8
 const TEN_CACHE_BASE = 136192
+const TEN_CACHE_TTL_S = 10
 const FNV_OFFSET = -3750763034362895579
 const FNV_PRIME = 1099511628211
 
@@ -690,7 +691,7 @@ func_region_effect func=51 slot=0 pre=owned post=owned
 func_region_effect func=52 slots=4..=9 pre=owned post=owned
 func_region_effect func=53 slots=0,4..=25,27..=30 pre=owned post=owned
 func_region_effect func=54 slots=0,4..=10,16,19,25,27,29,30 pre=owned post=owned
-func_region_effect func=55 slots=0,4..=10,16,25,27,29 pre=owned post=owned
+func_region_effect func=55 slots=0,4..=10,16,25,27,29,30 pre=owned post=owned
 func_region_effect func=56 slots=0,4..=10,16,25,27,29,30 pre=owned post=owned
 func_region_effect func=57 slots=0..=47 pre=owned post=owned
 func_region_effect func=58 slots=0,4,6 pre=owned post=owned
@@ -3293,6 +3294,7 @@ If $f47_do_deb
   %erc = Call debounce::try_enqueue($f47_dpkt_len)
   $f47_dok = CmpEq %erc 0
   If $f47_dok
+    Call 124(%tid_len)
     Call 64(%slot, TAIL_STATE, STATE_WAIT_DEB_INGEST)
     Call 64(%slot, TAIL_KA, %ka)
     Call 64(%slot, TAIL_REQ_ID, %req_id)
@@ -3361,9 +3363,7 @@ End
 %erc = Call writer_worker::try_enqueue(%wp)
 $f47_eok2 = CmpEq %erc 0
 If $f47_eok2
-  If $f47_do_ext
-    Call 124(%tid_len)
-  End
+  Call 124(%tid_len)
   Call 64(%slot, TAIL_STATE, STATE_WAIT_WRITER)
   Call 64(%slot, TAIL_KA, %ka)
   Call 64(%slot, TAIL_REQ_ID, %req_id)
@@ -3850,6 +3850,7 @@ Call 67(OP_FEEDBACK, %req_id, $f48_plen, %tid_len)
 %erc = Call writer_worker::try_enqueue(%wp)
 $f48_qok = CmpEq %erc 0
 If $f48_qok
+  Call 124(%tid_len)
   Call 64(%slot, TAIL_STATE, STATE_WAIT_WRITER)
   Call 64(%slot, TAIL_KA, %ka)
   Call 64(%slot, TAIL_REQ_ID, %req_id)
@@ -4070,6 +4071,7 @@ If $f49_qok
   End
   $wd_len = Add 24 %tid_len
   Call debounce::try_enqueue($wd_len)
+  Call 124(%tid_len)
   Call 64(%slot, TAIL_STATE, STATE_WAIT_WRITER)
   Call 64(%slot, TAIL_KA, %ka)
   Call 64(%slot, TAIL_REQ_ID, %req_id)
@@ -4962,6 +4964,7 @@ End
 %erc = Call debounce::try_enqueue(608)
 $f68_ok = CmpEq %erc 0
 If $f68_ok
+  Call 124(%tid_len)
   Call 64(%slot, TAIL_STATE, STATE_WAIT_DEB_FLUSH)
   Call 64(%slot, TAIL_KA, %ka)
   Call 64(%slot, TAIL_REQ_ID, %req_id)
@@ -7387,8 +7390,9 @@ $f123_sp2 = BitOr $f123_hi %slen
 End $f123_sp2
 
 # Func 124: touch_tenant(tid_len) -> 0
-# In --data-dir mode with LLM configured, notifies Worker 3 once when a tenant is opened so its
-# extract_pending table is scanned for waiting turns (#73). Uses a 64-slot hash cache in enzy.buf.
+# In --data-dir mode with LLM configured, notifies Worker 3 when a tenant is opened so its
+# extract_pending table is scanned for waiting turns (#73). Uses a 64-slot TTL hash cache
+# in enzy.buf (high 32 bits = non-zero FNV-1a hash, low 32 bits = CLOCK_MONOTONIC seconds).
 Func 124
 local %tid_len = 0
 local %tmode = 1
@@ -7399,6 +7403,9 @@ local %idx = 5
 local %coff = 6
 local %cached = 7
 local %rc = 8
+local %h32 = 9
+local %now32 = 10
+local %entry = 11
 
 %tmode = Call 59(CFG_TEN_MODE)
 $f124_mt = CmpEq %tmode 1
@@ -7418,7 +7425,7 @@ If $f124_tb
   Return 0
 End
 
-# Compute non-zero FNV-1a hash of nep.tp_buf[TP_TID_OFF..+tid_len)
+# Compute FNV-1a hash of nep.tp_buf[TP_TID_OFF..+tid_len) and fold to non-zero 32-bit tag
 %h = FNV_OFFSET
 %i = 0
 Block
@@ -7435,12 +7442,19 @@ Block
     Br 0
   End
 End
-$f124_hz = CmpEq %h 0
+$f124_hhi = ShrU %h 32
+$f124_hf = BitXor %h $f124_hhi
+%h32 = BitAnd $f124_hf 4294967295
+$f124_hz = CmpEq %h32 0
 If $f124_hz
-  %h = 1
+  %h32 = 1
 End
 
-# Direct-mapped 64-entry cache at enzy.buf[TEN_CACHE_BASE + idx*8]
+$f124_ns = SysClockGettime CLOCK_MONOTONIC
+$f124_sec = Div $f124_ns 1000000000
+%now32 = BitAnd $f124_sec 4294967295
+
+# Direct-mapped 64-entry TTL cache at enzy.buf[TEN_CACHE_BASE + idx*8]
 %idx = BitAnd %h 63
 $f124_i8 = Mul %idx 8
 %coff = Add TEN_CACHE_BASE $f124_i8
@@ -7461,7 +7475,15 @@ Block
     Br 0
   End
 End
-$f124_hit = CmpEq %cached %h
+$f124_ch = ShrU %cached 32
+$f124_cts = BitAnd %cached 4294967295
+$f124_heq = CmpEq $f124_ch %h32
+$f124_lt0 = CmpLt %now32 $f124_cts
+$f124_ge = MaskNot $f124_lt0
+$f124_age = Sub %now32 $f124_cts
+$f124_fresh = CmpLt $f124_age TEN_CACHE_TTL_S
+$f124_ok1 = MaskAnd $f124_heq $f124_ge
+$f124_hit = MaskAnd $f124_ok1 $f124_fresh
 If $f124_hit
   Return 0
 End
@@ -7499,6 +7521,8 @@ End
 %rc = Call debounce::try_enqueue(92)
 $f124_ok = CmpEq %rc 0
 If $f124_ok
+  $f124_ehi = Shl %h32 32
+  %entry = BitOr $f124_ehi %now32
   %i = 0
   Block
     Loop
@@ -7506,7 +7530,7 @@ If $f124_ok
       $f124_wd = MaskNot $f124_wl
       BrIf $f124_wd 1
       $f124_wsh = Mul %i 8
-      $f124_ws = ShrU %h $f124_wsh
+      $f124_ws = ShrU %entry $f124_wsh
       $f124_wm = BitAnd $f124_ws 255
       $f124_wb = Cast u8x1 $f124_wm
       $f124_wp = Add %coff %i

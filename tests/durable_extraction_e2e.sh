@@ -281,6 +281,78 @@ def abandon_log_case():
     finally:
         env.close()
 
+def proc_cpu_seconds(pid):
+    stat_path = f"/proc/{pid}/stat"
+    if os.path.exists(stat_path):
+        fields = open(stat_path).read().rpartition(")")[2].split()
+        ticks = int(fields[11]) + int(fields[12])
+        return ticks / os.sysconf("SC_CLK_TCK")
+    try:
+        out = subprocess.check_output(["ps", "-o", "time=", "-p", str(pid)], text=True).strip()
+        if not out:
+            return None
+        parts = out.split(":")
+        secs = 0.0
+        for p in parts:
+            secs = secs * 60.0 + float(p)
+        return secs
+    except Exception:
+        return None
+
+def claim_fail_no_spin_case():
+    env = Env()
+    try:
+        p = env.serve(SHORT)
+        db = sqlite3.connect(env.db, timeout=10)
+        db.execute("CREATE TRIGGER block_claim BEFORE UPDATE ON extract_pending BEGIN SELECT RAISE(ABORT,'busy'); END")
+        db.commit()
+        ingest(p)
+        # Wait past both live debounce (0.3s) and initial extract_pending next_at (2s)
+        # so Worker 3 has already hit the failing claim before the 2s CPU window starts.
+        time.sleep(2.3)
+        c0 = proc_cpu_seconds(p.pid)
+        t0 = time.monotonic()
+        time.sleep(1.0)
+        ht0 = time.monotonic()
+        st = req(p, "GET", "/health")[0]
+        hdt = time.monotonic() - ht0
+        assert st == 200 and hdt < 1.0, f"/health status={st} latency={hdt:.3f}s"
+        rem = max(0.0, 2.0 - (time.monotonic() - t0))
+        if rem > 0:
+            time.sleep(rem)
+        c1 = proc_cpu_seconds(p.pid)
+        if c0 is not None and c1 is not None:
+            dcpu = c1 - c0
+            assert dcpu < 0.6, f"hot spin detected on failed claim: cpu delta={dcpu:.3f}s in 2s"
+        assert len(env.calls) == 0, f"expected 0 LLM calls while claim is blocked, got {len(env.calls)}"
+        db.execute("DROP TRIGGER block_claim")
+        db.commit()
+        db.close()
+        wait_hits(p, 45)
+        assert len(env.calls) == 1, f"{len(env.calls)} LLM calls after dropping trigger"
+    finally:
+        env.close()
+
+def data_dir_evict_retouch_case():
+    env = Env()
+    try:
+        ddir = env.root + "/tenants"
+        os.makedirs(ddir, exist_ok=True)
+        p1 = env.serve(LONG, data_dir=ddir)
+        for i in range(70):
+            assert hits(p1, tenant=f"tenant-{i:02d}") == 0
+        time.sleep(2.0)
+
+        p2 = env.serve(LONG, data_dir=ddir)
+        ingest(p2, tenant="tenant-00")
+        p2.send_signal(signal.SIGKILL); p2.wait(20)
+        assert len(env.calls) == 0, "tenant-00 turn was not buffered at the kill"
+
+        wait_hits(p1, 45, tenant="tenant-00")
+        assert len(env.calls) == 1, f"{len(env.calls)} LLM calls for evicted tenant-00"
+    finally:
+        env.close()
+
 CASES = {
     "serve-sigterm": stop_case(signal.SIGTERM),
     "serve-sigkill": stop_case(signal.SIGKILL),
@@ -296,6 +368,8 @@ CASES = {
     "two-processes": two_processes_case,
     "data-dir": data_dir_case,
     "abandon-log": abandon_log_case,
+    "claim-fail-no-spin": claim_fail_no_spin_case,
+    "data-dir-evict-retouch": data_dir_evict_retouch_case,
 }
 
 failed = 0

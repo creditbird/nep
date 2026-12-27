@@ -2497,8 +2497,9 @@ output $fn_upd_emb
 
 # Func 49: exec_pending(kind, n) over ids at bt[8..], argument at bt[0..8).
 # kind 1 claim new turns, 2 claim due retries (both: argument = hold seconds,
-# all or nothing, returns 1 if claimed), 3 done, 4 failed (returns how many
-# were abandoned). The writer passes the current time at bt[BT_DONE_N_OFF].
+# all or nothing, returns 1 if claimed), 3 done (0 on ok, -1 on SQLite error),
+# 4 failed (returns how many were abandoned, or -1 on SQLite error).
+# The writer passes the current time at bt[BT_DONE_N_OFF].
 Func nep_bitemp::exec_pending
 local %kind = 0
 local %n = 1
@@ -2562,25 +2563,38 @@ Block
       If $f49_isdone
         Call sqlitx::reset(STMT_PEND_DEL)
         Call sqlitx::bind_int64(STMT_PEND_DEL, 1, %id)
-        Call sqlitx::step(STMT_PEND_DEL)
+        $f49_xrc = Call sqlitx::step(STMT_PEND_DEL)
         Call sqlitx::reset(STMT_PEND_DEL)
+        $f49_xd = CmpEq $f49_xrc SQLITE_DONE
+        $f49_xbad = MaskNot $f49_xd
+        If $f49_xbad
+          Return -1
+        End
       Else
         Call sqlitx::reset(STMT_PEND_DROP)
         Call sqlitx::bind_int64(STMT_PEND_DROP, 1, %id)
         $f49_drc = Call sqlitx::step(STMT_PEND_DROP)
         Call sqlitx::reset(STMT_PEND_DROP)
-        $f49_dch = Call sqlitx::changes()
         $f49_dd = CmpEq $f49_drc SQLITE_DONE
+        $f49_dbad = MaskNot $f49_dd
+        If $f49_dbad
+          Return -1
+        End
+        $f49_dch = Call sqlitx::changes()
         $f49_d1 = CmpEq $f49_dch 1
-        $f49_dropped = MaskAnd $f49_dd $f49_d1
-        If $f49_dropped
+        If $f49_d1
           %res = Add %res 1
         Else
           Call sqlitx::reset(STMT_PEND_FAIL)
           Call sqlitx::bind_int64(STMT_PEND_FAIL, 1, %id)
           Call sqlitx::bind_int64(STMT_PEND_FAIL, 2, %now)
-          Call sqlitx::step(STMT_PEND_FAIL)
+          $f49_frc = Call sqlitx::step(STMT_PEND_FAIL)
           Call sqlitx::reset(STMT_PEND_FAIL)
+          $f49_fd = CmpEq $f49_frc SQLITE_DONE
+          $f49_fbad = MaskNot $f49_fd
+          If $f49_fbad
+            Return -1
+          End
         End
       End
     End

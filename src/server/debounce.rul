@@ -108,6 +108,7 @@ const OFF_PEND_LOG = 200128
 const OFF_PEND_TID = 200512
 const OFF_PEND_IDS = 201024
 const OFF_PEND_TENANTS = 204800
+const OFF_PEND_EVICT_CUR = 209920
 const PEND_TEN_CAP = 64
 const PEND_TEN_STRIDE = 80
 const DEB_OP_QD_DEACT = 7
@@ -1711,7 +1712,7 @@ RegionNew u8x1 28 WRITER_PKT_CAP
 Call sqlitx::init()
 Call nep_ext::init()
 
-# Zero Worker 3 pending-tenant table in ext.buf[OFF_PEND_TENANTS..+5120)
+# Zero Worker 3 pending-tenant table in ext.buf[OFF_PEND_TENANTS..+5120) and eviction cursor
 $f35n_z0 = Cast u8x1 0
 %i = 0
 Block
@@ -1725,38 +1726,11 @@ Block
     Br 0
   End
 End
+Call 58(OFF_PEND_EVICT_CUR, 0)
 
-# Setup eventfd + epoll for non-blocking wakeup on CHAN_EXT_REQ when LLM is enabled
+# eventfd + epoll are allocated lazily in DEB_OP_INIT only when an LLM is configured
 %epfd = -1
 %ext_evfd = -1
-$f35n_ez = ConstI64 0
-$f35n_ef = ConstI64 EFD_FLAGS
-%ext_evfd = SysEventfd $f35n_ez $f35n_ef
-$f35n_eok = CmpLt %ext_evfd 0
-$f35n_evg = MaskNot $f35n_eok
-If $f35n_evg
-  %rc = ChanBindEventfd CHAN_EXT_REQ %ext_evfd
-  $f35n_bok = CmpEq %rc 0
-  If $f35n_bok
-    %epfd = SysEpollCreate 0
-    $f35n_epok = CmpLt %epfd 0
-    $f35n_epg = MaskNot $f35n_epok
-    If $f35n_epg
-      $f35n_evin = ConstI64 EPOLLIN
-      $f35n_tok1 = ConstI64 1
-      $f35n_ep1 = LocalGet 27
-      $f35n_opadd = ConstI64 EPOLL_CTL_ADD
-      $f35n_rf1 = LocalGet 28
-      CallArg $f35n_evin $f35n_tok1
-      %rc = SysEpollCtl $f35n_ep1 $f35n_opadd $f35n_rf1
-      $f35n_cbad = CmpLt %rc 0
-      If $f35n_cbad
-        SysClose %epfd
-        %epfd = -1
-      End
-    End
-  End
-End
 %llm_on = 0
 
 Block
@@ -1892,9 +1866,44 @@ Block
           %llm_on = Call 29(CFG_LLM_PROV)
           RegionStore i64x1 1 5 %llm_on
           RegionStore i64x1 1 6 0
+          # Allocate eventfd + epoll only when an LLM is configured (non-LLM / embed-only stays on blocking ChanRecv)
+          $f35n_l0 = CmpGt %llm_on 0
+          $f35n_epn = CmpLt %epfd 0
+          $f35n_evn = CmpLt %ext_evfd 0
+          $f35n_mke0 = MaskAnd $f35n_l0 $f35n_epn
+          $f35n_mke = MaskAnd $f35n_mke0 $f35n_evn
+          If $f35n_mke
+            $f35n_ez = ConstI64 0
+            $f35n_ef = ConstI64 EFD_FLAGS
+            %ext_evfd = SysEventfd $f35n_ez $f35n_ef
+            $f35n_eok = CmpLt %ext_evfd 0
+            $f35n_evg = MaskNot $f35n_eok
+            If $f35n_evg
+              %rc = ChanBindEventfd CHAN_EXT_REQ %ext_evfd
+              $f35n_bok = CmpEq %rc 0
+              If $f35n_bok
+                %epfd = SysEpollCreate 0
+                $f35n_epok = CmpLt %epfd 0
+                $f35n_epg = MaskNot $f35n_epok
+                If $f35n_epg
+                  $f35n_evin = ConstI64 EPOLLIN
+                  $f35n_tok1 = ConstI64 1
+                  $f35n_ep1 = LocalGet 27
+                  $f35n_opadd = ConstI64 EPOLL_CTL_ADD
+                  $f35n_rf1 = LocalGet 28
+                  CallArg $f35n_evin $f35n_tok1
+                  %rc = SysEpollCtl $f35n_ep1 $f35n_opadd $f35n_rf1
+                  $f35n_cbad = CmpLt %rc 0
+                  If $f35n_cbad
+                    SysClose %epfd
+                    %epfd = -1
+                  End
+                End
+              End
+            End
+          End
           # In single-db mode with LLM enabled, register the single DB for pending scans at startup
           $f35n_s0 = CmpEq %tmode 0
-          $f35n_l0 = CmpGt %llm_on 0
           $f35n_reg0 = MaskAnd $f35n_s0 $f35n_l0
           If $f35n_reg0
             Call 61(0, 0)
@@ -3001,19 +3010,25 @@ local %idle_s = 5
 local %i = 6
 local %eq = 7
 local %cur_at = 8
+local %cur = 9
+local %k = 10
 
 $f61_tbad = CmpGt %tid_len MAX_TID_LEN
 If $f61_tbad
   Return 0
 End
+$f61_cur0 = Call 29(OFF_PEND_EVICT_CUR)
+%cur = BitAnd $f61_cur0 63
 %free_s = -1
 %idle_s = -1
-%s = 0
+%k = 0
 Block
   Loop
-    $f61_lt = CmpLt %s PEND_TEN_CAP
+    $f61_lt = CmpLt %k PEND_TEN_CAP
     $f61_dn = MaskNot $f61_lt
     BrIf $f61_dn 1
+    $f61_s0 = Add %cur %k
+    %s = BitAnd $f61_s0 63
     $f61_sm = Mul %s PEND_TEN_STRIDE
     %base = Add OFF_PEND_TENANTS $f61_sm
     $f61_u8p = Add %base 8
@@ -3070,25 +3085,30 @@ Block
           $f61_sooner = CmpLt %check_at %cur_at
           If $f61_sooner
             Call 58(%base, %check_at)
+            $f61_hp1 = Cast u8x1 1
+            RegionStore u8x1 4 $f61_hp9 $f61_hp1
           End
           Return 0
         End
       End
     End
-    %s = Add %s 1
+    %k = Add %k 1
     Br 0
   End
 End
 
-# Insert into free slot, else idle (no pending) slot, else slot 0
+# Insert into free slot, else round-robin idle slot, else active slot at round-robin cursor
 %s = %free_s
 $f61_nof = CmpLt %s 0
 If $f61_nof
   %s = %idle_s
   $f61_noi = CmpLt %s 0
   If $f61_noi
-    %s = 0
+    %s = %cur
   End
+  $f61_nc0 = Add %s 1
+  $f61_nc = BitAnd $f61_nc0 63
+  Call 58(OFF_PEND_EVICT_CUR, $f61_nc)
 End
 $f61_sm2 = Mul %s PEND_TEN_STRIDE
 %base = Add OFF_PEND_TENANTS $f61_sm2
@@ -3123,8 +3143,9 @@ Block
 End
 End 0
 
-# Func 62: w3_extract_batch(tid_len, batch_len, id_cnt, claim_kind) -> 0
+# Func 62: w3_extract_batch(tid_len, batch_len, id_cnt, claim_kind) -> 200 | 409 | 500
 # Unified extraction flow for both live batches (claim_kind=1) and recovered pending turns (claim_kind=2).
+# Returns 200 when claimed and processed (or id_cnt == 0), 409 on claim refusal, 500 on reader/writer error.
 # Expects tid in ext.buf[OFF_PEND_TID..], batch in ext.buf[EXT_BATCH_OFF..], ids in ext.buf[OFF_PEND_IDS..].
 Func 62
 local %tid_len = 0
@@ -3170,7 +3191,7 @@ End
 $f62_sbad = CmpEq %rc 0
 $f62_sfail = MaskNot $f62_sbad
 If $f62_sfail
-  Return 0
+  Return 500
 End
 
 # Compute FNV-1a tid_hash matching Func 34(tid_len, 0, 0)
@@ -3217,7 +3238,11 @@ If $f62_hids
   $f62_cok = CmpEq $f62_cst 200
   $f62_cno = MaskNot $f62_cok
   If $f62_cno
-    Return 0
+    $f62_c409 = CmpEq $f62_cst 409
+    If $f62_c409
+      Return 409
+    End
+    Return 500
   End
 End
 
@@ -3380,8 +3405,25 @@ If $f62_has_pl
     $f62_fst1 = ShrU $f62_fack1 32
     $f62_ab1 = CmpEq $f62_fst1 201
     If $f62_ab1
-      $f62_ep1 = Call 29(OFF_PEND_IDS)
-      Call 60(%tid_len, $f62_ep1)
+      %n_ids = BitAnd $f62_fack1 4294967295
+      $f62_ab1c = CmpGt %n_ids %id_cnt
+      If $f62_ab1c
+        %n_ids = %id_cnt
+      End
+      %i = 0
+      Block
+        Loop
+          $f62_ab1l = CmpLt %i %n_ids
+          $f62_ab1d = MaskNot $f62_ab1l
+          BrIf $f62_ab1d 1
+          $f62_ab1o8 = Mul %i 8
+          $f62_ab1off = Add OFF_PEND_IDS $f62_ab1o8
+          $f62_ep1 = Call 29($f62_ab1off)
+          Call 60(%tid_len, $f62_ep1)
+          %i = Add %i 1
+          Br 0
+        End
+      End
     End
     $f62_ns1 = SysClockGettime CLOCK_REALTIME
     %now_sec = Div $f62_ns1 1000000000
@@ -3402,8 +3444,25 @@ Else
       $f62_fst2 = ShrU $f62_fack2 32
       $f62_ab2 = CmpEq $f62_fst2 201
       If $f62_ab2
-        $f62_ep2 = Call 29(OFF_PEND_IDS)
-        Call 60(%tid_len, $f62_ep2)
+        %n_ids = BitAnd $f62_fack2 4294967295
+        $f62_ab2c = CmpGt %n_ids %id_cnt
+        If $f62_ab2c
+          %n_ids = %id_cnt
+        End
+        %i = 0
+        Block
+          Loop
+            $f62_ab2l = CmpLt %i %n_ids
+            $f62_ab2d = MaskNot $f62_ab2l
+            BrIf $f62_ab2d 1
+            $f62_ab2o8 = Mul %i 8
+            $f62_ab2off = Add OFF_PEND_IDS $f62_ab2o8
+            $f62_ep2 = Call 29($f62_ab2off)
+            Call 60(%tid_len, $f62_ep2)
+            %i = Add %i 1
+            Br 0
+          End
+        End
       End
       $f62_ns2 = SysClockGettime CLOCK_REALTIME
       %now_sec = Div $f62_ns2 1000000000
@@ -3412,7 +3471,7 @@ Else
     End
   End
 End
-End 0
+End 200
 
 # Func 63: w3_scan_one_pending() -> 1 if processed one due/orphan row, 0 if nothing due
 Func 63
@@ -3512,9 +3571,22 @@ Block
                   RegionStore u8x1 4 $f63_p9 $f63_o9b
                   %ep = Call 29(OFF_PEND_EP)
                   Call 58(OFF_PEND_IDS, %ep)
-                  Call 59(3, 0, %tid_len, 1)
-                  Call 58(%base, 0)
-                  Return 1
+                  $f63_dack = Call 59(3, 0, %tid_len, 1)
+                  $f63_dst = ShrU $f63_dack 32
+                  $f63_dok = CmpEq $f63_dst 200
+                  If $f63_dok
+                    Call 58(%base, 0)
+                    Return 1
+                  End
+                  $f63_d409 = CmpEq $f63_dst 409
+                  If $f63_d409
+                    $f63_dn1 = Add %now 1
+                    Call 58(%base, $f63_dn1)
+                  Else
+                    $f63_dn5 = Add %now 5
+                    Call 58(%base, $f63_dn5)
+                  End
+                  Return 0
                 Else
                   $f63_is2 = CmpEq %st 2
                   If $f63_is2
@@ -3523,9 +3595,21 @@ Block
                     %ep = Call 29(OFF_PEND_EP)
                     %blen = Call 29(OFF_PEND_BLEN)
                     Call 58(OFF_PEND_IDS, %ep)
-                    Call 62(%tid_len, %blen, 1, 2)
-                    Call 58(%base, 0)
-                    Return 1
+                    $f63_est = Call 62(%tid_len, %blen, 1, 2)
+                    $f63_eok = CmpEq $f63_est 200
+                    If $f63_eok
+                      Call 58(%base, 0)
+                      Return 1
+                    End
+                    $f63_e409 = CmpEq $f63_est 409
+                    If $f63_e409
+                      $f63_en1 = Add %now 1
+                      Call 58(%base, $f63_en1)
+                    Else
+                      $f63_en5 = Add %now 5
+                      Call 58(%base, $f63_en5)
+                    End
+                    Return 0
                   Else
                     $f63_n5b = Add %now 5
                     Call 58(%base, $f63_n5b)

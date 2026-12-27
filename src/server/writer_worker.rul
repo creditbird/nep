@@ -1068,22 +1068,28 @@ Block
                         $f22_now = Div $f22_ns 1000000000
                         Call 41(BT_DONE_N_OFF, $f22_now)
                         $f22_res = Call nep_bitemp::exec_pending($f22_k, $f22_ni0)
-                        # 200 ok, 409 claim refused, 201 some turns were abandoned (count in low 32 bits)
-                        %status = 200
-                        $f22_isf = CmpEq $f22_k 4
-                        If $f22_isf
-                          $f22_ab = CmpGt $f22_res 0
-                          If $f22_ab
-                            %status = 201
-                            %err_code = BitAnd $f22_res 4294967295
-                          End
+                        Call 41(BT_DONE_N_OFF, 0)
+                        # 200 ok, 409 claim refused, 201 some turns were abandoned (count in low 32 bits), 500 error
+                        $f22_p9err = CmpLt $f22_res 0
+                        If $f22_p9err
+                          %status = 500
                         Else
-                          $f22_isd = CmpEq $f22_k 3
-                          $f22_notd = MaskNot $f22_isd
-                          $f22_ref = CmpEq $f22_res 0
-                          $f22_refused = MaskAnd $f22_notd $f22_ref
-                          If $f22_refused
-                            %status = 409
+                          %status = 200
+                          $f22_isf = CmpEq $f22_k 4
+                          If $f22_isf
+                            $f22_ab = CmpGt $f22_res 0
+                            If $f22_ab
+                              %status = 201
+                              %err_code = BitAnd $f22_res 4294967295
+                            End
+                          Else
+                            $f22_isd = CmpEq $f22_k 3
+                            $f22_notd = MaskNot $f22_isd
+                            $f22_ref = CmpEq $f22_res 0
+                            $f22_refused = MaskAnd $f22_notd $f22_ref
+                            If $f22_refused
+                              %status = 409
+                            End
                           End
                         End
                       End
