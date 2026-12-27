@@ -86,8 +86,6 @@ const GLOB_LIT_XTENANT = 136
 const GLOB_LIT_HEALTH_BODY = 144
 const GLOB_LIT_ERR_OVF = 152
 const GLOB_DRAINED = 160
-const GLOB_LIT_ERR_406 = 168
-const GLOB_LIT_ERR_415 = 176
 
 const MCP_ID_OFF = 788480
 const DEF_ENT_OFF = 788608
@@ -438,13 +436,7 @@ data seg 0 {
   S_H_XTENANT = "x-tenant-id"
   S_HEALTH_JSON = "{\"status\":\"ok\",\"engine\":\"nep\",\"version\":\"0.2.4\"}"
   S_ERR_OVF = "{\"error\":\"response_too_large\",\"status\":500}"
-  S_ERR_406 = "{\"error\":\"not_acceptable\",\"status\":406}"
-  S_ERR_415 = "{\"error\":\"unsupported_media_type\",\"status\":415}"
   S_MCP_MIN_HEAD = "POST /mcp HTTP/1.1\r\nContent-Type: application/json\r\n\r\n"
-  S_MCP_POST_LINE = "POST /mcp HTTP/1.1\r\n"
-  S_MCP_CT_PRE = "Content-Type: "
-  S_MCP_ACC_PRE = "Accept: "
-  S_CRLF = "\r\n"
 }
 
 # Region declarations (Enzy 0..3 + imported 4..46 + owned 47)
@@ -781,10 +773,6 @@ Call 121(GLOB_LIT_XTENANT, %sp)
 Call 121(GLOB_LIT_HEALTH_BODY, %sp)
 %sp = Call 123(480, S_ERR_OVF.off, S_ERR_OVF.len)
 Call 121(GLOB_LIT_ERR_OVF, %sp)
-%sp = Call 123(544, S_ERR_406.off, S_ERR_406.len)
-Call 121(GLOB_LIT_ERR_406, %sp)
-%sp = Call 123(608, S_ERR_415.off, S_ERR_415.len)
-Call 121(GLOB_LIT_ERR_415, %sp)
 End 0
 
 # Func 3: send_tx_to_enzy(ctx, slot) -> 0
@@ -5157,8 +5145,8 @@ local %bspan = 10
 local %boff = 11
 local %blen = 12
 local %hpos = 13
-local %cspan = 14
-local %aspan = 15
+local %hsrc = 14
+local %hline = 15
 local %idl = 16
 local %queued = 17
 local %ticket = 18
@@ -5330,187 +5318,37 @@ Else
               Call 3(%ctx, %slot)
               Return 0
             End
-            # Synthesize minimal HTTP head (Content-Type + Accept) + decoded body into srv.rx for mcp_proto::prepare
+            # mcp_proto::prepare reads the request from srv.rx: the header lines as received, then the decoded body.
+            # The copy starts at the path, inside the request line, which prepare skips, and ends after the blank line.
             $f70_bp = Add %ctx 3
             %bspan = RegionLoad i64x1 1 $f70_bp
             %boff = ShrU %bspan 32
             %blen = BitAnd %bspan 4294967295
             Call 64(%slot, TAIL_BODY_OFF, %boff)
             Call 64(%slot, TAIL_BODY_LEN, %blen)
+            $f70_hp = Add %ctx 1
+            %pspan = RegionLoad i64x1 1 $f70_hp
+            %hsrc = ShrU %pspan 32
+            %hline = 0
             %hpos = 0
-            %i = 0
             Block
               Loop
-                $f70_mlt0 = CmpLt %i S_MCP_POST_LINE.len
-                $f70_mdn0 = MaskNot $f70_mlt0
-                BrIf $f70_mdn0 1
-                $f70_msp0 = Add S_MCP_POST_LINE.off %i
-                $f70_mb0 = ConstDataLoad u8x1 0 $f70_msp0
-                RegionStore u8x1 4 %hpos $f70_mb0
+                $f70_hlt = CmpLt %hpos 16384
+                $f70_hdn = MaskNot $f70_hlt
+                BrIf $f70_hdn 1
+                $f70_hsp = Add %hsrc %hpos
+                $f70_hrb = RegionLoad u8x1 0 $f70_hsp
+                RegionStore u8x1 4 %hpos $f70_hrb
                 %hpos = Add %hpos 1
-                %i = Add %i 1
-                Br 0
-              End
-            End
-            %cspan = Call enzy_wire::known(%ctx, 2)
-            $f70_cdup = CmpEq %cspan -2
-            If $f70_cdup
-              $f70_k415 = Add %ctx 4
-              RegionStore i64x1 1 $f70_k415 0
-              Call enzy_wire::begin(%ctx, 415, 1)
-              $f70_e415 = Call 122(GLOB_LIT_ERR_415)
-              Call enzy_wire::w_raw(%ctx, $f70_e415)
-              Call enzy_reactor::queue_response(%ctx)
-              Call 51(%slot)
-              Return 0
-            End
-            $f70_hasc = CmpLt %cspan 0
-            $f70_okc = MaskNot $f70_hasc
-            If $f70_okc
-              $f70_coff = ShrU %cspan 32
-              $f70_clen = BitAnd %cspan 4294967295
-              $f70_cn0 = Add %hpos S_MCP_CT_PRE.len
-              $f70_cn1 = Add $f70_cn0 $f70_clen
-              $f70_cn2 = Add $f70_cn1 4
-              $f70_cov = CmpGt $f70_cn2 16384
-              If $f70_cov
-                $f70_k415b = Add %ctx 4
-                RegionStore i64x1 1 $f70_k415b 0
-                Call enzy_wire::begin(%ctx, 415, 1)
-                $f70_e415b = Call 122(GLOB_LIT_ERR_415)
-                Call enzy_wire::w_raw(%ctx, $f70_e415b)
-                Call enzy_reactor::queue_response(%ctx)
-                Call 51(%slot)
-                Return 0
-              End
-              %i = 0
-              Block
-                Loop
-                  $f70_mlt1 = CmpLt %i S_MCP_CT_PRE.len
-                  $f70_mdn1 = MaskNot $f70_mlt1
-                  BrIf $f70_mdn1 1
-                  $f70_msp1 = Add S_MCP_CT_PRE.off %i
-                  $f70_mb1 = ConstDataLoad u8x1 0 $f70_msp1
-                  RegionStore u8x1 4 %hpos $f70_mb1
-                  %hpos = Add %hpos 1
-                  %i = Add %i 1
-                  Br 0
+                $f70_hc = Cast $f70_hrb
+                $f70_hlf = CmpEq $f70_hc 10
+                $f70_hll = Sub %hpos %hline
+                $f70_hl2 = CmpEq $f70_hll 2
+                $f70_hbl = MaskAnd $f70_hlf $f70_hl2
+                BrIf $f70_hbl 1
+                If $f70_hlf
+                  %hline = Add %hpos 0
                 End
-              End
-              %i = 0
-              Block
-                Loop
-                  $f70_mlt2 = CmpLt %i $f70_clen
-                  $f70_mdn2 = MaskNot $f70_mlt2
-                  BrIf $f70_mdn2 1
-                  $f70_msp2 = Add $f70_coff %i
-                  $f70_mb2 = RegionLoad u8x1 0 $f70_msp2
-                  RegionStore u8x1 4 %hpos $f70_mb2
-                  %hpos = Add %hpos 1
-                  %i = Add %i 1
-                  Br 0
-                End
-              End
-              %i = 0
-              Block
-                Loop
-                  $f70_mlt3 = CmpLt %i S_CRLF.len
-                  $f70_mdn3 = MaskNot $f70_mlt3
-                  BrIf $f70_mdn3 1
-                  $f70_msp3 = Add S_CRLF.off %i
-                  $f70_mb3 = ConstDataLoad u8x1 0 $f70_msp3
-                  RegionStore u8x1 4 %hpos $f70_mb3
-                  %hpos = Add %hpos 1
-                  %i = Add %i 1
-                  Br 0
-                End
-              End
-            End
-            %aspan = Call enzy_wire::known(%ctx, 8)
-            $f70_adup = CmpEq %aspan -2
-            If $f70_adup
-              $f70_k406 = Add %ctx 4
-              RegionStore i64x1 1 $f70_k406 0
-              Call enzy_wire::begin(%ctx, 406, 1)
-              $f70_e406 = Call 122(GLOB_LIT_ERR_406)
-              Call enzy_wire::w_raw(%ctx, $f70_e406)
-              Call enzy_reactor::queue_response(%ctx)
-              Call 51(%slot)
-              Return 0
-            End
-            $f70_hasa = CmpLt %aspan 0
-            $f70_oka = MaskNot $f70_hasa
-            If $f70_oka
-              $f70_aoff = ShrU %aspan 32
-              $f70_alen = BitAnd %aspan 4294967295
-              $f70_an0 = Add %hpos S_MCP_ACC_PRE.len
-              $f70_an1 = Add $f70_an0 $f70_alen
-              $f70_an2 = Add $f70_an1 4
-              $f70_aov = CmpGt $f70_an2 16384
-              If $f70_aov
-                $f70_k406b = Add %ctx 4
-                RegionStore i64x1 1 $f70_k406b 0
-                Call enzy_wire::begin(%ctx, 406, 1)
-                $f70_e406b = Call 122(GLOB_LIT_ERR_406)
-                Call enzy_wire::w_raw(%ctx, $f70_e406b)
-                Call enzy_reactor::queue_response(%ctx)
-                Call 51(%slot)
-                Return 0
-              End
-              %i = 0
-              Block
-                Loop
-                  $f70_mlt4 = CmpLt %i S_MCP_ACC_PRE.len
-                  $f70_mdn4 = MaskNot $f70_mlt4
-                  BrIf $f70_mdn4 1
-                  $f70_msp4 = Add S_MCP_ACC_PRE.off %i
-                  $f70_mb4 = ConstDataLoad u8x1 0 $f70_msp4
-                  RegionStore u8x1 4 %hpos $f70_mb4
-                  %hpos = Add %hpos 1
-                  %i = Add %i 1
-                  Br 0
-                End
-              End
-              %i = 0
-              Block
-                Loop
-                  $f70_mlt5 = CmpLt %i $f70_alen
-                  $f70_mdn5 = MaskNot $f70_mlt5
-                  BrIf $f70_mdn5 1
-                  $f70_msp5 = Add $f70_aoff %i
-                  $f70_mb5 = RegionLoad u8x1 0 $f70_msp5
-                  RegionStore u8x1 4 %hpos $f70_mb5
-                  %hpos = Add %hpos 1
-                  %i = Add %i 1
-                  Br 0
-                End
-              End
-              %i = 0
-              Block
-                Loop
-                  $f70_mlt6 = CmpLt %i S_CRLF.len
-                  $f70_mdn6 = MaskNot $f70_mlt6
-                  BrIf $f70_mdn6 1
-                  $f70_msp6 = Add S_CRLF.off %i
-                  $f70_mb6 = ConstDataLoad u8x1 0 $f70_msp6
-                  RegionStore u8x1 4 %hpos $f70_mb6
-                  %hpos = Add %hpos 1
-                  %i = Add %i 1
-                  Br 0
-                End
-              End
-            End
-            %i = 0
-            Block
-              Loop
-                $f70_mlt7 = CmpLt %i S_CRLF.len
-                $f70_mdn7 = MaskNot $f70_mlt7
-                BrIf $f70_mdn7 1
-                $f70_msp7 = Add S_CRLF.off %i
-                $f70_mb7 = ConstDataLoad u8x1 0 $f70_msp7
-                RegionStore u8x1 4 %hpos $f70_mb7
-                %hpos = Add %hpos 1
-                %i = Add %i 1
                 Br 0
               End
             End

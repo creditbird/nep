@@ -1252,9 +1252,9 @@ exp_sk.close()
 assert b"HTTP/1.1 200 OK" in exp_raw and len(json.loads(exp_raw.split(b"\r\n\r\n", 1)[1])["hits"]) >= 1, exp_raw[:300]
 print("    PASS: HTTP/1.1 Transfer-Encoding: chunked & Expect: 100-continue")
 
-# 24. POST /mcp fail-closed 406 on Accept > 1024 B and duplicate Accept (plus duplicate Content-Type -> 415)
+# 24. POST /mcp judges Content-Type and Accept by the first line of each, however long it is
 mcp_ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
-def mcp_raw_check(extra_hdrs, expected_status, expected_err):
+def mcp_raw_check(extra_hdrs, expected_status, expected_err=None):
     sk = socket.create_connection((host, port), timeout=5)
     sk.settimeout(5.0)
     raw_req = (
@@ -1272,14 +1272,20 @@ def mcp_raw_check(extra_hdrs, expected_status, expected_err):
     sk.close()
     assert f"HTTP/1.1 {expected_status} ".encode("ascii") in out, (expected_status, out[:300])
     body = json.loads(out.split(b"\r\n\r\n", 1)[1])
-    assert body.get("error") == expected_err and body.get("status") == expected_status, body
+    if expected_err:
+        assert body.get("error") == expected_err and body.get("status") == expected_status, body
+    else:
+        assert body.get("id") == 1 and "result" in body, body
 
 long_html_accept = ", ".join(["text/html"] * 110)
 assert len(long_html_accept) > 1024
 mcp_raw_check(f"Content-Type: application/json\r\nAccept: {long_html_accept}\r\n", 406, "not_acceptable")
 mcp_raw_check("Content-Type: application/json\r\nAccept: text/html\r\nAccept: text/plain\r\n", 406, "not_acceptable")
-mcp_raw_check("Content-Type: application/json\r\nContent-Type: text/plain\r\nAccept: application/json\r\n", 415, "unsupported_media_type")
-print("    PASS: POST /mcp Accept >1024 B & duplicate Accept -> 406; duplicate Content-Type -> 415")
+mcp_raw_check("Content-Type: text/plain\r\nContent-Type: application/json\r\n", 415, "unsupported_media_type")
+mcp_raw_check(f"Content-Type: application/json\r\nAccept: {long_html_accept}, application/json\r\n", 200)
+mcp_raw_check("Content-Type: application/json\r\nAccept: application/json\r\nAccept: text/html\r\n", 200)
+mcp_raw_check("Content-Type: application/json\r\n" * 2 + "Accept: application/json\r\n" * 2, 200)
+print("    PASS: POST /mcp long and repeated Accept / Content-Type lines -> 200, 406 or 415 by the first line")
 PYEOF
 
 echo "==> [6/9] Checking Wave 1-2 process memory (VmRSS) & FD leak count"
