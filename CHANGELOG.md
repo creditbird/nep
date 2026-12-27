@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known limitations
 - The 5-second limit is when `nepd` asks to exit. A thread waiting inside the kernel for a slow disk can delay the actual end: with writes throttled to 500 kB/s, the process was gone after 6.3 seconds, still with status 0 (#70).
-- With an LLM configured, turns still in the debounce window (30 seconds of silence or 6 messages) when `nepd` stops are never extracted into memories. Calling `POST /v1/flush` before stopping avoids it (#73).
+- With an LLM configured, a turn never becomes a memory if `nepd` stops while the turn is still in the debounce window (30 seconds of silence or 6 messages), or if the LLM call for it fails. There is no retry and nothing is logged; the text stays in the `episodes` table. Calling `POST /v1/flush` before stopping avoids the first case (#73).
 - The other limitations listed under 0.2.3 still apply, except the one about `SIGALRM` on slow storage.
 
 ## [0.2.3] - 2026-12-26
