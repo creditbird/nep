@@ -307,9 +307,10 @@ def claim_fail_no_spin_case():
         db.execute("CREATE TRIGGER block_claim BEFORE UPDATE ON extract_pending BEGIN SELECT RAISE(ABORT,'busy'); END")
         db.commit()
         ingest(p)
-        # Wait past both live debounce (0.3s) and initial extract_pending next_at (2s)
-        # so Worker 3 has already hit the failing claim before the 2s CPU window starts.
-        time.sleep(2.3)
+        # Wait past both live debounce (0.3s) and initial extract_pending next_at
+        # (ceil(300 * 6 / 1000) + 1 = 3s) so Worker 3 has already hit the failing
+        # claim (including retry claim_kind=2) before the 2s CPU window starts.
+        time.sleep(3.3)
         c0 = proc_cpu_seconds(p.pid)
         t0 = time.monotonic()
         time.sleep(1.0)

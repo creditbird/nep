@@ -2497,7 +2497,8 @@ output $fn_upd_emb
 
 # Func 49: exec_pending(kind, n) over ids at bt[8..], argument at bt[0..8).
 # kind 1 claim new turns, 2 claim due retries (both: argument = hold seconds,
-# all or nothing, returns 1 if claimed), 3 done (0 on ok, -1 on SQLite error),
+# all or nothing, returns 1 if claimed, 0 if refused, -1 on SQLite error),
+# 3 done (0 on ok, -1 on SQLite error),
 # 4 failed (returns how many were abandoned, or -1 on SQLite error).
 # The writer passes the current time at bt[BT_DONE_N_OFF].
 Func nep_bitemp::exec_pending
@@ -2521,7 +2522,7 @@ If $f49_claim
   $f49_bgok = CmpEq $f49_bg 0
   $f49_bgbad = MaskNot $f49_bgok
   If $f49_bgbad
-    Return 0
+    Return -1
   End
   %res = 1
 End
@@ -2555,8 +2556,12 @@ Block
       $f49_ok = MaskAnd $f49_done $f49_one
       $f49_nok = MaskNot $f49_ok
       If $f49_nok
-        %res = 0
-        Br 2
+        If $f49_done
+          %res = 0
+        Else
+          %res = -1
+        End
+        Br 3
       End
     Else
       $f49_isdone = CmpEq %kind 3
@@ -2609,7 +2614,7 @@ If $f49_claim
     $f49_cmok = CmpEq $f49_cm 0
     $f49_cmbad = MaskNot $f49_cmok
     If $f49_cmbad
-      %res = 0
+      %res = -1
       Call 32(SQL_ROLLBACK.off, SQL_ROLLBACK.len)
     End
   Else
