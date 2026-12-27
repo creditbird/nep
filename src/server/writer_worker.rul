@@ -247,7 +247,7 @@ proof auto rule=func_sig target=writer_worker::start_pool lo=3 hi=i64,i64,i64 wi
 proof auto rule=func_sig target=writer_worker::start lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=writer_worker::try_enqueue lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=writer_worker::try_recv_resp lo=0 hi=0 witness=i64
-proof auto rule=func_sig target=writer_worker::shutdown lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=writer_worker::shutdown lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=writer_worker::send_blocking lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=writer_worker::recv_ext_ack lo=0 hi=0 witness=i64
 
@@ -1176,12 +1176,63 @@ RegionDrop u8x1 1
 %rc = ChanTryRecv CHAN_RESP 1
 End %rc
 
-# Func 28: writer_worker::shutdown() -> 0
+# Func 28: writer_worker::shutdown(deadline_ns) -> 0 if writer stopped, 1 if deadline_ns passed
+# deadline_ns is CLOCK_MONOTONIC nanoseconds; <= 0 waits without a timeout.
 Func writer_worker::shutdown
+local %deadline = 0
+local %rc = 1
+local %now = 2
+local %rem = 3
+local %ms = 4
+local %step = 5
+
 ChanClose CHAN_REQ
-# Returns once the writer thread has finished its queue and closed its connections
-$f28_w = ChanRecv CHAN_STOPPED 0
-End 0
+$f28_has_dl = CmpGt %deadline 0
+$f28_no_dl = MaskNot $f28_has_dl
+If $f28_no_dl
+  # Returns once the writer thread has finished its queue and closed its connections
+  $f28_w = ChanRecv CHAN_STOPPED 0
+  Return 0
+End
+
+%step = 1
+Block
+  Loop
+    %rc = ChanTryRecv CHAN_STOPPED 0
+    $f28_eagain = CmpEq %rc -11
+    $f28_done = MaskNot $f28_eagain
+    If $f28_done
+      Return 0
+    End
+    %now = SysClockGettime CLOCK_MONOTONIC
+    %rem = Sub %deadline %now
+    $f28_left = CmpGt %rem 0
+    $f28_late = MaskNot $f28_left
+    If $f28_late
+      Return 1
+    End
+    %ms = Div %rem 1000000
+    $f28_lo = CmpLt %ms 1
+    If $f28_lo
+      %ms = 1
+    End
+    $f28_hi = CmpGt %ms %step
+    If $f28_hi
+      %ms = %step
+    End
+    FfiCall i64x1 a=9 b=%ms c=none d=none
+    $f28_grow = CmpLt %step 10
+    If $f28_grow
+      %step = Add %step %step
+      $f28_cap = CmpGt %step 10
+      If $f28_cap
+        %step = 10
+      End
+    End
+    Br 0
+  End
+End
+End 1
 
 # Func 29: writer_worker::send_blocking(pkt_len) -> 0 | -32 (EPIPE) | -22
 Func writer_worker::send_blocking
@@ -1451,6 +1502,7 @@ local %slot = 1
 local %h = 2
 local %epfd = 3
 local %nev = 4
+local %stop = 5
 
 RegionNew i64x1 16 CKPT_REGION_CAP
 RegionNew u8x1 17 8
@@ -1481,6 +1533,7 @@ Block
     $f34_stop = CmpEq %nev 1
     BrIf $f34_stop 1
 
+    %stop = 0
     %slot = 0
     Block
       Loop
@@ -1501,13 +1554,20 @@ Block
           $f34_h = LocalGet 2
           CallArg i64x1 proof=1 a=$f34_nlog b=$f34_nck c=none
           FfiCall i64x1 a=3 b=$f34_h c=$f34_zdb d=$f34_mode
-          # A writer waiting for a hand-over waits for one checkpoint at most
-          Call 36()
+          # A writer waiting for a hand-over or shutdown waits for one checkpoint at most
+          %nev = Call 36()
+          $f34_stop2 = CmpEq %nev 1
+          If $f34_stop2
+            %stop = 1
+            Br 3
+          End
         End
         %slot = Add %slot 1
         Br 0
       End
     End
+    $f34_brk = CmpEq %stop 1
+    BrIf $f34_brk 1
 
     $f34_one = ConstI64 1
     $f34_tmo = ConstI64 CKPT_INTERVAL_MS

@@ -53,6 +53,8 @@ const CFG_CANON_DIR = 256512
 
 const TP_DIR_OFF = 0
 const TP_SINGLE_OFF = 4096
+const CLOCK_MONOTONIC = 1
+const META_STOP_AT = 515
 
 # 1 region owned by this module
 export region srv.cli_arg 0
@@ -325,7 +327,7 @@ proof auto rule=func_sig target=2 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=3 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=4 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=5 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=6 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=6 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=7 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=8 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=9 lo=3 hi=i64,i64,i64 witness=i64
@@ -1518,6 +1520,8 @@ local %qd_url_set = 32
 local %qd_col_set = 33
 local %qd_key_set = 34
 local %qd_en = 35
+local %stop_at = 36
+local %cut = 37
 
 RegionNew u8x1 0 CLI_ARG_CAP
 Call nep_repo::init()
@@ -2950,7 +2954,7 @@ End
 %deb_evfd = Call debounce::start()
 $f32_dfail = CmpLt %deb_evfd 0
 If $f32_dfail
-  Call writer_worker::shutdown()
+  Call writer_worker::shutdown(0)
   SysClose %writer_evfd
   Call tenant_pool::close_all()
   Call 19(2, ERR_DEB.off, ERR_DEB.len)
@@ -2965,16 +2969,37 @@ If $w4_run_mcp
 Else
   %rc = Call nep_server::serve(%ipv4, %port, %writer_evfd, %deb_evfd)
 End
+%stop_at = 0
+$f32_mlen = RegionLen 4
+$f32_has_m = CmpGt $f32_mlen META_STOP_AT
+If $f32_has_m
+  %stop_at = RegionLoad i64x1 4 META_STOP_AT
+End
 Call debounce::shutdown()
-Call writer_worker::shutdown()
-SysClose %deb_evfd
-SysClose %writer_evfd
-# rc 1: the time limit cut work off and a worker may still hold a database; SQLite recovers the WAL on open
+# Close main-thread readers before stopping the writer (when still within the stop budget):
+# while the writer still holds the database, closing a reader never triggers a final checkpoint
+# on the main thread; the writer's own close then removes the WAL under the same 5 s budget.
+%cut = 0
 $f32_cut = CmpEq %rc 1
-$f32_clean = MaskNot $f32_cut
+If $f32_cut
+  %cut = 1
+End
+$f32_has_dl = CmpGt %stop_at 0
+If $f32_has_dl
+  $f32_now = SysClockGettime CLOCK_MONOTONIC
+  $f32_early = CmpLt $f32_now %stop_at
+  $f32_late = MaskNot $f32_early
+  If $f32_late
+    %cut = 1
+  End
+End
+$f32_clean = CmpEq %cut 0
 If $f32_clean
   Call tenant_pool::close_all()
 End
+_ = Call writer_worker::shutdown(%stop_at)
+SysClose %deb_evfd
+SysClose %writer_evfd
 $f32_sbad = CmpLt %rc 0
 If $f32_sbad
   Call 19(2, ERR_BIND.off, ERR_BIND.len)
