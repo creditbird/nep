@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://github.com/creditbird/nep/releases/latest"><img src="https://img.shields.io/github/v/release/creditbird/nep" alt="Release"></a>
   <a href="https://github.com/creditbird/nep/actions/workflows/ci.yml"><img src="https://github.com/creditbird/nep/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/Rul-v1.3.1%2B_Pure_.rul-0f766e.svg" alt="Pure Rul">
+  <img src="https://img.shields.io/badge/Rul-v1.3.3%2B_Pure_.rul-0f766e.svg" alt="Pure Rul">
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT_OR_Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
@@ -260,11 +260,12 @@ Xem đầy đủ phương pháp đo, phân tách 6 nhóm câu hỏi, thống kê
 
 ## Tự biên dịch từ mã nguồn
 
-**Yêu cầu**: [Rul](https://github.com/rul-lang/rul/releases) `v1.3.1+`, thư mục `stdlib/` của Rul (`RUL_STDLIB`), [`rul-ext`](https://github.com/rul-lang/rul-ext) (`RUL_EXT`), SQLite 3 (`libsqlite3`) và OpenSSL 3 (`libssl`, `libcrypto`).
+**Yêu cầu**: [Rul](https://github.com/rul-lang/rul/releases) `v1.3.3+`, thư mục `stdlib/` của Rul (`RUL_STDLIB`), [`rul-ext`](https://github.com/rul-lang/rul-ext) (`RUL_EXT`), [`enzy`](https://github.com/creditbird/enzy) `v0.1.1+` (`RUL_ENZY`), SQLite 3 (`libsqlite3`) và OpenSSL 3 (`libssl`, `libcrypto`).
 
 ```bash
 export RUL_STDLIB=/path/to/rul/stdlib
 export RUL_EXT=/path/to/rul-ext
+export RUL_ENZY=/path/to/enzy
 
 ./scripts/build.sh          # check -> test-core (Tier 0 == AOT) -> build/nepd
 ./scripts/build.sh e2e      # chạy bộ kiểm thử tích hợp HTTP, MCP, hook & hiệu năng

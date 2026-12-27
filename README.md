@@ -16,7 +16,7 @@
 <p align="center">
   <a href="https://github.com/creditbird/nep/releases/latest"><img src="https://img.shields.io/github/v/release/creditbird/nep" alt="Release"></a>
   <a href="https://github.com/creditbird/nep/actions/workflows/ci.yml"><img src="https://github.com/creditbird/nep/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/Rul-v1.3.1%2B_Pure_.rul-0f766e.svg" alt="Pure Rul">
+  <img src="https://img.shields.io/badge/Rul-v1.3.3%2B_Pure_.rul-0f766e.svg" alt="Pure Rul">
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT_OR_Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
@@ -260,7 +260,7 @@ See [`benchmarks/LONGMEMEVAL.md`](benchmarks/LONGMEMEVAL.md) for full methodolog
 
 ## Build from Source
 
-**Prerequisites**: [Rul](https://github.com/rul-lang/rul/releases) `v1.3.3+`, Rul `stdlib/` checkout (`RUL_STDLIB`), [`rul-ext`](https://github.com/rul-lang/rul-ext) checkout (`RUL_EXT`), [`enzy`](https://github.com/creditbird/enzy) checkout (`RUL_ENZY`), SQLite 3 (`libsqlite3`), and OpenSSL 3 (`libssl`, `libcrypto`).
+**Prerequisites**: [Rul](https://github.com/rul-lang/rul/releases) `v1.3.3+`, Rul `stdlib/` checkout (`RUL_STDLIB`), [`rul-ext`](https://github.com/rul-lang/rul-ext) checkout (`RUL_EXT`), [`enzy`](https://github.com/creditbird/enzy) `v0.1.1+` checkout (`RUL_ENZY`), SQLite 3 (`libsqlite3`), and OpenSSL 3 (`libssl`, `libcrypto`).
 
 ```bash
 export RUL_STDLIB=/path/to/rul/stdlib
