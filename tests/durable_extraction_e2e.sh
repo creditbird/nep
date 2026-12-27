@@ -69,9 +69,10 @@ class Env:
     def llm_args(self):
         return ["--llm-provider", "openai", "--llm-url", f"http://127.0.0.1:{self.mock_port}/v1/chat/completions", "--llm-model", "m"]
 
-    def serve(self, window=SHORT, binary=BIN, llm=True):
+    def serve(self, window=SHORT, binary=BIN, llm=True, data_dir=None):
         port = free_port()
-        args = [binary, "serve", "--db", self.db, "--listen", f"127.0.0.1:{port}"] + window + (self.llm_args() if llm else [])
+        store = ["--data-dir", data_dir] if data_dir else ["--db", self.db]
+        args = [binary, "serve"] + store + ["--listen", f"127.0.0.1:{port}"] + window + (self.llm_args() if llm else [])
         p = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=open(self.root + "/err", "a"), env=self.environ())
         p.port = port
         self.procs.append(p)
@@ -91,24 +92,29 @@ class Env:
             self.server.shutdown(); self.server.server_close()
         shutil.rmtree(self.root, ignore_errors=True)
 
-def req(p, method, path, body=None):
+def req(p, method, path, body=None, headers=None):
     c = http.client.HTTPConnection("127.0.0.1", p.port, timeout=30)
-    c.request(method, path, None if body is None else json.dumps(body), {"Content-Type": "application/json"})
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    c.request(method, path, None if body is None else json.dumps(body), hdrs)
     r = c.getresponse(); d = r.read(); c.close()
     return r.status, d
 
-def ingest(p, session="s", text="the customer wants blue paint"):
-    status = req(p, "POST", "/v1/ingest", {"entity_id": "e", "session_id": session, "raw_content": text})[0]
+def ingest(p, session="s", text="the customer wants blue paint", tenant=None):
+    hdrs = {"X-Tenant-Id": tenant} if tenant else None
+    status = req(p, "POST", "/v1/ingest", {"entity_id": "e", "session_id": session, "raw_content": text}, hdrs)[0]
     assert status == 202, f"ingest returned {status}"
 
-def hits(p):
-    d = req(p, "POST", "/v1/recall", {"entity_id": "e", "query": "blue paint", "limit": 5})[1]
+def hits(p, tenant=None):
+    hdrs = {"X-Tenant-Id": tenant} if tenant else None
+    d = req(p, "POST", "/v1/recall", {"entity_id": "e", "query": "blue paint", "limit": 5}, hdrs)[1]
     return len(json.loads(d)["hits"])
 
-def wait_hits(p, seconds):
+def wait_hits(p, seconds, tenant=None):
     end = time.time() + seconds
     while time.time() < end:
-        if hits(p):
+        if hits(p, tenant):
             return
         time.sleep(0.5)
     raise AssertionError(f"not recallable after {seconds} s")
@@ -217,6 +223,64 @@ def two_processes_case():
     finally:
         env.close()
 
+def data_dir_case():
+    env = Env()
+    try:
+        ddir = env.root + "/tenants"
+        os.makedirs(ddir, exist_ok=True)
+        # First tenant written before a restart
+        p1 = env.serve(LONG, data_dir=ddir)
+        ingest(p1, tenant="tenant-alpha")
+        p1.send_signal(signal.SIGTERM); p1.wait(20)
+        assert len(env.calls) == 0, "tenant-alpha turn was not buffered at the stop"
+
+        # Restarted server opens tenants on demand (not at startup)
+        p2 = env.serve(LONG, data_dir=ddir)
+        wait_hits(p2, 45, tenant="tenant-alpha")
+        assert len(env.calls) == 1, f"{len(env.calls)} LLM calls for tenant-alpha"
+
+        # Second tenant written by another process after p2 is already running, then opened via recall on p2
+        p3 = env.serve(LONG, data_dir=ddir)
+        ingest(p3, tenant="tenant-beta")
+        p3.send_signal(signal.SIGKILL); p3.wait(20)
+        assert len(env.calls) == 1, "tenant-beta turn was not buffered at the kill"
+        wait_hits(p2, 45, tenant="tenant-beta")
+        assert len(env.calls) == 2, f"{len(env.calls)} LLM calls after tenant-beta"
+    finally:
+        env.close()
+
+def abandon_log_case():
+    env = Env(mode="500")
+    try:
+        p = env.serve()
+        marker = "PRIVATE_CONVERSATION_SENTENCE_NEVER_LOG"
+        ingest(p, text=f"the customer wants blue paint ({marker})")
+        # Wait for first attempt to fail
+        deadline = time.time() + 10
+        while time.time() < deadline and len(env.calls) < 1:
+            time.sleep(0.1)
+        assert len(env.calls) >= 1, "first LLM attempt did not fire"
+        time.sleep(0.5)
+        # Fast-forward attempts to 30 and make it due now so attempt 31 triggers abandonment
+        db = sqlite3.connect(env.db, timeout=10)
+        db.execute("UPDATE extract_pending SET attempts = 30, next_at = 0")
+        db.commit()
+        db.close()
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            c = sqlite3.connect(env.db, timeout=10).execute("SELECT count(*) FROM extract_pending").fetchone()[0]
+            if c == 0:
+                break
+            time.sleep(0.2)
+        c = sqlite3.connect(env.db, timeout=10).execute("SELECT count(*) FROM extract_pending").fetchone()[0]
+        assert c == 0, f"expected row abandoned, still {c} pending"
+        time.sleep(0.3)
+        err = open(env.root + "/err").read()
+        assert "abandoned" in err and "episode_id=" in err, f"missing abandon log: {err!r}"
+        assert marker not in err, f"conversation content leaked to stderr: {err!r}"
+    finally:
+        env.close()
+
 CASES = {
     "serve-sigterm": stop_case(signal.SIGTERM),
     "serve-sigkill": stop_case(signal.SIGKILL),
@@ -230,6 +294,8 @@ CASES = {
     "empty-answer": empty_case,
     "upgrade": upgrade_case,
     "two-processes": two_processes_case,
+    "data-dir": data_dir_case,
+    "abandon-log": abandon_log_case,
 }
 
 failed = 0

@@ -1828,7 +1828,7 @@ try:
     assert st_efl == 200 and json.loads(raw_efl)["extracted_facts"] == 1, raw_efl
     print("    PASS: 1-Call 3-in-1 Extractor, PII/JWT Guardrail (B1: 0 leaks across facts/edges/summaries) & HTTP EOF close (N2)")
 
-    # 4. Batch overflow 413 & Session cap 503
+    # 4. Batch overflow 413 & durable 202 when the 64-session debounce buffer is full (#73)
     st_413, raw_413 = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({
         "entity_id": "ent_big",
         "session_id": "sess_big",
@@ -1837,22 +1837,17 @@ try:
     assert st_413 == 413, (st_413, raw_413)
 
     with debounce_daemon("cap", 60000) as cap_port:
-        # Fill 64 active sessions quickly, then 65th must fail-closed with 503
-        st_cap_hit = 0
+        # Fill 64 active sessions quickly; 65th is already stored in extract_pending so it returns 202
         for s_idx in range(65):
             st_s, _ = hreq(cap_port, "POST", "/v1/ingest", json.dumps({
                 "entity_id": f"ent_cap_{s_idx}",
                 "session_id": f"sess_cap_{s_idx}",
                 "raw_content": "short cap probe",
             }), headers={"X-Tenant-Id": "tenant-a"})
-            if s_idx < 64:
-                assert st_s == 202, (s_idx, st_s)
-            else:
-                st_cap_hit = st_s
-        assert st_cap_hit == 503, f"expected 503 on 65th active debounce session, got {st_cap_hit}"
+            assert st_s == 202, (s_idx, st_s)
         st_fl, _ = hreq(cap_port, "POST", "/v1/flush", "{}", headers={"X-Tenant-Id": "tenant-a"})
         assert st_fl == 200
-    print("    PASS: Debounce hard caps fail-closed (batch >14KiB -> 413, >64 sessions -> 503, clean recovery after /v1/flush)")
+    print("    PASS: Debounce caps (batch >14KiB -> 413, >64 sessions -> durable 202, clean /v1/flush)")
 
     # 5. Auto-embedding on direct facts + Router-gated recall (0 embedder calls for EXACT_CODE_OR_QUOTED) + Offline Fallback
     st, raw = hreq(nepd_port, "POST", "/v1/ingest", json.dumps({

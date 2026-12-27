@@ -134,7 +134,7 @@ Or connect over Streamable HTTP at `http://127.0.0.1:8080/mcp` while `nepd serve
 
 **Saving `content` without `facts`** (`memory_save`, `POST /mcp`, `POST /v1/ingest`, `nepd hook on-stop --server`):
 
-- **With an LLM configured** (`--llm-provider`), the turn is queued and facts are extracted asynchronously.
+- **With an LLM configured** (`--llm-provider`), the turn is stored durably and queued for asynchronous fact extraction; pending turns survive restarts and are retried automatically on transient LLM errors.
 - **Without an LLM**, the text is stored as `episodic` fact(s) linked to its episode and is recallable as soon as the call returns. Up to 8192 bytes is one fact; longer text is split at a line break or space where possible (nothing is cut off); over 131072 bytes is rejected with `413`. Sending identical content again creates no second active memory.
 
 ### Agent Lifecycle Hooks
