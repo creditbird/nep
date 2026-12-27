@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Changed
 - Upgraded `nepd serve`'s HTTP/1.1 wire parser and event loop to `Enzy` (`enzy_wire` + `enzy_reactor`), adding support for `Transfer-Encoding: chunked`, `Expect: 100-continue`, non-blocking response writes, dedicated `/health` request slots, and unified wakeup handling for background workers (#71).
 - `nepd serve` follows the HTTP/1.1 rules more strictly and now refuses some requests it used to accept: unencoded non-ASCII characters in the URL (`400`; percent-encode them, for example `/v1/context/kh%C3%A1ch-1`), an HTTP/1.1 request without `Host` or with two (`400`), more than 64 header lines (`431`), and an `Expect` other than `100-continue` (`417`) (#71).
@@ -16,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Stopping `nepd serve` no longer cuts off a large answer that a slow client is still reading, even when the client has already sent its next request. Answered connections stay open until the client closes them, for 1 second at most, so a stop can take that much longer (#71).
 - With an LLM configured, acknowledged turns (`202` / MCP `"status":"accepted"`) are no longer lost if `nepd` stops, is killed, closes early on MCP stdio, fills the in-memory debounce buffer, or hits an LLM or writer error. Each turn is recorded in a separate `extract_pending` table in the same SQLite transaction as its `episodes` row before entering the debounce queue, claimed atomically before calling the LLM, and cleared atomically when extracted facts commit (or when the LLM returns a valid empty answer). Failed calls retry with exponential backoff over more than 24 hours (up to 31 attempts; abandoning logs one line to stderr without conversation content), and `--data-dir` discovers pending turns as tenants are opened. Upgrading an existing database leaves `extract_pending` empty so old episodes are not sent to the LLM (#73).
+
+### Known limitations
+- The 5-second limit is when `nepd` asks to exit. A thread waiting inside the kernel for a slow disk can delay the actual end: with writes throttled to 500 kB/s, the process was gone after 6.3 seconds, still with status 0 (#70).
+- The other limitations listed under 0.2.3 still apply, except the one about `SIGALRM` on slow storage.
 
 ## [0.2.4] - 2026-12-27
 
@@ -143,7 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Async Extraction & Multi-Tenancy**: Sliding-window debounce queue (`30 s` / `6` messages / `session_end`), 1-call structured LLM extractor (OpenAI-compatible & Gemini), HTTP/TLS embedding client (Ollama / OpenAI / Gemini) with SSRF guards, secret zeroization, circuit breaker & offline FTS5 fallback, and multi-tenant LRU SQLite WAL pool (`--data-dir`, `X-Tenant-Id`).
 - **MCP Server, CLI Hooks, Qdrant & C-ABI**: Dual-transport MCP server (`nepd mcp` over `stdio` and `POST /mcp` Streamable HTTP, 5 tools), CLI lifecycle hooks (`nepd hook session-start|pre-invocation|on-stop`) with ready-made plugin in `plugins/nep/`, optional Qdrant REST adapter, `RLFX v1` C-ABI shared library (`libnep_core.so` + `nep_core.h`, `83/83` boundary checks), and 4-target AOT release binaries (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`).
 
-[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/creditbird/nep/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/creditbird/nep/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/creditbird/nep/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/creditbird/nep/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/creditbird/nep/compare/v0.2.1...v0.2.2
