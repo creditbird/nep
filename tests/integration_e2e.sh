@@ -403,7 +403,7 @@ def req(method, path, body=None, headers=None, conn=None):
 st, raw = req("GET", "/health")
 assert st == 200, (st, raw)
 j = json.loads(raw)
-assert j["status"] == "ok" and j["engine"] == "nep", j
+assert j["status"] == "ok" and j["engine"] == "nep" and j["version"] == "0.2.4", j
 print("    PASS: GET /health")
 
 # 2. GET /v1/context/{entity_id} (plus URL-encoding check)
