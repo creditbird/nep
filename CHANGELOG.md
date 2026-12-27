@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Stopping `nepd serve` or `nepd mcp` on slow storage no longer ends with `SIGALRM` while final WAL checkpoints are still running: a watchdog thread ends the process with status 0 at the 5-second stop deadline, whichever thread is stuck, and the background checkpoint thread stops after at most one in-progress checkpoint. SQLite recovers any WAL left behind on the next open (#70).
+
 ## [0.2.3] - 2026-12-26
 
 ### Fixed

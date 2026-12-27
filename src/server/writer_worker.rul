@@ -187,6 +187,7 @@ export func writer_worker::try_recv_resp 27
 export func writer_worker::shutdown 28
 export func writer_worker::send_blocking 29
 export func writer_worker::recv_ext_ack 30
+export func writer_worker::exit_at 38
 
 # Region declarations (local 0..1 + imported 2..13)
 proof auto rule=region_decl target=0 lo=0 hi=WRITER_PKT_CAP witness=u8:plain
@@ -240,6 +241,7 @@ proof auto rule=func_sig target=33 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=34 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=35 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=36 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=37 lo=1 hi=i64 witness=i64
 
 # Exported function signatures (23..30)
 proof auto rule=func_sig target=writer_worker::init lo=0 hi=0 witness=i64
@@ -250,6 +252,7 @@ proof auto rule=func_sig target=writer_worker::try_recv_resp lo=0 hi=0 witness=i
 proof auto rule=func_sig target=writer_worker::shutdown lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=writer_worker::send_blocking lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=writer_worker::recv_ext_ack lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=writer_worker::exit_at lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with bitemporal.rul & tenant_pool.rul)
 func_region_effect func=0 slots=2..=11 pre=owned post=owned
@@ -283,6 +286,7 @@ func_region_effect func=33 slot=14 pre=owned post=owned
 func_region_effect func=34 slots=16,17 pre=owned post=owned
 func_region_effect func=36 slot=16 pre=owned post=owned
 func_region_effect func=35 slots=14,15 pre=owned post=owned
+func_region_effect func=37 slot=none pre=owned post=owned
 
 # Exported function region effects (exact frozen ABI)
 func_region_effect func=writer_worker::init slots=0,1 pre=owned post=owned
@@ -293,6 +297,7 @@ func_region_effect func=writer_worker::try_recv_resp slot=1 pre=owned post=owned
 func_region_effect func=writer_worker::shutdown slot=none pre=owned post=owned
 func_region_effect func=writer_worker::send_blocking slot=0 pre=owned post=owned
 func_region_effect func=writer_worker::recv_ext_ack slot=none pre=owned post=owned
+func_region_effect func=writer_worker::exit_at slot=none pre=owned post=owned
 
 # ============================================================================
 # Local Helpers (11..22)
@@ -1451,6 +1456,7 @@ local %slot = 1
 local %h = 2
 local %epfd = 3
 local %nev = 4
+local %stop = 5
 
 RegionNew i64x1 16 CKPT_REGION_CAP
 RegionNew u8x1 17 8
@@ -1481,6 +1487,7 @@ Block
     $f34_stop = CmpEq %nev 1
     BrIf $f34_stop 1
 
+    %stop = 0
     %slot = 0
     Block
       Loop
@@ -1501,13 +1508,20 @@ Block
           $f34_h = LocalGet 2
           CallArg i64x1 proof=1 a=$f34_nlog b=$f34_nck c=none
           FfiCall i64x1 a=3 b=$f34_h c=$f34_zdb d=$f34_mode
-          # A writer waiting for a hand-over waits for one checkpoint at most
-          Call 36()
+          # A writer waiting for a hand-over or shutdown waits for one checkpoint at most
+          %nev = Call 36()
+          $f34_stop2 = CmpEq %nev 1
+          If $f34_stop2
+            %stop = 1
+            Br 3
+          End
         End
         %slot = Add %slot 1
         Br 0
       End
     End
+    $f34_brk = CmpEq %stop 1
+    BrIf $f34_brk 1
 
     $f34_one = ConstI64 1
     $f34_tmo = ConstI64 CKPT_INTERVAL_MS
@@ -1647,4 +1661,39 @@ Block
   End
 End
 Return %stop
+End 0
+
+# Func 37: exit_watchdog(deadline_ns) -> never returns; ends the process with status 0 at the deadline
+Func 37
+local %deadline = 0
+local %rem = 1
+local %ms = 2
+
+Block
+  Loop
+    $f37_now = SysClockGettime CLOCK_MONOTONIC
+    %rem = Sub %deadline $f37_now
+    $f37_left = CmpGt %rem 0
+    $f37_due = MaskNot $f37_left
+    BrIf $f37_due 1
+    %ms = Div %rem 1000000
+    %ms = Add %ms 1
+    FfiCall i64x1 a=9 b=%ms c=none d=none
+    Br 0
+  End
+End
+SysExit 0
+End 0
+
+# Func 38: writer_worker::exit_at(deadline_ns) -> 0 | negative errno
+# A stop must end by deadline_ns (CLOCK_MONOTONIC) with status 0 whichever thread is stuck in an fsync:
+# closing the last connection of a database runs its final checkpoint on the closing thread.
+Func writer_worker::exit_at
+local %deadline = 0
+local %th = 1
+%th = TaskSpawn 37 %deadline none
+$f38_bad = CmpLt %th 0
+If $f38_bad
+  Return %th
+End
 End 0

@@ -53,6 +53,8 @@ const CFG_CANON_DIR = 256512
 
 const TP_DIR_OFF = 0
 const TP_SINGLE_OFF = 4096
+const CLOCK_MONOTONIC = 1
+const META_STOP_AT = 515
 
 # 1 region owned by this module
 export region srv.cli_arg 0
@@ -147,6 +149,8 @@ import func cli_import::run 42
 
 # Exported entrypoint (last local function)
 export func nep::main 43
+
+import func writer_worker::exit_at 44
 
 # libc FFI for environment variable reads & getcwd (worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getenv" params=ptr_nul ret=i64 worker_safe=true
@@ -367,6 +371,7 @@ proof auto rule=func_sig target=40 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=41 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=42 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=44 lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=12..=25 pre=owned post=owned
@@ -417,6 +422,7 @@ func_region_effect func=34 slot=0 pre=owned post=owned
 func_region_effect func=40 slots=0,34 pre=owned post=owned
 func_region_effect func=41 slot=0 pre=owned post=owned
 func_region_effect func=nep::main slots=0..=52 pre=owned post=owned
+func_region_effect func=44 slot=none pre=owned post=owned
 
 # Func 19: write_seg(fd, seg_off, seg_len) -> 0
 Func 19
@@ -1518,6 +1524,7 @@ local %qd_url_set = 32
 local %qd_col_set = 33
 local %qd_key_set = 34
 local %qd_en = 35
+local %stop_at = 36
 
 RegionNew u8x1 0 CLI_ARG_CAP
 Call nep_repo::init()
@@ -2964,6 +2971,16 @@ If $w4_run_mcp
   %rc = Call nep_server::serve_stdio(%writer_evfd, %deb_evfd)
 Else
   %rc = Call nep_server::serve(%ipv4, %port, %writer_evfd, %deb_evfd)
+End
+%stop_at = 0
+$f32_mlen = RegionLen 4
+$f32_has_m = CmpGt $f32_mlen META_STOP_AT
+If $f32_has_m
+  %stop_at = RegionLoad i64x1 4 META_STOP_AT
+End
+$f32_wd = CmpGt %stop_at 0
+If $f32_wd
+  _ = Call writer_worker::exit_at(%stop_at)
 End
 Call debounce::shutdown()
 Call writer_worker::shutdown()
