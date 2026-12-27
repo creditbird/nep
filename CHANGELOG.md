@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-27
+
 ### Fixed
 - Stopping `nepd serve` or `nepd mcp` on slow storage no longer ends with `SIGALRM` while final WAL checkpoints are still running: a watchdog thread ends the process with status 0 at the 5-second stop deadline, whichever thread is stuck, and the background checkpoint thread stops after at most one in-progress checkpoint. SQLite recovers any WAL left behind on the next open (#70).
+
+### Known limitations
+- The 5-second limit is when `nepd` asks to exit. A thread waiting inside the kernel for a slow disk can delay the actual end: with writes throttled to 500 kB/s, the process was gone after 6.3 seconds, still with status 0 (#70).
+- With an LLM configured, a turn never becomes a memory if `nepd` stops while the turn is still in the debounce window (30 seconds of silence or 6 messages), or if the LLM call for it fails. There is no retry and nothing is logged; the text stays in the `episodes` table. Calling `POST /v1/flush` before stopping avoids the first case (#73).
+- The other limitations listed under 0.2.3 still apply, except the one about `SIGALRM` on slow storage.
 
 ## [0.2.3] - 2026-12-26
 
@@ -126,7 +133,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Async Extraction & Multi-Tenancy**: Sliding-window debounce queue (`30 s` / `6` messages / `session_end`), 1-call structured LLM extractor (OpenAI-compatible & Gemini), HTTP/TLS embedding client (Ollama / OpenAI / Gemini) with SSRF guards, secret zeroization, circuit breaker & offline FTS5 fallback, and multi-tenant LRU SQLite WAL pool (`--data-dir`, `X-Tenant-Id`).
 - **MCP Server, CLI Hooks, Qdrant & C-ABI**: Dual-transport MCP server (`nepd mcp` over `stdio` and `POST /mcp` Streamable HTTP, 5 tools), CLI lifecycle hooks (`nepd hook session-start|pre-invocation|on-stop`) with ready-made plugin in `plugins/nep/`, optional Qdrant REST adapter, `RLFX v1` C-ABI shared library (`libnep_core.so` + `nep_core.h`, `83/83` boundary checks), and 4-target AOT release binaries (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`).
 
-[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/creditbird/nep/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/creditbird/nep/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/creditbird/nep/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/creditbird/nep/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/creditbird/nep/compare/v0.2.0...v0.2.1
