@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- Stopping `nepd serve` or `nepd mcp` on slow storage no longer waits past the 5-second stop budget and ends with `SIGALRM`: `writer_worker::shutdown` now enforces the same 5-second deadline, the background checkpoint thread exits after at most one in-progress checkpoint instead of continuing across remaining tenant slots, and main-thread readers close before the writer stops so final WAL checkpoints stay under the bounded shutdown wait (#70).
+- Stopping `nepd serve` or `nepd mcp` on slow storage no longer ends with `SIGALRM` while final WAL checkpoints are still running: a watchdog thread ends the process with status 0 at the 5-second stop deadline, whichever thread is stuck, and the background checkpoint thread stops after at most one in-progress checkpoint. SQLite recovers any WAL left behind on the next open (#70).
 
 ## [0.2.3] - 2026-12-26
 

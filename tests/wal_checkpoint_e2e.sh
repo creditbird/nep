@@ -281,6 +281,52 @@ int fsync(int fd) {
         con.close()
         assert ack3 <= got3, f"slow mcp EOF lost {len(ack3 - got3)} acknowledged saves"
         print(f"    PASS: slow-storage mcp --db exits 0 in {dt3:.2f}s ({len(ack3)} acked, 0 lost)")
+
+        # 4) more tenants than pool slots: a and b are evicted from the writer pool but still open in the
+        # reader pool, so closing their readers runs their final checkpoint on the main thread
+        ev_data = os.path.join(root, "slow-evict"); os.mkdir(ev_data)
+        flag4 = os.path.join(root, "slow4.flag")
+        port4 = free_port()
+        env4 = dict(env, LD_PRELOAD=so_path, SLOW_MS="2500", SLOW_FILE=flag4)
+        srv = subprocess.Popen([BIN, "serve", "--data-dir", ev_data, "--tenant-pool-size", "2",
+                                "--listen", f"127.0.0.1:{port4}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env4)
+        wait_health(port4, srv)
+        ack4 = {t: set() for t in "abcd"}
+        def save4(t, tag):
+            st, body = post_batch(port4, t, tag); assert st == 202, (st, body[:300])
+            ack4[t].update(json.loads(body)["memory_ids"])
+        for t in "ab":
+            save4(t, "init")
+            st, body = req(port4, "POST", "/v1/recall",
+                           {"tenant_id": t, "entity_id": "e", "query": "alpha bravo", "limit": 3})
+            assert st == 200, (st, body[:300])
+        time.sleep(0.4)
+        for n in range(5):
+            for t in "ab":
+                save4(t, f"w{n}")
+        for t in "cd":
+            save4(t, "evict")
+        # idle while storage is still fast; it turns slow only at the stop
+        time.sleep(1.0)
+        open(flag4, "w").close()
+        t0 = time.monotonic()
+        srv.send_signal(signal.SIGTERM)
+        rc4 = srv.wait(timeout=30)
+        dt4 = time.monotonic() - t0
+        err4 = srv.stderr.read().decode(errors="replace")
+        srv = None
+        assert rc4 == 0, f"slow serve with evicted tenants ended with rc={rc4} after {dt4:.2f}s: {err4[-500:]}"
+        assert dt4 < 6.5, f"slow serve with evicted tenants took {dt4:.2f}s (expected ~5 s, before 7 s SIGALRM)"
+        total4 = 0
+        for t, ids in ack4.items():
+            con = sqlite3.connect(os.path.join(ev_data, f"{t}.db"))
+            assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok", t
+            got = {r[0] for r in con.execute("SELECT id FROM memories")}
+            con.close()
+            assert ids <= got, f"{t}: {len(ids - got)} acknowledged saves lost"
+            total4 += len(ids)
+        print(f"    PASS: slow-storage serve with evicted tenants exits 0 in {dt4:.2f}s ({total4} acked, 0 lost)")
 finally:
     if srv:
         srv.kill(); srv.wait()

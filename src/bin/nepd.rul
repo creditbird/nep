@@ -150,6 +150,8 @@ import func cli_import::run 42
 # Exported entrypoint (last local function)
 export func nep::main 43
 
+import func writer_worker::exit_at 44
+
 # libc FFI for environment variable reads & getcwd (worker_safe=true)
 ffi 0 lib="libc.so.6" sym="getenv" params=ptr_nul ret=i64 worker_safe=true
 ffi 1 lib="libc.so.6" sym="strlen" params=i64 ret=i64 worker_safe=true
@@ -327,7 +329,7 @@ proof auto rule=func_sig target=2 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=3 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=4 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=5 lo=3 hi=i64,i64,i64 witness=i64
-proof auto rule=func_sig target=6 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=6 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=7 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=8 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=9 lo=3 hi=i64,i64,i64 witness=i64
@@ -369,6 +371,7 @@ proof auto rule=func_sig target=40 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=41 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=42 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=44 lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=12..=25 pre=owned post=owned
@@ -419,6 +422,7 @@ func_region_effect func=34 slot=0 pre=owned post=owned
 func_region_effect func=40 slots=0,34 pre=owned post=owned
 func_region_effect func=41 slot=0 pre=owned post=owned
 func_region_effect func=nep::main slots=0..=52 pre=owned post=owned
+func_region_effect func=44 slot=none pre=owned post=owned
 
 # Func 19: write_seg(fd, seg_off, seg_len) -> 0
 Func 19
@@ -1521,7 +1525,6 @@ local %qd_col_set = 33
 local %qd_key_set = 34
 local %qd_en = 35
 local %stop_at = 36
-local %cut = 37
 
 RegionNew u8x1 0 CLI_ARG_CAP
 Call nep_repo::init()
@@ -2954,7 +2957,7 @@ End
 %deb_evfd = Call debounce::start()
 $f32_dfail = CmpLt %deb_evfd 0
 If $f32_dfail
-  Call writer_worker::shutdown(0)
+  Call writer_worker::shutdown()
   SysClose %writer_evfd
   Call tenant_pool::close_all()
   Call 19(2, ERR_DEB.off, ERR_DEB.len)
@@ -2975,31 +2978,20 @@ $f32_has_m = CmpGt $f32_mlen META_STOP_AT
 If $f32_has_m
   %stop_at = RegionLoad i64x1 4 META_STOP_AT
 End
+$f32_wd = CmpGt %stop_at 0
+If $f32_wd
+  _ = Call writer_worker::exit_at(%stop_at)
+End
 Call debounce::shutdown()
-# Close main-thread readers before stopping the writer (when still within the stop budget):
-# while the writer still holds the database, closing a reader never triggers a final checkpoint
-# on the main thread; the writer's own close then removes the WAL under the same 5 s budget.
-%cut = 0
+Call writer_worker::shutdown()
+SysClose %deb_evfd
+SysClose %writer_evfd
+# rc 1: the time limit cut work off and a worker may still hold a database; SQLite recovers the WAL on open
 $f32_cut = CmpEq %rc 1
-If $f32_cut
-  %cut = 1
-End
-$f32_has_dl = CmpGt %stop_at 0
-If $f32_has_dl
-  $f32_now = SysClockGettime CLOCK_MONOTONIC
-  $f32_early = CmpLt $f32_now %stop_at
-  $f32_late = MaskNot $f32_early
-  If $f32_late
-    %cut = 1
-  End
-End
-$f32_clean = CmpEq %cut 0
+$f32_clean = MaskNot $f32_cut
 If $f32_clean
   Call tenant_pool::close_all()
 End
-_ = Call writer_worker::shutdown(%stop_at)
-SysClose %deb_evfd
-SysClose %writer_evfd
 $f32_sbad = CmpLt %rc 0
 If $f32_sbad
   Call 19(2, ERR_BIND.off, ERR_BIND.len)
