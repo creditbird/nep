@@ -23,6 +23,7 @@ const MAX_REQ = 524288
 const ID_OFF = 788480
 const ID_MAX = 128
 const DEF_ENT_OFF = 788608
+const FORCE_ENT_OFF = 788864
 const ENT_DST = 786432
 const TEN_DST = 787456
 const WRAP_OFF = 2097152
@@ -43,6 +44,7 @@ const META_TENANT_LEN = 14
 const META_IDLEN = 20
 const META_HVLEN = 21
 const META_DEF_ENT_LEN = 22
+const META_FORCE_ENT_LEN = 23
 
 const KIND_NUMBER = 4
 const KIND_STRING = 5
@@ -1130,17 +1132,29 @@ End
 End 0
 
 # Func 36: put_def_ent_to_rx(dst) -> length written to srv.rx[dst..]
+# When forced entity pinning is active (META_FORCE_ENT_LEN > 0), writes the forced entity; otherwise the default entity.
 Func 36
 local %dst = 0
 local %dlen = 1
 local %i = 2
-%dlen = RegionLoad i64x1 2 META_DEF_ENT_LEN
-$f43_lo = CmpLt %dlen 1
-$f43_hi = CmpGt %dlen 256
-$f43_bad = MaskOr $f43_lo $f43_hi
-If $f43_bad
-  %i = Call 29(S_DEF_ENT.off, S_DEF_ENT.len, %dst)
-  Return %i
+local %base = 3
+%dlen = RegionLoad i64x1 2 META_FORCE_ENT_LEN
+$f43_fg = CmpGt %dlen 0
+$f43_fl = CmpGt %dlen 256
+$f43_fle = MaskNot $f43_fl
+$f43_fok = MaskAnd $f43_fg $f43_fle
+If $f43_fok
+  %base = FORCE_ENT_OFF
+Else
+  %dlen = RegionLoad i64x1 2 META_DEF_ENT_LEN
+  $f43_lo = CmpLt %dlen 1
+  $f43_hi = CmpGt %dlen 256
+  $f43_bad = MaskOr $f43_lo $f43_hi
+  If $f43_bad
+    %i = Call 29(S_DEF_ENT.off, S_DEF_ENT.len, %dst)
+    Return %i
+  End
+  %base = DEF_ENT_OFF
 End
 %i = 0
 Block
@@ -1148,7 +1162,7 @@ Block
     $f43_lt = CmpLt %i %dlen
     $f43_dn = MaskNot $f43_lt
     BrIf $f43_dn 1
-    $f43_sp = Add DEF_ENT_OFF %i
+    $f43_sp = Add %base %i
     $f43_b = RegionLoad u8x1 0 $f43_sp
     $f43_dp = Add %dst %i
     RegionStore u8x1 0 $f43_dp $f43_b
@@ -1158,7 +1172,7 @@ Block
 End
 End %dlen
 
-# Func 37: inject_def_ent(n) -> new_n | -1 (injects "entity_id":"<default>" into srv.rx[0..n))
+# Func 37: inject_def_ent(n) -> new_n | -1 (injects "entity_id":"<forced|default>" into srv.rx[0..n))
 Func 37
 local %n = 0
 local %dlen = 1
@@ -1167,12 +1181,20 @@ local %is_empty = 3
 local %p = 4
 local %k = 5
 local %ch = 6
-%dlen = RegionLoad i64x1 2 META_DEF_ENT_LEN
-$f44_lo = CmpLt %dlen 1
-$f44_hi = CmpGt %dlen 256
-$f44_bad = MaskOr $f44_lo $f44_hi
-If $f44_bad
-  %dlen = S_DEF_ENT.len
+%dlen = RegionLoad i64x1 2 META_FORCE_ENT_LEN
+$f44_fg = CmpGt %dlen 0
+$f44_fl = CmpGt %dlen 256
+$f44_fle = MaskNot $f44_fl
+$f44_fok = MaskAnd $f44_fg $f44_fle
+$f44_nfok = MaskNot $f44_fok
+If $f44_nfok
+  %dlen = RegionLoad i64x1 2 META_DEF_ENT_LEN
+  $f44_lo = CmpLt %dlen 1
+  $f44_hi = CmpGt %dlen 256
+  $f44_bad = MaskOr $f44_lo $f44_hi
+  If $f44_bad
+    %dlen = S_DEF_ENT.len
+  End
 End
 $f44_sz0 = Add %n %dlen
 $f44_sz1 = Add $f44_sz0 24
@@ -1237,6 +1259,13 @@ local %ex = 4
 local %i = 5
 local %a = 6
 local %b = 7
+$f36_fl = RegionLoad i64x1 2 META_FORCE_ENT_LEN
+$f36_fg = CmpGt $f36_fl 0
+If $f36_fg
+  %L = Call 36(ENT_DST)
+  RegionStore i64x1 2 META_ENTITY_OFF ENT_DST
+  RegionStore i64x1 2 META_ENTITY_LEN %L
+Else
 %en = Call 13(%an, K_ENTITY.off, K_ENTITY.len)
 $f36_t1 = CmpLt %en 0
 If $f36_t1
@@ -1301,6 +1330,7 @@ Else
   End
   RegionStore i64x1 2 META_ENTITY_OFF ENT_DST
   RegionStore i64x1 2 META_ENTITY_LEN %L
+End
 End
 %tn = Call 13(%an, K_TENANT.off, K_TENANT.len)
 $f36_t25 = CmpLt %tn 0

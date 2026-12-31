@@ -618,6 +618,10 @@ data seg 0 {
   MT_B11 = "{\"jsonrpc\":\"2.0\",\"id\":12345678901234,\"method\":\"ping\"}"
   MT_E11_0 = "\"id\":12345678901234,\"result\":{}}"
   MT_B12 = "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"ping\"}"
+  MT_F79_PIN = "pinned"
+  MT_F79_CTX = "{\"jsonrpc\":\"2.0\",\"id\":79,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_get_context_bundle\",\"arguments\":{\"entity_id\":\"*\"}}}"
+  MT_F79_REC = "{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_recall\",\"arguments\":{\"query\":\"hello\"}}}"
+  MT_F79_E_REC = "\"entity_id\":\"pinned\""
   MT_E12_0 = "\"id\":\"a\\\"b\",\"result\":{}}"
   MT_B13 = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
   MT_E13_0 = "HTTP/1.1 202 Accepted"
@@ -1636,6 +1640,7 @@ RegionStore i64x1 5 2 0
 RegionStore i64x1 5 3 7408000
 RegionStore i64x1 5 4 1
 RegionStore i64x1 5 5 1
+RegionStore i64x1 5 6 7408000
 RegionStore f64x1 6 1 $s_c1
 RegionStore f64x1 6 2 $s_c05
 # Cand 1
@@ -1645,6 +1650,7 @@ RegionStore i64x1 5 10 0
 RegionStore i64x1 5 11 7408000
 RegionStore i64x1 5 12 1
 RegionStore i64x1 5 13 1
+RegionStore i64x1 5 14 7408000
 RegionStore f64x1 6 5 $s_c1
 RegionStore f64x1 6 6 $s_c05
 # Cand 2
@@ -1654,6 +1660,7 @@ RegionStore i64x1 5 18 0
 RegionStore i64x1 5 19 7408000
 RegionStore i64x1 5 20 1
 RegionStore i64x1 5 21 1
+RegionStore i64x1 5 22 7408000
 RegionStore f64x1 6 9 $s_c1
 RegionStore f64x1 6 10 $s_c05
 # Cand 3
@@ -1663,6 +1670,7 @@ RegionStore i64x1 5 26 0
 RegionStore i64x1 5 27 7408000
 RegionStore i64x1 5 28 1
 RegionStore i64x1 5 29 1
+RegionStore i64x1 5 30 7408000
 RegionStore f64x1 6 13 $s_c1
 RegionStore f64x1 6 14 $s_c05
 # Cand 4 (Hebbian + clamped fb=1.5->1.0)
@@ -1672,6 +1680,7 @@ RegionStore i64x1 5 34 10
 RegionStore i64x1 5 35 7408000
 RegionStore i64x1 5 36 1
 RegionStore i64x1 5 37 1
+RegionStore i64x1 5 38 7408000
 RegionStore f64x1 6 17 $s_c1
 RegionStore f64x1 6 18 $s_c15
 # Cand 5 (RRF == 0 -> excluded)
@@ -1681,6 +1690,7 @@ RegionStore i64x1 5 42 50
 RegionStore i64x1 5 43 10000000
 RegionStore i64x1 5 44 0
 RegionStore i64x1 5 45 0
+RegionStore i64x1 5 46 10000000
 RegionStore f64x1 6 21 $s_c8
 RegionStore f64x1 6 22 $s_c1
 # Cand 6 (backfill vec_rank=35, fb=-0.5->0.0)
@@ -1690,12 +1700,14 @@ RegionStore i64x1 5 50 0
 RegionStore i64x1 5 51 10000000
 RegionStore i64x1 5 52 1
 RegionStore i64x1 5 53 35
+RegionStore i64x1 5 54 10000000
 RegionStore f64x1 6 25 $s_c1
 RegionStore f64x1 6 26 $s_cm05
 
 $t20_n = Call nep_scorer::compute_and_rank(7, 10000000, 10)
 # 6 eligible (cand 5 excluded)
-# Expected order: 4 (Hebbian+fb=1.5), 0 (core), 1 (pref), 2 (ep), 6 (backfill+fb=0.5 -> ~0.01345), 3 (work -> ~0.00036)
+# Expected order: 4 (Hebbian+fb=1.5), 0 (core, decay=1.0), 2 (ep blended A=0.10, decay~0.955),
+#                 1 (pref exp(-0.005*30), decay~0.861), 6 (backfill+fb=0.5 -> ~0.01346), 3 (work -> ~0.00036)
 $t20_k0 = RegionLoad i64x1 7 0
 $t20_k1 = RegionLoad i64x1 7 1
 $t20_k2 = RegionLoad i64x1 7 2
@@ -1706,8 +1718,8 @@ $t20_s5 = RegionLoad f64x1 6 23
 $t20_c0 = CmpEq $t20_n 6
 $t20_c1 = CmpEq $t20_k0 4
 $t20_c2 = CmpEq $t20_k1 0
-$t20_c3 = CmpEq $t20_k2 1
-$t20_c4 = CmpEq $t20_k3 2
+$t20_c3 = CmpEq $t20_k2 2
+$t20_c4 = CmpEq $t20_k3 1
 $t20_c5 = CmpEq $t20_k4 6
 $t20_c6 = CmpEq $t20_k5 3
 $t20_c7 = CmpEq $t20_s5 $s_c0
@@ -1721,6 +1733,92 @@ $t20_ok = MaskAnd $t20_ab $t20_cd
 $t20_bad = MaskNot $t20_ok
 If $t20_bad
   Return -20
+End
+%pass = Add %pass 1
+
+# T20b (NEP #78): Stale episodic with high access_count & recent last_accessed_at cannot crowd out
+# a fresh better-matching episodic fact; episodic/working Hebbian is capped at 1.15 and decay anchors
+# on created_at; preference stays uncapped & anchored on last_accessed_at.
+# now = 10000000; old_created = 6112000 (45d ago); fresh_created = 9996400 (1h ago)
+# Cand 0: stale episodic  (id=300, tier=2, ac=100, la=10000000, fts=4, vec=0, ca=6112000) -> capped 1.15, decayed on ca
+# Cand 1: fresh episodic  (id=301, tier=2, ac=1,   la=9996400,  fts=1, vec=0, ca=9996400) -> fresh, beats Cand 0
+# Cand 2: stale episodic  (id=302, tier=2, ac=500, la=10000000, fts=4, vec=0, ca=6112000) -> exact same final_score as Cand 0 (cap 1.15)
+# Cand 3: durable pref    (id=303, tier=1, ac=100, la=10000000, fts=4, vec=0, ca=6112000) -> uncapped Hebbian, anchored on la -> #1
+# Cand 4: stale working   (id=304, tier=3, ac=100, la=10000000, fts=1, vec=0, ca=6112000) -> decayed on ca (45d) -> dead last
+RegionStore i64x1 5 0 300
+RegionStore i64x1 5 1 2
+RegionStore i64x1 5 2 100
+RegionStore i64x1 5 3 10000000
+RegionStore i64x1 5 4 4
+RegionStore i64x1 5 5 0
+RegionStore i64x1 5 6 6112000
+RegionStore f64x1 6 1 $s_c1
+RegionStore f64x1 6 2 $s_c05
+
+RegionStore i64x1 5 8 301
+RegionStore i64x1 5 9 2
+RegionStore i64x1 5 10 1
+RegionStore i64x1 5 11 9996400
+RegionStore i64x1 5 12 1
+RegionStore i64x1 5 13 0
+RegionStore i64x1 5 14 9996400
+RegionStore f64x1 6 5 $s_c1
+RegionStore f64x1 6 6 $s_c05
+
+RegionStore i64x1 5 16 302
+RegionStore i64x1 5 17 2
+RegionStore i64x1 5 18 500
+RegionStore i64x1 5 19 10000000
+RegionStore i64x1 5 20 4
+RegionStore i64x1 5 21 0
+RegionStore i64x1 5 22 6112000
+RegionStore f64x1 6 9 $s_c1
+RegionStore f64x1 6 10 $s_c05
+
+RegionStore i64x1 5 24 303
+RegionStore i64x1 5 25 1
+RegionStore i64x1 5 26 100
+RegionStore i64x1 5 27 10000000
+RegionStore i64x1 5 28 4
+RegionStore i64x1 5 29 0
+RegionStore i64x1 5 30 6112000
+RegionStore f64x1 6 13 $s_c1
+RegionStore f64x1 6 14 $s_c05
+
+RegionStore i64x1 5 32 304
+RegionStore i64x1 5 33 3
+RegionStore i64x1 5 34 100
+RegionStore i64x1 5 35 10000000
+RegionStore i64x1 5 36 1
+RegionStore i64x1 5 37 0
+RegionStore i64x1 5 38 6112000
+RegionStore f64x1 6 17 $s_c1
+RegionStore f64x1 6 18 $s_c05
+
+$t20b_n = Call nep_scorer::compute_and_rank(5, 10000000, 5)
+$t20b_k0 = RegionLoad i64x1 7 0
+$t20b_k1 = RegionLoad i64x1 7 1
+$t20b_k2 = RegionLoad i64x1 7 2
+$t20b_k3 = RegionLoad i64x1 7 3
+$t20b_k4 = RegionLoad i64x1 7 4
+$t20b_s0 = RegionLoad f64x1 6 3
+$t20b_s2 = RegionLoad f64x1 6 11
+$t20b_c0 = CmpEq $t20b_n 5
+$t20b_c1 = CmpEq $t20b_k0 3
+$t20b_c2 = CmpEq $t20b_k1 1
+$t20b_c3 = CmpEq $t20b_k2 0
+$t20b_c4 = CmpEq $t20b_k3 2
+$t20b_c5 = CmpEq $t20b_k4 4
+$t20b_c6 = CmpEq $t20b_s0 $t20b_s2
+$t20b_a = MaskAnd $t20b_c0 $t20b_c1
+$t20b_b = MaskAnd $t20b_c2 $t20b_c3
+$t20b_c = MaskAnd $t20b_c4 $t20b_c5
+$t20b_ab = MaskAnd $t20b_a $t20b_b
+$t20b_abc = MaskAnd $t20b_ab $t20b_c
+$t20b_ok = MaskAnd $t20b_abc $t20b_c6
+$t20b_bad = MaskNot $t20b_ok
+If $t20b_bad
+  Return -200
 End
 %pass = Add %pass 1
 
@@ -1775,33 +1873,36 @@ End
 %pass = Add %pass 1
 
 # T28: Core zero-decay invariance (365 days == 0 days), future timestamp clamp, bounds
-# Cand 0: core, la=0 (365 days old at now=31536000)
-# Cand 1: core, la=31536000 (0 days old)
-# Cand 2: working, la=40000000 (future timestamp -> clamped delta=0 -> decay=1.0 == core!)
+# Cand 0: core, ac=1, la=0 (365 days old at now=31536000)
+# Cand 1: core, ac=1, la=31536000 (0 days old)
+# Cand 2: working, ac=1, la=40000000, ca=40000000 (future timestamp -> clamped delta=0 -> decay=1.0; ac=1 -> hebb~1.104 < 1.15 cap == core!)
 RegionStore i64x1 5 0 201
 RegionStore i64x1 5 1 0
-RegionStore i64x1 5 2 3
+RegionStore i64x1 5 2 1
 RegionStore i64x1 5 3 0
 RegionStore i64x1 5 4 1
 RegionStore i64x1 5 5 1
+RegionStore i64x1 5 6 0
 RegionStore f64x1 6 1 $s_c1
 RegionStore f64x1 6 2 $s_c05
 
 RegionStore i64x1 5 8 202
 RegionStore i64x1 5 9 0
-RegionStore i64x1 5 10 3
+RegionStore i64x1 5 10 1
 RegionStore i64x1 5 11 31536000
 RegionStore i64x1 5 12 1
 RegionStore i64x1 5 13 1
+RegionStore i64x1 5 14 31536000
 RegionStore f64x1 6 5 $s_c1
 RegionStore f64x1 6 6 $s_c05
 
 RegionStore i64x1 5 16 203
 RegionStore i64x1 5 17 3
-RegionStore i64x1 5 18 3
+RegionStore i64x1 5 18 1
 RegionStore i64x1 5 19 40000000
 RegionStore i64x1 5 20 1
 RegionStore i64x1 5 21 1
+RegionStore i64x1 5 22 40000000
 RegionStore f64x1 6 9 $s_c1
 RegionStore f64x1 6 10 $s_c05
 
@@ -4649,6 +4750,32 @@ $f62_w98 = MaskAnd $f62_o3 $f62_o4
 $f62_w98n = MaskNot $f62_w98
 If $f62_w98n
   Return -143
+End
+%pass_ = Add %pass_ 1
+# T99 (#79): META_FORCE_ENT_LEN pins memory_get_context_bundle (even over "*") and omitted memory_recall
+Call 60(788864, MT_F79_PIN.off, MT_F79_PIN.len)
+RegionStore i64x1 22 23 MT_F79_PIN.len
+Call 56(MT_H_OK.off, MT_H_OK.len, MT_F79_CTX.off, MT_F79_CTX.len)
+$f62_f79_r1 = Call mcp_proto::prepare()
+$f62_f79_c1 = CmpEq $f62_f79_r1 2
+$f62_f79_el = RegionLoad i64x1 22 8
+$f62_f79_c1b = CmpEq $f62_f79_el MT_F79_PIN.len
+$f62_f79_e1 = Call 59(786432, MT_F79_PIN.off, MT_F79_PIN.len)
+$f62_f79_c2 = CmpEq $f62_f79_e1 1
+Call 56(MT_H_OK.off, MT_H_OK.len, MT_F79_REC.off, MT_F79_REC.len)
+$f62_f79_r2 = Call mcp_proto::prepare()
+$f62_f79_c3 = CmpEq $f62_f79_r2 3
+$f62_f79_bl = RegionLoad i64x1 22 6
+$f62_f79_e2 = Call 58(MT_F79_E_REC.off, MT_F79_E_REC.len, $f62_f79_bl)
+$f62_f79_c4 = CmpEq $f62_f79_e2 1
+RegionStore i64x1 22 23 0
+$f62_f79_a0 = MaskAnd $f62_f79_c1 $f62_f79_c1b
+$f62_f79_a = MaskAnd $f62_f79_a0 $f62_f79_c2
+$f62_f79_b = MaskAnd $f62_f79_c3 $f62_f79_c4
+$f62_f79_ok = MaskAnd $f62_f79_a $f62_f79_b
+$f62_f79_bad = MaskNot $f62_f79_ok
+If $f62_f79_bad
+  Return -144
 End
 %pass_ = Add %pass_ 1
 End %pass_

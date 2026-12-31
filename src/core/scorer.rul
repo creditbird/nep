@@ -161,8 +161,15 @@ Return %ranked
 End
 
 # Func 2: nep_scorer::compute_and_rank(num_cands, now_sec, top_k_limit) -> written_top_k | -1
-# Formula: RRF(k=60) * (1 + 0.15*ln(1+access_count)) * (0.5 + clamp(fb,0,1)) * exp(-lambda*delta_days)
-# Tier lambdas: 0(core)=0.0, 1(pref)=0.005, 2(ep)=0.02, 3(work)=0.15.
+# nep.rrf_ids stride-8 layout per candidate:
+#   +0 memory_id, +1 tier (0=core,1=pref,2=ep,3=work), +2 access_count,
+#   +3 last_accessed_at, +4 fts_rank, +5 vec_rank, +6 created_at (optional; <=0 falls back to +3),
+#   +7 caller metadata (unused by scorer).
+# Formula: RRF(k=60) * hebb * (0.5 + clamp(fb,0,1)) * decay
+#   - core (0):       hebb = 1 + 0.15*ln(1+ac), decay = 1.0
+#   - preference (1): hebb = 1 + 0.15*ln(1+ac), decay = exp(-0.005 * days_since(last_accessed_at))
+#   - episodic (2):   hebb = min(1 + 0.15*ln(1+ac), 1.15), decay = 1 - 0.10*(1 - exp(-0.02 * days_since(created_at)))
+#   - working (3):    hebb = min(1 + 0.15*ln(1+ac), 1.15), decay = exp(-0.15 * days_since(created_at))
 # Excludes RRF == 0. Emits candidate indices to nep.top_k sorted by:
 #   (desc final_score, desc bm25_score, asc memory_id, asc cand_idx).
 $fn_car = Func nep_scorer::compute_and_rank
@@ -191,6 +198,7 @@ local %best_idx = 21
 local %cur_b = 22
 local %is_elig = 23
 local %is_better = 24
+local %anchor = 25
 
 $f2_z = CmpEq %num_cands 0
 If $f2_z
@@ -228,6 +236,8 @@ $f2_c86400 = ConstF64 const=86400.0
 $f2_l1 = ConstF64 const=0.005
 $f2_l2 = ConstF64 const=0.02
 $f2_l3 = ConstF64 const=0.15
+$f2_hb_cap = ConstF64 const=1.15
+$f2_ep_blend = ConstF64 const=0.10
 
 # Phase 1: Compute final_score for all candidates
 %i = 0
@@ -244,6 +254,7 @@ Block
     $f2_o_la = Add $f2_ib 3
     $f2_o_fr = Add $f2_ib 4
     $f2_o_vr = Add $f2_ib 5
+    $f2_o_ca = Add $f2_ib 6
     $f2_o_fb = Add $f2_sb 2
     $f2_o_fin = Add $f2_sb 3
 
@@ -270,20 +281,33 @@ Block
 
     $f2_rrf_pos = CmpGt %rrf $f2_c0
     If $f2_rrf_pos
-      # Hebbian boost: 1.0 + 0.15 * ln(1 + max(access_count, 0))
+      $f2_tier = RegionLoad i64x1 0 $f2_o_tier
+      $f2_t0 = CmpEq $f2_tier 0
+      $f2_t1 = CmpEq $f2_tier 1
+      $f2_t3 = CmpEq $f2_tier 3
+      $f2_durable = MaskOr $f2_t0 $f2_t1
+      $f2_fading = MaskNot $f2_durable
+
+      # Hebbian boost: 1.0 + 0.15 * ln(1 + max(access_count, 0)); capped at 1.15 for episodic/working
       $f2_ac = RegionLoad i64x1 0 $f2_o_ac
       $f2_ac_neg = CmpLt $f2_ac 0
       If $f2_ac_neg
         $f2_ac_p1 = ConstF64 const=1.0
         $f2_ln_z = Ln f64x1 $f2_ac_p1
-        $f2_hb_z = Fma f64x1 $f2_c015 $f2_ln_z $f2_c1
+        $f2_hb_z_m = Mul f64x1 $f2_c015 $f2_ln_z
+        $f2_hb_z = Add f64x1 $f2_hb_z_m $f2_c1
         %fb = $f2_hb_z
       Else
         $f2_ac1 = Add $f2_ac 1
         $f2_ac1_f = Cast f64x1 $f2_ac1
         $f2_ln = Ln f64x1 $f2_ac1_f
-        $f2_hb = Fma f64x1 $f2_c015 $f2_ln $f2_c1
+        $f2_hb_m = Mul f64x1 $f2_c015 $f2_ln
+        $f2_hb = Add f64x1 $f2_hb_m $f2_c1
         %fb = $f2_hb
+      End
+      If $f2_fading
+        $f2_hb_c = Min f64x1 %fb $f2_hb_cap
+        %fb = $f2_hb_c
       End
 
       # EMA feedback multiplier: 0.5 + clamp(feedback_weight, 0.0, 1.0)
@@ -302,24 +326,32 @@ Block
         %rrf = $f2_p2b
       End
 
-      # Tiered exponential decay: exp(-lambda * max(now - last_accessed, 0) / 86400.0)
-      $f2_tier = RegionLoad i64x1 0 $f2_o_tier
-      $f2_t0 = CmpEq $f2_tier 0
+      # Tiered decay:
+      #   core (0):       1.0
+      #   preference (1): exp(-0.005 * max(now - last_accessed, 0) / 86400.0)
+      #   working (3):    exp(-0.15  * max(now - created_at, 0) / 86400.0)
+      #   episodic (2):   1.0 - 0.10 * (1.0 - exp(-0.02 * max(now - created_at, 0) / 86400.0))
       If $f2_t0
         %decay = $f2_c1
       Else
         %lam = $f2_l2
-        $f2_t1 = CmpEq $f2_tier 1
         If $f2_t1
           %lam = $f2_l1
         Else
-          $f2_t3 = CmpEq $f2_tier 3
           If $f2_t3
             %lam = $f2_l3
           End
         End
         $f2_la = RegionLoad i64x1 0 $f2_o_la
-        $f2_dt_s = Sub %now_sec $f2_la
+        %anchor = $f2_la
+        If $f2_fading
+          $f2_ca = RegionLoad i64x1 0 $f2_o_ca
+          $f2_has_ca = CmpGt $f2_ca 0
+          If $f2_has_ca
+            %anchor = $f2_ca
+          End
+        End
+        $f2_dt_s = Sub %now_sec %anchor
         $f2_dt_pos = CmpGt $f2_dt_s 0
         If $f2_dt_pos
           $f2_dt_f = Cast f64x1 $f2_dt_s
@@ -327,7 +359,17 @@ Block
           $f2_arg_p = Mul f64x1 %lam $f2_days
           $f2_arg = Sub f64x1 $f2_c0 $f2_arg_p
           $f2_ex = Exp f64x1 $f2_arg
-          %decay = $f2_ex
+          $f2_not_t1 = MaskNot $f2_t1
+          $f2_not_t3 = MaskNot $f2_t3
+          $f2_is_ep = MaskAnd $f2_not_t1 $f2_not_t3
+          If $f2_is_ep
+            $f2_omx = Sub f64x1 $f2_c1 $f2_ex
+            $f2_drp = Mul f64x1 $f2_ep_blend $f2_omx
+            $f2_epd = Sub f64x1 $f2_c1 $f2_drp
+            %decay = $f2_epd
+          Else
+            %decay = $f2_ex
+          End
         Else
           %decay = $f2_c1
         End

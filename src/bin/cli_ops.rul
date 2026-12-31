@@ -2534,8 +2534,10 @@ Block
   End
 End
 # recall takes (top_k << 16) | q_dim; the CLI has no query vector
+$f48_ns = SysClockGettime CLOCK_REALTIME
+$f48_now = Div $f48_ns 1000000000
 $f48_topk = Shl %limit 16
-%blen = Call nep_repo::recall(%ent_len, %qry_len, $f48_topk, 0)
+%blen = Call nep_repo::recall(%ent_len, %qry_len, $f48_topk, $f48_now)
 Call nep_repo::close_db()
 $f48_rb = CmpLt %blen 0
 If $f48_rb

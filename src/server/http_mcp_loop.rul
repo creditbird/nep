@@ -89,9 +89,12 @@ const GLOB_DRAINED = 160
 
 const MCP_ID_OFF = 788480
 const DEF_ENT_OFF = 788608
+const FORCE_ENT_OFF = 788864
 const META_DEF_ENT_LEN = 22
+const META_FORCE_ENT_LEN = 23
 const CFG_DEF_ENT = 256000
 const CFG_CANON_DIR = 256512
+const CFG_FORCE_ENT = 257600
 const MCP_LINE_BUF = 262144
 const MCP_LINE_CAP = 500000
 const MCP_PUMP_MAX = 1200
@@ -1649,7 +1652,26 @@ If $f46_srbad
 End
 Call 124(%tid_len)
 
-# 1. Required string field: entity_id
+# 1. Required string field: entity_id (overridden unconditionally when --force-entity / NEP_FORCE_ENTITY is active)
+$f46_fe_len = RegionLoad i64x1 6 META_FORCE_ENT_LEN
+$f46_fe_on = CmpGt $f46_fe_len 0
+If $f46_fe_on
+  %elen = $f46_fe_len
+  %i = 0
+  Block
+    Loop
+      $f46_fe_lt = CmpLt %i %elen
+      $f46_fe_dn = MaskNot $f46_fe_lt
+      BrIf $f46_fe_dn 1
+      $f46_fe_sp = Add FORCE_ENT_OFF %i
+      $f46_fe_b = RegionLoad u8x1 4 $f46_fe_sp
+      $f46_fe_dp = Add OFF_ENT %i
+      RegionStore u8x1 11 $f46_fe_dp $f46_fe_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+Else
 Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
 $f46_no_e = CmpLt %knode 0
@@ -1684,6 +1706,7 @@ Block
     %i = Add %i 1
     Br 0
   End
+End
 End
 
 # 2. Required string field: query
@@ -2194,7 +2217,25 @@ $f47_ns = SysClockGettime CLOCK_REALTIME
 %wp = REQ_HDR_LEN
 %wp = Call 40(%wp, %now_sec)
 
-# 1. entity_id (required string 1..=256)
+# 1. entity_id (required string 1..=256; overridden unconditionally when --force-entity / NEP_FORCE_ENTITY is active)
+$f47_fe_len = RegionLoad i64x1 6 META_FORCE_ENT_LEN
+$f47_fe_on = CmpGt $f47_fe_len 0
+If $f47_fe_on
+  %elen = $f47_fe_len
+  %i = 0
+  Block
+    Loop
+      $f47_fe_lt = CmpLt %i %elen
+      $f47_fe_dn = MaskNot $f47_fe_lt
+      BrIf $f47_fe_dn 1
+      $f47_fe_sp = Add FORCE_ENT_OFF %i
+      $f47_fe_b = RegionLoad u8x1 4 $f47_fe_sp
+      RegionStore u8x1 10 %i $f47_fe_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+Else
 Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
 $f47_no_e = CmpLt %knode 0
@@ -2226,6 +2267,7 @@ If $f47_w1
     Call http_wire::write_error(400, 22)
     Return 0
   End
+End
 End
 # Save entity_id in slot tail enzy.buf[tbase..] for 202 response & auto-embed
 %i = 0
@@ -3421,7 +3463,25 @@ If $f48_tbad
 End
 Call 64(%slot, TAIL_FLAGS, 0)
 
-# 1. entity_id (required string 1..=256)
+# 1. entity_id (required string 1..=256; overridden unconditionally when --force-entity / NEP_FORCE_ENTITY is active)
+$f48_fe_len = RegionLoad i64x1 6 META_FORCE_ENT_LEN
+$f48_fe_on = CmpGt $f48_fe_len 0
+If $f48_fe_on
+  %elen = $f48_fe_len
+  %i = 0
+  Block
+    Loop
+      $f48_fe_lt = CmpLt %i %elen
+      $f48_fe_dn = MaskNot $f48_fe_lt
+      BrIf $f48_fe_dn 1
+      $f48_fe_sp = Add FORCE_ENT_OFF %i
+      $f48_fe_b = RegionLoad u8x1 4 $f48_fe_sp
+      RegionStore u8x1 10 %i $f48_fe_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+Else
 Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
 $f48_no_e = CmpLt %knode 0
@@ -3453,6 +3513,7 @@ If $f48_w1
     Call http_wire::write_error(400, 22)
     Return 0
   End
+End
 End
 %i = 0
 Block
@@ -3903,7 +3964,25 @@ If $f49_tbad
 End
 Call 64(%slot, TAIL_FLAGS, 0)
 
-# 1. entity_id (required string 1..=256)
+# 1. entity_id (required string 1..=256; overridden unconditionally when --force-entity / NEP_FORCE_ENTITY is active)
+$f49_fe_len = RegionLoad i64x1 6 META_FORCE_ENT_LEN
+$f49_fe_on = CmpGt $f49_fe_len 0
+If $f49_fe_on
+  %elen = $f49_fe_len
+  %i = 0
+  Block
+    Loop
+      $f49_fe_lt = CmpLt %i %elen
+      $f49_fe_dn = MaskNot $f49_fe_lt
+      BrIf $f49_fe_dn 1
+      $f49_fe_sp = Add FORCE_ENT_OFF %i
+      $f49_fe_b = RegionLoad u8x1 4 $f49_fe_sp
+      RegionStore u8x1 10 %i $f49_fe_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+Else
 Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
 %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
 $f49_no_e = CmpLt %knode 0
@@ -3935,6 +4014,7 @@ If $f49_w1
     Call http_wire::write_error(400, 22)
     Return 0
   End
+End
 End
 %i = 0
 Block
@@ -4866,9 +4946,31 @@ Block
   End
 End
 
+$f68_fe_len = RegionLoad i64x1 6 META_FORCE_ENT_LEN
+$f68_fe_on = CmpGt $f68_fe_len 0
+If $f68_fe_on
+  Call 62(92, $f68_fe_len)
+  %i = 0
+  Block
+    Loop
+      $f68_fe_lt = CmpLt %i $f68_fe_len
+      $f68_fe_dn = MaskNot $f68_fe_lt
+      BrIf $f68_fe_dn 1
+      $f68_fe_sp = Add FORCE_ENT_OFF %i
+      $f68_fe_b = RegionLoad u8x1 4 $f68_fe_sp
+      $f68_fe_dp = Add 94 %i
+      RegionStore u8x1 30 $f68_fe_dp $f68_fe_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+End
+
 $f68_isj = CmpEq %has_json 1
 If $f68_isj
-  # Optional entity_id filter
+  # Optional entity_id filter (bypassed when --force-entity / NEP_FORCE_ENTITY pins the flush entity)
+  $f68_fe_off = MaskNot $f68_fe_on
+  If $f68_fe_off
   Call 33(K_ENTITY_ID.off, K_ENTITY_ID.len)
   %knode = Call json::obj_find_key(0, 0, K_ENTITY_ID.len)
   $f68_he0 = CmpLt %knode 0
@@ -4917,6 +5019,7 @@ If $f68_isj
         End
       End
     End
+  End
   End
 
   # Optional session_id filter
@@ -5589,8 +5692,15 @@ If $f71_r2
     $f71_srok = CmpEq %sr_rc 0
     If $f71_srok
       Call 124(%tid_len)
-      %eoff = RegionLoad i64x1 6 META_ENTITY_OFF
-      %elen = RegionLoad i64x1 6 META_ENTITY_LEN
+      $f71_fe_len = RegionLoad i64x1 6 META_FORCE_ENT_LEN
+      $f71_fe_on = CmpGt $f71_fe_len 0
+      If $f71_fe_on
+        %eoff = FORCE_ENT_OFF
+        %elen = $f71_fe_len
+      Else
+        %eoff = RegionLoad i64x1 6 META_ENTITY_OFF
+        %elen = RegionLoad i64x1 6 META_ENTITY_LEN
+      End
       %i = 0
       Block
         Loop
@@ -6579,6 +6689,37 @@ If $f84_ok
   RegionStore i64x1 6 META_DEF_ENT_LEN %dlen
 Else
   RegionStore i64x1 6 META_DEF_ENT_LEN 0
+End
+$f84_fe_b0 = RegionLoad u8x1 27 CFG_FORCE_ENT
+$f84_fe_p1 = Add CFG_FORCE_ENT 1
+$f84_fe_b1 = RegionLoad u8x1 27 $f84_fe_p1
+%lo = Cast $f84_fe_b0
+%hi = Cast $f84_fe_b1
+$f84_fe_hs = Shl %hi 8
+%dlen = BitOr %lo $f84_fe_hs
+$f84_fe_g0 = CmpGt %dlen 0
+$f84_fe_l256 = CmpGt %dlen 256
+$f84_fe_le256 = MaskNot $f84_fe_l256
+$f84_fe_ok = MaskAnd $f84_fe_g0 $f84_fe_le256
+If $f84_fe_ok
+  %i = 0
+  Block
+    Loop
+      $f84_fe_lt = CmpLt %i %dlen
+      $f84_fe_dn = MaskNot $f84_fe_lt
+      BrIf $f84_fe_dn 1
+      $f84_fe_s0 = Add CFG_FORCE_ENT 2
+      $f84_fe_sp = Add $f84_fe_s0 %i
+      $f84_fe_b = RegionLoad u8x1 27 $f84_fe_sp
+      $f84_fe_dp = Add FORCE_ENT_OFF %i
+      RegionStore u8x1 4 $f84_fe_dp $f84_fe_b
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  RegionStore i64x1 6 META_FORCE_ENT_LEN %dlen
+Else
+  RegionStore i64x1 6 META_FORCE_ENT_LEN 0
 End
 Call nep_canon::init()
 End 0
