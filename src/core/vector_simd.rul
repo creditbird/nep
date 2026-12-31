@@ -1,6 +1,6 @@
 # NEP Core Module: SIMD Vector Math, L2 Normalization, Blob Codec & Sq8 Rerank (CAP_NONE)
 # Regions: imports nep.scratch_a (0); exports nep.vec_query (1), nep.vec_cand (2), nep.vec_scores (3).
-# Columnar SIMD leaf kernels use RegionColumn f64x8 + Mul/Fma/Add + RegionColumnStore +
+# Columnar SIMD leaf kernels use RegionColumn f64x8 + Mul/Add + RegionColumnStore +
 # ReduceSum + AssertContract (pol=simd) for bit-exact Tier 0 == Native AOT parity.
 cap NONE
 default fg=1 pol=simd
@@ -722,7 +722,7 @@ $f9_out = AssertContract f64x1 fg=1 pol=simd $f9_sum
 Return f64x1 $f9_out
 End
 
-# Func 10: _k_dot8_q_scores(padded_dim: i64) -> f64 (Fma + Add + RegionColumnStore + ReduceSum)
+# Func 10: _k_dot8_q_scores(padded_dim: i64) -> f64 (Mul + Add + RegionColumnStore + ReduceSum)
 Func f64x1 10
 $f10_n = LocalGet i64x1 0
 $f10_q = RegionColumn f64x8 fg=1 pol=simd 1 $f10_n
