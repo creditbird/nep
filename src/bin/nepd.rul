@@ -46,9 +46,10 @@ const CFG_QD_TO = 104
 const CFG_QD_URL = 7472
 const CFG_QD_COL = 7728
 const CFG_QD_KEY = 7792
-# --- WAVE5B: default entity + canonical dir (main-thread ext.buf tail) ---
+# --- WAVE5B: default entity + canonical dir + force entity (main-thread ext.buf tail) ---
 const CFG_DEF_ENT = 256000
 const CFG_CANON_DIR = 256512
+const CFG_FORCE_ENT = 257600
 # --- END WAVE4 config ---
 
 const TP_DIR_OFF = 0
@@ -148,7 +149,7 @@ import func cli_io::run 39
 import func cli_import::run 42
 
 # Exported entrypoint (last local function)
-export func nep::main 43
+export func nep::main 46
 
 import func writer_worker::exit_at 44
 
@@ -197,6 +198,7 @@ data seg 0 {
   ARG_QD_COL = "--qdrant-collection"
   ARG_QD_TO = "--qdrant-timeout-ms"
   ARG_SQ8_THR = "--sq8-fast-scan-threshold"
+  ARG_FORCE_ENT = "--force-entity"
   ARG_HELP = "--help"
   ARG_H = "-h"
   ARG_VERSION = "--version"
@@ -226,6 +228,7 @@ data seg 0 {
   ENV_QD_COL = "NEP_QDRANT_COLLECTION"
   ENV_CANON_DIR = "NEP_CANONICAL_DIR"
   ENV_DEF_ENT = "NEP_DEFAULT_ENTITY"
+  ENV_FORCE_ENT = "NEP_FORCE_ENTITY"
   DEF_ENT_FALLBACK = "default"
   ERR_CRLF = "nepd: invalid API key: environment variable contains CR or LF: "
   TXT_NL = "\n"
@@ -246,8 +249,9 @@ data seg 0 {
   DEFAULT_DB = "./nep.db"
   LOCALHOST = "localhost"
   TXT_VERSION = "nepd 0.3.0\n"
-  TXT_USAGE = "Usage:\n  nepd init [--db <path>]\n  nepd connect <claude-code|codex|cursor|agy|openmausbot|--all> [--dry-run] [--db <path>] [--server <url>]\n  nepd status [--db <path>] [--server <url>]\n  nepd doctor [--db <path>] [--server <url>]\n  nepd recall <entity_id|*> <query> [--limit N] [--db <path>] [--json]\n  nepd recall --all-entities <query> [--limit N] [--db <path>] [--json]\n      --limit: 1..100, default 8; at most 30 hits (the CLI searches full text only)\n  nepd save <entity_id> <text> [--tier core|preference|episodic|working] [--session <id>] [--db <path>]\n  nepd export [--db <path>] [--out <file>]\n  nepd import <file> [--db <path>] [--format nep|agentmemory] [--entity <id>] [--dry-run] [--pii-allow-ids <file>]\n  nepd serve [options]\n  nepd mcp [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd hook <session-start|pre-invocation|pre-compact|on-stop> [--db <path>] [--data-dir <dir>] [--entity <id>] [--server <url>] [--format <agy|claude|codex>]\n  nepd --help\n  nepd --version\n\nMCP: `nepd mcp` accepts the serve options below (--listen is ignored) and speaks line-delimited\nJSON-RPC 2.0 on stdin/stdout (diagnostics on stderr); the same tools are served over HTTP at POST /mcp.\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db for serve; $NEP_DB or ~/.local/share/nep/memory.db for mcp)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --canonical-dir <dir>       Canonical Markdown directory for MCP memory_sync_canonical (env: NEP_CANONICAL_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --sq8-fast-scan-threshold <n>  Sq8 fast-scan batch threshold, opt-in; 0 forces scalar (default: 0, env: NEP_SQ8_FAST_SCAN_THRESHOLD)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n  --recall-embed-deadline-ms <ms>  Per-request recall query-embedding deadline; slower recalls fall back to FTS5 (default: 800)\n  --breaker-cooldown-ms <ms>  Embedder circuit-breaker open time before a half-open retry (default: 30000)\n  --qdrant-url <url>          Optional Qdrant REST base URL (env: NEP_QDRANT_URL, key: NEP_QDRANT_API_KEY)\n  --qdrant-collection <name>  Qdrant collection name (env: NEP_QDRANT_COLLECTION)\n  --qdrant-timeout-ms <ms>    Qdrant request timeout (default: 2000)\n"
+  TXT_USAGE = "Usage:\n  nepd init [--db <path>]\n  nepd connect <claude-code|codex|cursor|agy|openmausbot|--all> [--dry-run] [--db <path>] [--server <url>]\n  nepd status [--db <path>] [--server <url>]\n  nepd doctor [--db <path>] [--server <url>]\n  nepd recall <entity_id|*> <query> [--limit N] [--db <path>] [--json]\n  nepd recall --all-entities <query> [--limit N] [--db <path>] [--json]\n      --limit: 1..100, default 8; at most 30 hits (the CLI searches full text only)\n  nepd save <entity_id> <text> [--tier core|preference|episodic|working] [--session <id>] [--db <path>]\n  nepd export [--db <path>] [--out <file>]\n  nepd import <file> [--db <path>] [--format nep|agentmemory] [--entity <id>] [--dry-run] [--pii-allow-ids <file>]\n  nepd serve [options]\n  nepd mcp [options]\n  nepd sync-canonical --dir <path> [--db <path>]\n  nepd hook <session-start|pre-invocation|pre-compact|on-stop> [--db <path>] [--data-dir <dir>] [--entity <id>] [--server <url>] [--format <agy|claude|codex>]\n  nepd --help\n  nepd --version\n\nMCP: `nepd mcp` accepts the serve options below (--listen is ignored) and speaks line-delimited\nJSON-RPC 2.0 on stdin/stdout (diagnostics on stderr); the same tools are served over HTTP at POST /mcp.\n\nServe options:\n  --db <path>                 Single SQLite DB path (default: ./nep.db for serve; $NEP_DB or ~/.local/share/nep/memory.db for mcp)\n  --data-dir <dir>            Multi-tenant SQLite directory (env: NEP_DATA_DIR)\n  --canonical-dir <dir>       Canonical Markdown directory for MCP memory_sync_canonical (env: NEP_CANONICAL_DIR)\n  --tenant-pool-size <1..16>  LRU open SQLite handle cap (default: 16)\n  --listen <host:port>        Bind address (default: 127.0.0.1:8080)\n  --debounce-ms <ms>          Debounce window in ms (default: 30000, env: NEP_DEBOUNCE_MS)\n  --debounce-max-msgs <n>     Debounce flush message count (default: 6, env: NEP_DEBOUNCE_MAX_MSGS)\n  --llm-provider <openai|gemini>  LLM extractor provider (env: NEP_LLM_PROVIDER)\n  --llm-url <url>             LLM endpoint URL (env: NEP_LLM_URL, key: NEP_LLM_API_KEY)\n  --llm-model <model>         LLM model name (env: NEP_LLM_MODEL)\n  --embed-provider <ollama|openai|gemini>  Embedding provider (env: NEP_EMBED_PROVIDER)\n  --embed-url <url>           Embedding endpoint URL (env: NEP_EMBED_URL, key: NEP_EMBED_API_KEY)\n  --embed-model <model>       Embedding model name (env: NEP_EMBED_MODEL)\n  --embed-codec <f32|sq8|f64> Vector BLOB codec (default: f32, env: NEP_EMBED_CODEC)\n  --sq8-fast-scan-threshold <n>  Sq8 fast-scan batch threshold, opt-in; 0 forces scalar (default: 0, env: NEP_SQ8_FAST_SCAN_THRESHOLD)\n  --connect-timeout-ms <ms>   Upstream connect timeout (default: 10000)\n  --http-timeout-ms <ms>      Upstream read/write timeout (default: 30000)\n  --ca-file <path>            Optional custom TLS CA PEM bundle (env: NEP_CA_FILE)\n  --recall-embed-deadline-ms <ms>  Per-request recall query-embedding deadline; slower recalls fall back to FTS5 (default: 800)\n  --breaker-cooldown-ms <ms>  Embedder circuit-breaker open time before a half-open retry (default: 30000)\n  --qdrant-url <url>          Optional Qdrant REST base URL (env: NEP_QDRANT_URL, key: NEP_QDRANT_API_KEY)\n  --qdrant-collection <name>  Qdrant collection name (env: NEP_QDRANT_COLLECTION)\n  --qdrant-timeout-ms <ms>    Qdrant request timeout (default: 2000)\n  --force-entity <id>         Pin all MCP/API entity_id values to <id>, overriding caller input including \"*\" (env: NEP_FORCE_ENTITY)\n"
   ERR_ARGS = "nepd: invalid arguments (run `nepd --help`)\n"
+  ERR_FORCE_ENT = "nepd: invalid --force-entity / NEP_FORCE_ENTITY (expected 1..256 chars of [A-Za-z0-9._-], no \".\", \"..\", or \"*\")\n"
   ERR_LISTEN = "nepd: invalid --listen address (expected <ipv4|localhost>:<port>)\n"
   ERR_URL = "nepd: invalid or SSRF-blocked upstream URL\n"
   ERR_QD = "nepd: invalid Qdrant configuration (need both --qdrant-url and --qdrant-collection; name [A-Za-z0-9_.-], max 62)\n"
@@ -371,8 +375,10 @@ proof auto rule=func_sig target=39 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=40 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=41 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=42 lo=1 hi=i64 witness=i64
-proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=43 lo=3 hi=i64,i64,i64 witness=i64
 proof auto rule=func_sig target=44 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=45 lo=1 hi=i64 witness=i64
+proof auto rule=func_sig target=nep::main lo=0 hi=0 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=12..=25 pre=owned post=owned
@@ -422,8 +428,10 @@ func_region_effect func=33 slot=34 pre=owned post=owned
 func_region_effect func=34 slot=0 pre=owned post=owned
 func_region_effect func=40 slots=0,34 pre=owned post=owned
 func_region_effect func=41 slot=0 pre=owned post=owned
-func_region_effect func=nep::main slots=0..=52 pre=owned post=owned
+func_region_effect func=43 slot=0 pre=owned post=owned
 func_region_effect func=44 slot=none pre=owned post=owned
+func_region_effect func=45 slot=0 pre=owned post=owned
+func_region_effect func=nep::main slots=0..=52 pre=owned post=owned
 
 # Func 19: write_seg(fd, seg_off, seg_len) -> 0
 Func 19
@@ -1487,7 +1495,127 @@ Block
 End
 End %alen
 
-# Func 41: nep::main() -> exit code
+# Func 43: read_env_raw_to_cli(name_off, name_len, max_out) -> value len (>=0) | -1 if unset | -2 if > max_out
+# Distinguishes unset (-1) from set-to-empty (0) so strict options like NEP_FORCE_ENTITY fail closed.
+Func 43
+local %noff = 0
+local %nlen = 1
+local %mout = 2
+local %i = 3
+local %ptr = 4
+local %vlen = 5
+%i = 0
+Block
+  Loop
+    $f45_lt = CmpLt %i %nlen
+    $f45_dn = MaskNot $f45_lt
+    BrIf $f45_dn 1
+    $f45_sp = Add %noff %i
+    $f45_b = ConstDataLoad u8x1 0 $f45_sp
+    $f45_dp = Add CLI_ENV_NAME_OFF %i
+    RegionStore u8x1 0 $f45_dp $f45_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f45_np = Add CLI_ENV_NAME_OFF %nlen
+$f45_z0 = Cast u8x1 0
+RegionStore u8x1 0 $f45_np $f45_z0
+
+$f45_enoff = ConstI64 CLI_ENV_NAME_OFF
+$f45_enlen = Add %nlen 1
+RegionLease u8x1 a=0 b=0
+$f45_nbuf = FfiBuf i64x1 a=0 b=ptr_nul c=$f45_enoff d=$f45_enlen
+%ptr = FfiCall i64x1 a=0 b=$f45_nbuf c=none d=none
+RegionEndLease u8x1 a=0 b=0
+
+$f45_unset = CmpEq %ptr 0
+If $f45_unset
+  Return -1
+End
+
+%vlen = FfiCall i64x1 a=1 b=%ptr c=none d=none
+$f45_v0 = CmpLt %vlen 1
+If $f45_v0
+  Return 0
+End
+$f45_v1 = CmpGt %vlen %mout
+If $f45_v1
+  Return -2
+End
+
+$f45_c0 = ConstI64 0
+$f45_vbuf = FfiBuf i64x1 a=0 b=ptr_mut c=$f45_c0 d=%vlen
+_ = FfiCall i64x1 a=2 b=$f45_vbuf c=%ptr d=%vlen
+End %vlen
+
+# Func 45: validate_strict_entity_cli(alen) -> 1 valid | 0 invalid
+# Strictly validates srv.cli_arg[0..alen): 1..=256 bytes of [A-Za-z0-9._-], no ".", no "..", no "*".
+Func 45
+local %alen = 0
+local %i = 1
+local %ch = 2
+local %prev = 3
+$f46_b0 = CmpLt %alen 1
+$f46_b1 = CmpGt %alen 256
+$f46_bad = MaskOr $f46_b0 $f46_b1
+If $f46_bad
+  Return 0
+End
+$f46_c0b = RegionLoad u8x1 0 0
+$f46_c0 = Cast $f46_c0b
+$f46_d0 = CmpEq $f46_c0 46
+$f46_l1 = CmpEq %alen 1
+$f46_is1 = MaskAnd $f46_d0 $f46_l1
+If $f46_is1
+  Return 0
+End
+%prev = 0
+%i = 0
+Block
+  Loop
+    $f46_lt = CmpLt %i %alen
+    $f46_dn = MaskNot $f46_lt
+    BrIf $f46_dn 1
+    $f46_b = RegionLoad u8x1 0 %i
+    %ch = Cast $f46_b
+    $f46_dp0 = CmpEq %ch 46
+    $f46_dp1 = CmpEq %prev 46
+    $f46_dd = MaskAnd $f46_dp0 $f46_dp1
+    If $f46_dd
+      Return 0
+    End
+    $f46_0a = CmpLt %ch 48
+    $f46_0b = CmpGt %ch 57
+    $f46_0n = MaskOr $f46_0a $f46_0b
+    $f46_isd = MaskNot $f46_0n
+    $f46_ua = CmpLt %ch 65
+    $f46_ub = CmpGt %ch 90
+    $f46_un = MaskOr $f46_ua $f46_ub
+    $f46_isu = MaskNot $f46_un
+    $f46_la = CmpLt %ch 97
+    $f46_lb = CmpGt %ch 122
+    $f46_ln = MaskOr $f46_la $f46_lb
+    $f46_isl = MaskNot $f46_ln
+    $f46_dsh = CmpEq %ch 45
+    $f46_und = CmpEq %ch 95
+    $f46_m1 = MaskOr $f46_isd $f46_isu
+    $f46_m2 = MaskOr $f46_isl $f46_dp0
+    $f46_m3 = MaskOr $f46_dsh $f46_und
+    $f46_m4 = MaskOr $f46_m1 $f46_m2
+    $f46_ok = MaskOr $f46_m4 $f46_m3
+    $f46_nok = MaskNot $f46_ok
+    If $f46_nok
+      Return 0
+    End
+    %prev = %ch
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1
+
+# Func 46: nep::main() -> exit code
 Func nep::main
 local %argc = 0
 local %alen = 1
@@ -1526,6 +1654,8 @@ local %qd_col_set = 33
 local %qd_key_set = 34
 local %qd_en = 35
 local %stop_at = 36
+local %force_set = 37
+local %force_ok = 38
 
 RegionNew u8x1 0 CLI_ARG_CAP
 Call nep_repo::init()
@@ -1672,6 +1802,9 @@ Call nep_ext::init()
 %has_llm_model = 0
 %has_emb_url = 0
 %has_emb_model = 0
+%force_set = 0
+%force_ok = 0
+Call 27(CFG_FORCE_ENT, 256, 0)
 %path_len = DEFAULT_DB.len
 Call 28(CFG_DB_DIR, DEFAULT_DB.off, DEFAULT_DB.len)
 
@@ -2030,6 +2163,24 @@ Else
   End
 End
 # --- /WAVE5B env ---
+
+# Optional strict entity pinning (env: NEP_FORCE_ENTITY; overridden by --force-entity below)
+%alen = Call 43(ENV_FORCE_ENT.off, ENV_FORCE_ENT.len, 256)
+$f79_ef_un = CmpEq %alen -1
+$f79_ef_set = MaskNot $f79_ef_un
+If $f79_ef_set
+  %force_set = 1
+  %force_ok = 0
+  $f79_ef_pos = CmpGt %alen 0
+  If $f79_ef_pos
+    %v = Call 45(%alen)
+    $f79_ef_ok = CmpEq %v 1
+    If $f79_ef_ok
+      Call 27(CFG_FORCE_ENT, 256, %alen)
+      %force_ok = 1
+    End
+  End
+End
 
 # Parse serve CLI flags (overrides env vars)
 %saw_db = 0
@@ -2731,6 +2882,34 @@ Block
     End
     # --- /WAVE5B flags ---
 
+    # --force-entity <id> (strictly validated; overrides NEP_FORCE_ENTITY)
+    $f79_um = CmpEq %matched 0
+    If $f79_um
+      $f79_ff = Call 20(%alen, ARG_FORCE_ENT.off, ARG_FORCE_ENT.len)
+      $f79_fm = CmpEq $f79_ff 1
+      If $f79_fm
+        %idx = Add %idx 1
+        $f79_nx = CmpLt %idx %argc
+        $f79_ms = MaskNot $f79_nx
+        If $f79_ms
+          Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
+          SysExit 2
+        End
+        %alen = SysArgv %idx 0 0 257
+        %v = Call 45(%alen)
+        $f79_bad = CmpEq %v 0
+        If $f79_bad
+          Call 19(2, ERR_FORCE_ENT.off, ERR_FORCE_ENT.len)
+          SysExit 2
+        End
+        Call 27(CFG_FORCE_ENT, 256, %alen)
+        %force_set = 1
+        %force_ok = 1
+        %idx = Add %idx 1
+        %matched = 1
+      End
+    End
+
     $f32_unk = CmpEq %matched 0
     If $f32_unk
       Call 19(2, ERR_ARGS.off, ERR_ARGS.len)
@@ -2738,6 +2917,15 @@ Block
     End
     Br 0
   End
+End
+
+# Fail-closed if NEP_FORCE_ENTITY was set to an empty/invalid value and not overridden by a valid --force-entity
+$f79_fset = CmpEq %force_set 1
+$f79_fnok = CmpEq %force_ok 0
+$f79_ferr = MaskAnd $f79_fset $f79_fnok
+If $f79_ferr
+  Call 19(2, ERR_FORCE_ENT.off, ERR_FORCE_ENT.len)
+  SysExit 2
 End
 
 # Fail-closed if both --db and --data-dir were explicitly supplied

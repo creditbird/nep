@@ -45,7 +45,7 @@ Các giải pháp bộ nhớ cho AI hiện nay thường rơi vào 3 nhóm:
 ## Tính năng cốt lõi
 
 - **Bộ nhớ 3 tầng**: Tóm tắt hồ sơ nóng đọc `O(1)` (Tầng 0), tri thức chuẩn chỉ-đọc đồng bộ từ Markdown qua SHA-256 (Tầng 1) và sự thật nguyên tử lưỡng thời gian kèm đồ thị 1-hop (Tầng 2).
-- **Truy xuất lai 0-LLM**: Định tuyến truy vấn Byte-DFA, tìm kiếm toàn văn SQLite FTS5 (hỗ trợ đầy đủ tiếng Việt có dấu/không dấu kể cả `đ`/`Đ -> d`), quét vector SIMD (`f32` / `Sq8` / `f64`), trộn RRF (`k=60`), tăng cường Hebbian, học phản hồi EMA và phai mờ theo tầng.
+- **Truy xuất lai 0-LLM**: Định tuyến truy vấn Byte-DFA, tìm kiếm toàn văn SQLite FTS5 (hỗ trợ đầy đủ tiếng Việt có dấu/không dấu kể cả `đ`/`Đ -> d`), quét vector SIMD (`f32` / `Sq8` / `f64`), trộn RRF (`k=60`), tăng cường Hebbian (trần `1.15` cho `episodic`/`working`), học phản hồi EMA và phai mờ theo tầng (`episodic`/`working` neo theo `created_at`; giữ nguyên độ bền cho `core`/`preference`).
 - **Đường ghi thông minh & bất đồng bộ**: Hàng đợi gom tin nhắn vụn (30 giây / 6 tin), trích xuất 3-trong-1 chỉ gọi 1 lần LLM (OpenAI-compatible / Gemini), nhúng vector qua Ollama/OpenAI/Gemini (tự hạ cấp về FTS5 khi offline) và luồng ghi SQLite WAL chuyên biệt (`0% SQLITE_BUSY`).
 - **Rào chắn an toàn tích hợp sẵn**: Chặn PII, số thẻ tín dụng (Luhn), API key và JWT trước khi lưu; thoát ký tự và bọc kết quả bằng thẻ XML chỉ-dữ-liệu để chống prompt injection.
 - **HTTP, MCP, CLI Hooks & C-ABI**: REST API, MCP qua `stdio` & Streamable HTTP (`POST /mcp`), bộ hook có sẵn cho Agent ([`plugins/nep/`](plugins/nep/)), pool đa khách hàng (multi-tenant), tùy chọn Qdrant và thư viện chia sẻ C-ABI (`libnep_core`).
@@ -170,6 +170,8 @@ Mặc định hook in JSON kiểu Antigravity (`agy`). Claude Code cần `--form
 | `nepd import <file> [--format nep\|agentmemory] [--entity <id>] [--pii-allow-ids <file>] [--dry-run]` | Nhập tệp JSON xuất từ NEP hoặc `agentmemory`. |
 
 **Tìm xuyên entity**: truyền `entity_id` `"*"` cho `POST /v1/recall`, MCP `memory_recall` hoặc `nepd recall` (hoặc `--all-entities`) để tìm trong mọi entity của tenant hiện tại. Mỗi kết quả mang `entity_id` thật (trong JSON và nhãn XML), cạnh đồ thị lấy theo đúng entity đó, không bao giờ vượt ranh giới tenant. `"*"` chỉ dùng để tìm; các thao tác ghi từ chối với lỗi `entity_id_star_is_recall_only`. Số đo độ trễ: [`benchmarks/RECALL_ALL_ENTITIES.md`](benchmarks/RECALL_ALL_ENTITIES.md).
+
+**Entity mặc định & ghim chặt entity (`--force-entity` / `NEP_FORCE_ENTITY`)**: đặt `NEP_DEFAULT_ENTITY` để chọn entity dự phòng khi client MCP bỏ trống `entity_id` (hành xử đồng nhất trên cả HTTP `POST /mcp` lẫn stdio `nepd mcp`). Với triển khai bộ nhớ dùng chung cần khóa chặt mọi client vào một entity duy nhất, truyền `--force-entity <id>` (ưu tiên hơn `NEP_FORCE_ENTITY`) cho `nepd serve` hoặc `nepd mcp`. Giá trị được kiểm tra chặt lúc khởi động (`[A-Za-z0-9._-]`, 1–256 byte; từ chối chuỗi rỗng, `.`, `..`, dấu phân cách đường dẫn hoặc `*` với mã thoát `2`). Khi bật, mọi `entity_id` client gửi lên hoặc bỏ trống — kể cả `"*"` ở `memory_recall` — đều bị ghi đè fail-closed về đúng entity đã ghim trên `memory_save`, `memory_recall`, `memory_get_context_bundle`, `memory_record_feedback`, `memory_invalidate_fact` và `memory_flush`.
 
 **Số kết quả**: `top_k` (HTTP), `limit` (MCP) và `--limit` (CLI) nhận 1–100, mặc định 8. Không có embedder thì trả tối đa **30** kết quả (số ứng viên full-text), có embedder thì tối đa **60** (thêm 30 ứng viên chỉ khớp vector). `nepd recall` chỉ tìm full-text nên tối đa là 30.
 

@@ -141,6 +141,13 @@ cmd_check() {
     exit 1
   fi
 
+  # Fma compiles to FMA3 on x86-64 and dies with SIGILL on CPUs that lack it.
+  # Every CI runner has FMA3, so the test suites cannot catch this.
+  if grep -rnE --include='*.rul' '=[[:space:]]*Fma([[:space:]]|$)' src; then
+    echo "error: Fma op found in src/; use Mul + Add (x86-64 baseline has no FMA3)." >&2
+    exit 1
+  fi
+
   echo "==> Checking ${#files[@]} Rul modules..."
   for f in "${files[@]}"; do
     if [[ ! -f "$f" ]]; then
@@ -397,6 +404,7 @@ cmd_e2e() {
   bash ./tests/wal_checkpoint_e2e.sh
   bash ./tests/graceful_stop_e2e.sh
   bash ./tests/durable_extraction_e2e.sh
+  bash ./tests/nep78_79_e2e.sh
 }
 
 usage() {

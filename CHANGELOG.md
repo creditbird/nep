@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `nepd serve` and `nepd mcp` accept `--force-entity <id>` and `NEP_FORCE_ENTITY` (the flag wins). Every tool call that takes an `entity_id` then uses the pinned entity, whatever the client sends, including `*`. An empty or invalid value stops startup with exit code 2 (#79).
+
+### Changed
+- Ranking of `episodic` and `working` memories now ages them from their creation time, so a recall hit no longer resets their decay, and the access boost is capped at 1.15 for both. `episodic` decay is also bounded: it never drops below 0.90 (#78).
+- `preference` decay is now bounded at 0.90 too, so a preference does not rank below an `episodic` memory of the same age, relevance and access count. Its rate (0.005 per day) and its anchor (last access) are unchanged. A preference nobody has used for a year now keeps 0.916 of its score instead of 0.161 (#78).
+- For `libnep_core` callers: `nep_score_final` now reads the creation time (unix seconds) from slot 6 of each candidate; 0 falls back to the last access time (#78).
+
+### Fixed
+- Recall no longer crashes with an illegal instruction on x86-64 CPUs without FMA3.
+- `nepd recall` now ranks with the current time, so its order matches HTTP and MCP (#78).
+
 ## [0.3.0] - 2026-12-28
 
 ### Changed

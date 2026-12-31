@@ -105,9 +105,9 @@ const SQ8_RERANK_K = 60
 const SQ8_BATCH_IDS_OFF = 512
 const STMT_LIST_ENTITIES = 15
 # entity_id "*" (recall across all entities): each star statement is its single-entity id + STMT_STAR_OFFSET.
-# Star SQL keeps the same parameter numbers (the entity parameter must equal '*') and returns entity_id as column 9.
+# Star SQL keeps the same parameter numbers (the entity parameter must equal '*') and returns entity_id as column 10 (created_at is column 9).
 const STMT_STAR_OFFSET = 16
-const STAR_COL_ENT = 9
+const STAR_COL_ENT = 10
 # Per-candidate owning entity (indexed by text slot) in the free slots 65..69: [u16 len][pad][256 B]
 const OFF_CAND_ENT = 532480
 const CAND_ENT_STRIDE = 264
@@ -189,10 +189,10 @@ data seg 0 {
   SQL_DDL_4 = "CREATE TABLE IF NOT EXISTS memory_edges(id INTEGER PRIMARY KEY AUTOINCREMENT,entity_id TEXT NOT NULL,subject_name TEXT NOT NULL,predicate TEXT NOT NULL,object_name TEXT NOT NULL,memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,valid_until TEXT DEFAULT NULL);CREATE INDEX IF NOT EXISTS idx_edges_lookup ON memory_edges(entity_id,subject_name,valid_until);CREATE INDEX IF NOT EXISTS idx_edges_reverse ON memory_edges(entity_id,object_name,valid_until);CREATE TABLE IF NOT EXISTS canonical_docs(doc_id TEXT PRIMARY KEY,category TEXT NOT NULL,title TEXT NOT NULL,content TEXT NOT NULL,content_normalized TEXT NOT NULL,file_hash TEXT NOT NULL,embedding BLOB DEFAULT NULL,updated_at INTEGER NOT NULL);CREATE VIRTUAL TABLE IF NOT EXISTS canonical_docs_fts USING fts5(title,content,content_normalized,category UNINDEXED,content='canonical_docs',content_rowid='rowid',tokenize='unicode61 remove_diacritics 2');CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_ai AFTER INSERT ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(rowid,title,content,content_normalized,category) VALUES(new.rowid,new.title,new.content,new.content_normalized,new.category);END;CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_ad AFTER DELETE ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(canonical_docs_fts,rowid,title,content,content_normalized,category) VALUES('delete',old.rowid,old.title,old.content,old.content_normalized,old.category);END;CREATE TRIGGER IF NOT EXISTS trg_canonical_docs_au AFTER UPDATE OF title,content,content_normalized ON canonical_docs BEGIN INSERT INTO canonical_docs_fts(canonical_docs_fts,rowid,title,content,content_normalized,category) VALUES('delete',old.rowid,old.title,old.content,old.content_normalized,old.category);INSERT INTO canonical_docs_fts(rowid,title,content,content_normalized,category) VALUES(new.rowid,new.title,new.content,new.content_normalized,new.category);END;CREATE TABLE IF NOT EXISTS extract_pending(episode_id INTEGER PRIMARY KEY,next_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0);CREATE INDEX IF NOT EXISTS idx_extract_pending_next ON extract_pending(next_at);"
   Q_HOT_SUM = "SELECT summary_text FROM entity_summaries WHERE entity_id = ?1"
   Q_CORE_MEMS = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from FROM memories WHERE entity_id = ?1 AND valid_until IS NULL AND tier = 'core' ORDER BY access_count DESC, id ASC LIMIT 20"
-  Q_FTS_ACTIVE = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts) FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND m.entity_id = ?2 AND m.valid_until IS NULL ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
-  Q_FTS_ALL = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts) FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND m.entity_id = ?2 ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
-  Q_VEC_ACTIVE = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding FROM memories WHERE entity_id = ?1 AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
-  Q_VEC_ALL = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding FROM memories WHERE entity_id = ?1 AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_FTS_ACTIVE = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts), m.created_at FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND m.entity_id = ?2 AND m.valid_until IS NULL ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
+  Q_FTS_ALL = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts), m.created_at FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND m.entity_id = ?2 ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
+  Q_VEC_ACTIVE = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding, created_at FROM memories WHERE entity_id = ?1 AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_VEC_ALL = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding, created_at FROM memories WHERE entity_id = ?1 AND embedding IS NOT NULL ORDER BY id ASC"
   Q_CANON_FTS = "SELECT d.doc_id, d.category, d.title, d.content, -bm25(canonical_docs_fts) FROM canonical_docs_fts JOIN canonical_docs d ON d.rowid = canonical_docs_fts.rowid WHERE canonical_docs_fts MATCH ?1 ORDER BY bm25(canonical_docs_fts) ASC, d.doc_id ASC LIMIT 5"
   Q_EDGES_ACTIVE = "SELECT id, subject_name, predicate, object_name, memory_id, valid_until FROM memory_edges WHERE entity_id = ?1 AND memory_id = ?2 AND valid_until IS NULL ORDER BY id ASC LIMIT 16"
   Q_EDGES_ALL = "SELECT id, subject_name, predicate, object_name, memory_id, valid_until FROM memory_edges WHERE entity_id = ?1 AND memory_id = ?2 ORDER BY id ASC LIMIT 16"
@@ -200,16 +200,16 @@ data seg 0 {
   Q_VEC_CNT_ALL = "SELECT COUNT(*) FROM memories WHERE entity_id = ?1 AND embedding IS NOT NULL"
   Q_VEC_SCAN_ACTIVE = "SELECT id, embedding FROM memories WHERE entity_id = ?1 AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
   Q_VEC_SCAN_ALL = "SELECT id, embedding FROM memories WHERE entity_id = ?1 AND embedding IS NOT NULL ORDER BY id ASC"
-  Q_MEM_BY_ID = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until FROM memories WHERE id = ?1 AND entity_id = ?2"
-  Q_FTS_ACTIVE_STAR = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts), m.entity_id FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND ?2 = '*' AND m.valid_until IS NULL ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
-  Q_FTS_ALL_STAR = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts), m.entity_id FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND ?2 = '*' ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
-  Q_VEC_ACTIVE_STAR = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding, entity_id FROM memories WHERE ?1 = '*' AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
-  Q_VEC_ALL_STAR = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding, entity_id FROM memories WHERE ?1 = '*' AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_MEM_BY_ID = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, NULL, created_at FROM memories WHERE id = ?1 AND entity_id = ?2"
+  Q_FTS_ACTIVE_STAR = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts), m.created_at, m.entity_id FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND ?2 = '*' AND m.valid_until IS NULL ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
+  Q_FTS_ALL_STAR = "SELECT m.id, m.fact_text, m.tier, m.access_count, m.last_accessed_at, m.feedback_weight, m.valid_from, m.valid_until, -bm25(memories_fts), m.created_at, m.entity_id FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND ?2 = '*' ORDER BY bm25(memories_fts) ASC, m.id ASC LIMIT 30"
+  Q_VEC_ACTIVE_STAR = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding, created_at, entity_id FROM memories WHERE ?1 = '*' AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
+  Q_VEC_ALL_STAR = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, embedding, created_at, entity_id FROM memories WHERE ?1 = '*' AND embedding IS NOT NULL ORDER BY id ASC"
   Q_VEC_CNT_ACTIVE_STAR = "SELECT COUNT(*) FROM memories WHERE ?1 = '*' AND valid_until IS NULL AND embedding IS NOT NULL"
   Q_VEC_CNT_ALL_STAR = "SELECT COUNT(*) FROM memories WHERE ?1 = '*' AND embedding IS NOT NULL"
   Q_VEC_SCAN_ACTIVE_STAR = "SELECT id, embedding FROM memories WHERE ?1 = '*' AND valid_until IS NULL AND embedding IS NOT NULL ORDER BY id ASC"
   Q_VEC_SCAN_ALL_STAR = "SELECT id, embedding FROM memories WHERE ?1 = '*' AND embedding IS NOT NULL ORDER BY id ASC"
-  Q_MEM_BY_ID_STAR = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, NULL, entity_id FROM memories WHERE id = ?1 AND ?2 = '*'"
+  Q_MEM_BY_ID_STAR = "SELECT id, fact_text, tier, access_count, last_accessed_at, feedback_weight, valid_from, valid_until, NULL, created_at, entity_id FROM memories WHERE id = ?1 AND ?2 = '*'"
   LBL_ENT = " | entity "
   J_HIT_ENT = ",\"entity_id\":\""
   ENV_SQ8_THR = "NEP_SQ8_FAST_SCAN_THRESHOLD"
@@ -1979,6 +1979,7 @@ local %sq8_use = 48
 local %star = 49
 local %cent = 50
 local %clen = 51
+local %created_at = 52
 
 %q_dim = BitAnd %packed 65535
 # --- WAVE4: optional Qdrant hit list (ids at nep.top_k[512..], score*1e6 at nep.top_k[576..]); count in packed bits 32..39 ---
@@ -2099,6 +2100,7 @@ If $fn18_f49_has_fq
           %last_at = Call sqlitx::column_int64(%stmt, 4)
           $fn18_f49_fb = Call f64x1 sqlitx::column_double(%stmt, 5)
           $fn18_f49_bm25 = Call f64x1 sqlitx::column_double(%stmt, 8)
+          %created_at = Call sqlitx::column_int64(%stmt, 9)
           $fn18_f49_vut = Call sqlitx::column_type(%stmt, 7)
           %is_sup = 1
           $fn18_f49_vunull = CmpEq $fn18_f49_vut SQLITE_NULL
@@ -2123,9 +2125,11 @@ If $fn18_f49_has_fq
           $fn18_t_77 = Add %id_off 5
           RegionStore i64x1 10 $fn18_t_77 0
           $fn18_t_78 = Add %id_off 6
-          RegionStore i64x1 10 $fn18_t_78 %is_sup
+          RegionStore i64x1 10 $fn18_t_78 %created_at
           $fn18_t_79 = Add %id_off 7
-          RegionStore i64x1 10 $fn18_t_79 %n_fts
+          $fn18_m7_s1 = Shl %is_sup 16
+          $fn18_m7_v1 = BitOr $fn18_m7_s1 %n_fts
+          RegionStore i64x1 10 $fn18_t_79 $fn18_m7_v1
 
           RegionStore f64x1 11 %sc_off $fn18_f49_z0
           $fn18_t_80 = Add %sc_off 1
@@ -2335,6 +2339,7 @@ If $fn18_f49_do_vec
                 %acc = Call sqlitx::column_int64(%stmt, 3)
                 %last_at = Call sqlitx::column_int64(%stmt, 4)
                 $fn18_f49_fb_2 = Call f64x1 sqlitx::column_double(%stmt, 5)
+                %created_at = Call sqlitx::column_int64(%stmt, 9)
                 $fn18_f49_vut_2 = Call sqlitx::column_type(%stmt, 7)
                 %is_sup = 1
                 $fn18_t_90 = CmpEq $fn18_f49_vut_2 SQLITE_NULL
@@ -2356,9 +2361,11 @@ If $fn18_f49_do_vec
                 $fn18_t_95 = Add %id_off 5
                 RegionStore i64x1 10 $fn18_t_95 0
                 $fn18_t_96 = Add %id_off 6
-                RegionStore i64x1 10 $fn18_t_96 %is_sup
+                RegionStore i64x1 10 $fn18_t_96 %created_at
                 $fn18_t_97 = Add %id_off 7
-                RegionStore i64x1 10 $fn18_t_97 %n_total
+                $fn18_m7_s2 = Shl %is_sup 16
+                $fn18_m7_v2 = BitOr $fn18_m7_s2 %n_total
+                RegionStore i64x1 10 $fn18_t_97 $fn18_m7_v2
                 RegionStore f64x1 11 %sc_off $fn18_f49_cos
                 $fn18_t_98 = Add %sc_off 1
                 RegionStore f64x1 11 $fn18_t_98 $fn18_f49_z1
@@ -2410,6 +2417,7 @@ If $fn18_f49_do_vec
                   %acc = Call sqlitx::column_int64(%stmt, 3)
                   %last_at = Call sqlitx::column_int64(%stmt, 4)
                   $fn18_f49_fb_3 = Call f64x1 sqlitx::column_double(%stmt, 5)
+                  %created_at = Call sqlitx::column_int64(%stmt, 9)
                   $fn18_f49_vut_3 = Call sqlitx::column_type(%stmt, 7)
                   %is_sup = 1
                   $fn18_t_104 = CmpEq $fn18_f49_vut_3 SQLITE_NULL
@@ -2431,9 +2439,11 @@ If $fn18_f49_do_vec
                   $fn18_t_109 = Add %id_off 5
                   RegionStore i64x1 10 $fn18_t_109 0
                   $fn18_t_110 = Add %id_off 6
-                  RegionStore i64x1 10 $fn18_t_110 %is_sup
+                  RegionStore i64x1 10 $fn18_t_110 %created_at
                   $fn18_t_111 = Add %id_off 7
-                  RegionStore i64x1 10 $fn18_t_111 %min_idx
+                  $fn18_m7_s3 = Shl %is_sup 16
+                  $fn18_m7_v3 = BitOr $fn18_m7_s3 %min_idx
+                  RegionStore i64x1 10 $fn18_t_111 $fn18_m7_v3
                   RegionStore f64x1 11 %sc_off $fn18_f49_cos
                   $fn18_t_112 = Add %sc_off 1
                   RegionStore f64x1 11 $fn18_t_112 $fn18_f49_z1
@@ -2488,7 +2498,8 @@ Block
     %hit_ecnt = 0
 
     $star_tsp = Add %id_off 7
-    %tslot = RegionLoad i64x1 10 $star_tsp
+    $star_m7a = RegionLoad i64x1 10 $star_tsp
+    %tslot = BitAnd $star_m7a 65535
     $star_co = Mul %tslot CAND_ENT_STRIDE
     %cent = Add OFF_CAND_ENT $star_co
     $star_single = CmpEq %star 0
@@ -2681,10 +2692,10 @@ Block
     %id_off = Mul %cidx 8
     $fn18_t_127 = Add %id_off 1
     %tcode = RegionLoad i64x1 10 $fn18_t_127
-    $fn18_t_128 = Add %id_off 6
-    %is_sup = RegionLoad i64x1 10 $fn18_t_128
     $fn18_t_129 = Add %id_off 7
-    %tslot = RegionLoad i64x1 10 $fn18_t_129
+    $fn18_m7b = RegionLoad i64x1 10 $fn18_t_129
+    %is_sup = ShrU $fn18_m7b 16
+    %tslot = BitAnd $fn18_m7b 65535
     $fn18_t_130 = Shl %tcode 16
     $fn18_f49_pk1 = BitOr %tslot $fn18_t_130
     $fn18_t_131 = Shl %is_sup 20
@@ -2819,10 +2830,10 @@ Block
     $fn18_f49_fr = RegionLoad i64x1 10 $fn18_t_141
     $fn18_t_142 = Add %id_off 5
     $fn18_f49_vr = RegionLoad i64x1 10 $fn18_t_142
-    $fn18_t_143 = Add %id_off 6
-    %is_sup = RegionLoad i64x1 10 $fn18_t_143
     $fn18_t_144 = Add %id_off 7
-    %tslot = RegionLoad i64x1 10 $fn18_t_144
+    $fn18_m7c = RegionLoad i64x1 10 $fn18_t_144
+    %is_sup = ShrU $fn18_m7c 16
+    %tslot = BitAnd $fn18_m7c 65535
 
     $fn18_f49_cos_2 = RegionLoad f64x1 11 %sc_off
     $fn18_t_145 = Add %sc_off 1
@@ -3345,6 +3356,7 @@ local %sc_off = 21
 local %is_sq8 = 22
 local %star = 23
 local %mstmt = 24
+local %created_at = 25
 
 %route = ShrU %route_nfts 16
 %n_fts = BitAnd %route_nfts 65535
@@ -3501,6 +3513,7 @@ Block
       %acc = Call sqlitx::column_int64(%mstmt, 3)
       %last_at = Call sqlitx::column_int64(%mstmt, 4)
       $f61_fb = Call f64x1 sqlitx::column_double(%mstmt, 5)
+      %created_at = Call sqlitx::column_int64(%mstmt, 9)
       $f61_vut = Call sqlitx::column_type(%mstmt, 7)
       %is_sup = 1
       $f61_vun = CmpEq $f61_vut SQLITE_NULL
@@ -3515,13 +3528,15 @@ Block
       $f61_i5 = Add %id_off 5
       $f61_i6 = Add %id_off 6
       $f61_i7 = Add %id_off 7
+      $f61_m7s = Shl %is_sup 16
+      $f61_m7v = BitOr $f61_m7s %k
       RegionStore i64x1 10 $f61_i1 %tcode
       RegionStore i64x1 10 $f61_i2 %acc
       RegionStore i64x1 10 $f61_i3 %last_at
       RegionStore i64x1 10 $f61_i4 0
       RegionStore i64x1 10 $f61_i5 0
-      RegionStore i64x1 10 $f61_i6 %is_sup
-      RegionStore i64x1 10 $f61_i7 %k
+      RegionStore i64x1 10 $f61_i6 %created_at
+      RegionStore i64x1 10 $f61_i7 $f61_m7v
       $f61_s1 = Add %sc_off 1
       $f61_s2 = Add %sc_off 2
       $f61_s3 = Add %sc_off 3

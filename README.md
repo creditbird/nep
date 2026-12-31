@@ -45,7 +45,7 @@ AI memory setups today fall into three groups:
 ## Features
 
 - **Three-tier memory**: `O(1)` hot entity summaries (Tier 0), read-only Markdown policies/SOPs synced via SHA-256 (Tier 1), and bi-temporal atomic facts with 1-hop graph edges (Tier 2).
-- **Zero-LLM hybrid recall**: deterministic Byte-DFA query routing, SQLite FTS5 (full Vietnamese & diacritics folding including `đ`/`Đ -> d`), SIMD cosine search (`f32` / `Sq8` / `f64`), RRF (`k=60`), Hebbian boost, EMA feedback, and tiered decay.
+- **Zero-LLM hybrid recall**: deterministic Byte-DFA query routing, SQLite FTS5 (full Vietnamese & diacritics folding including `đ`/`Đ -> d`), SIMD cosine search (`f32` / `Sq8` / `f64`), RRF (`k=60`), Hebbian boost (capped at `1.15` for `episodic`/`working`), EMA feedback, and tiered decay (`created_at`-anchored for `episodic`/`working`; `core`/`preference` remain durable).
 - **Smart async writes**: sliding-window debounce queue (30 s / 6 messages), 1-call structured LLM extraction (OpenAI-compatible / Gemini), Ollama/OpenAI/Gemini embeddings with offline FTS5 fallback, and a dedicated single-writer SQLite WAL task (`0% SQLITE_BUSY`).
 - **Built-in safety guardrails**: blocks PII, credit cards (Luhn), API keys, and JWTs before storage; escapes and wraps recalled facts in XML data-only tags to mitigate prompt injection.
 - **Dual-head HTTP & MCP + CLI hooks**: REST API, MCP over `stdio` and Streamable HTTP (`POST /mcp`), drop-in agent hooks ([`plugins/nep/`](plugins/nep/)), multi-tenant WAL pool, optional Qdrant adapter, and a C-ABI shared library (`libnep_core`).
@@ -170,6 +170,8 @@ Hooks print Antigravity (`agy`) JSON by default. Claude Code needs `--format cla
 | `nepd import <file> [--format nep\|agentmemory] [--entity <id>] [--pii-allow-ids <file>] [--dry-run]` | Imports a NEP or `agentmemory` JSON export. |
 
 **Recall across entities**: pass `entity_id` `"*"` to `POST /v1/recall`, MCP `memory_recall` or `nepd recall` (also `--all-entities`) to search every entity of the current tenant. Each hit carries its real `entity_id` in JSON and in the XML label, edges come from that entity, and tenant boundaries are never crossed. `"*"` is recall-only; writes reject it with `entity_id_star_is_recall_only`. Latency: [`benchmarks/RECALL_ALL_ENTITIES.md`](benchmarks/RECALL_ALL_ENTITIES.md).
+
+**Entity defaults & strict entity pinning (`--force-entity` / `NEP_FORCE_ENTITY`)**: set `NEP_DEFAULT_ENTITY` to choose the fallback entity when MCP clients omit `entity_id` (behaves identically on HTTP `POST /mcp` and stdio `nepd mcp`). For shared-memory deployments where all clients must stay inside one bucket, pass `--force-entity <id>` (takes precedence over `NEP_FORCE_ENTITY`) to `nepd serve` or `nepd mcp`. Values are validated strictly at startup (`[A-Za-z0-9._-]`, 1–256 bytes, rejecting empty strings, `.`, `..`, path separators, or `*` with exit code `2`). When enabled, every caller-supplied or omitted `entity_id` — including `"*"` on `memory_recall` — is rewritten fail-closed to the pinned entity across `memory_save`, `memory_recall`, `memory_get_context_bundle`, `memory_record_feedback`, `memory_invalidate_fact`, and `memory_flush`.
 
 **Result count**: `top_k` (HTTP), `limit` (MCP) and `--limit` (CLI) accept 1–100 and default to 8. At most **30** hits come back without an embedder (the full-text candidates), and at most **60** with one (30 more vector-only candidates). `nepd recall` searches full text only, so it tops out at 30.
 

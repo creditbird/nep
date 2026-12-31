@@ -1,6 +1,6 @@
 # NEP Core Module: SIMD Vector Math, L2 Normalization, Blob Codec & Sq8 Rerank (CAP_NONE)
 # Regions: imports nep.scratch_a (0); exports nep.vec_query (1), nep.vec_cand (2), nep.vec_scores (3).
-# Columnar SIMD leaf kernels use RegionColumn f64x8 + Mul/Fma/Add + RegionColumnStore +
+# Columnar SIMD leaf kernels use RegionColumn f64x8 + Mul/Add + RegionColumnStore +
 # ReduceSum + AssertContract (pol=simd) for bit-exact Tier 0 == Native AOT parity.
 cap NONE
 default fg=1 pol=simd
@@ -722,13 +722,14 @@ $f9_out = AssertContract f64x1 fg=1 pol=simd $f9_sum
 Return f64x1 $f9_out
 End
 
-# Func 10: _k_dot8_q_scores(padded_dim: i64) -> f64 (Fma + Add + RegionColumnStore + ReduceSum)
+# Func 10: _k_dot8_q_scores(padded_dim: i64) -> f64 (Mul + Add + RegionColumnStore + ReduceSum)
 Func f64x1 10
 $f10_n = LocalGet i64x1 0
 $f10_q = RegionColumn f64x8 fg=1 pol=simd 1 $f10_n
 $f10_c = RegionColumn f64x8 fg=1 pol=simd 3 $f10_n
 $f10_z = ConstF64 f64x1 fg=1 pol=simd const=0.0
-$f10_prod = Fma f64x8 fg=1 pol=simd $f10_q $f10_c $f10_z
+$f10_prod_m = Mul f64x8 fg=1 pol=simd $f10_q $f10_c
+$f10_prod = Add f64x8 fg=1 pol=simd $f10_prod_m $f10_z
 $f10_acc = Add f64x8 fg=1 pol=simd $f10_prod $f10_z
 RegionColumnStore f64x8 fg=1 pol=simd 3 $f10_n $f10_acc
 $f10_sum = ReduceSum f64x1 fg=1 pol=simd $f10_acc
@@ -1112,7 +1113,8 @@ Block
     If $f15_nfin
       Return -4
     End
-    $f15_ns = Fma f64x1 $f15_x $f15_x %norm_sq
+    $f15_ns_m = Mul f64x1 $f15_x $f15_x
+    $f15_ns = Add f64x1 $f15_ns_m %norm_sq
     %norm_sq = $f15_ns
     %i = Add %i 1
     Br 0
@@ -1507,7 +1509,8 @@ Block
         $f18_qv = RegionLoad f64x1 1 %d
         $f18_ci2 = Add %base %d
         $f18_cv2 = RegionLoad f64x1 2 $f18_ci2
-        $f18_na = Fma f64x1 $f18_qv $f18_cv2 %acc
+        $f18_na_m = Mul f64x1 $f18_qv $f18_cv2
+        $f18_na = Add f64x1 $f18_na_m %acc
         %acc = $f18_na
         %d = Add %d 1
         Br 0
@@ -1671,11 +1674,13 @@ Block
           If $f19_is_neg
             $f19_qis = Sub $f19_qi 256
             $f19_qfs = Cast f64x1 $f19_qis
-            $f19_na_s = Fma f64x1 $f19_qv2 $f19_qfs %acc
+            $f19_na_s_m = Mul f64x1 $f19_qv2 $f19_qfs
+            $f19_na_s = Add f64x1 $f19_na_s_m %acc
             %acc = $f19_na_s
           Else
             $f19_qfp = Cast f64x1 $f19_qi
-            $f19_na_p = Fma f64x1 $f19_qv2 $f19_qfp %acc
+            $f19_na_p_m = Mul f64x1 $f19_qv2 $f19_qfp
+            $f19_na_p = Add f64x1 $f19_na_p_m %acc
             %acc = $f19_na_p
           End
           %d = Add %d 1
@@ -1824,7 +1829,8 @@ Block
               BrIf $f19_dn0e 1
               $f19_q0e = RegionLoad f64x1 1 %d
               $f19_c0e = RegionLoad f64x1 2 %d
-              $f19_a0e = Fma f64x1 $f19_q0e $f19_c0e %acc
+              $f19_a0e_m = Mul f64x1 $f19_q0e $f19_c0e
+              $f19_a0e = Add f64x1 $f19_a0e_m %acc
               %acc = $f19_a0e
               %d = Add %d 1
               Br 0
@@ -1884,7 +1890,8 @@ Block
               $f19_qne = RegionLoad f64x1 1 %d
               $f19_ine = Add %base %d
               $f19_cne = RegionLoad f64x1 2 $f19_ine
-              $f19_ane = Fma f64x1 $f19_qne $f19_cne %acc
+              $f19_ane_m = Mul f64x1 $f19_qne $f19_cne
+              $f19_ane = Add f64x1 $f19_ane_m %acc
               %acc = $f19_ane
               %d = Add %d 1
               Br 0
