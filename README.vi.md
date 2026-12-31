@@ -58,11 +58,11 @@ Tải từ [GitHub Releases](https://github.com/creditbird/nep/releases/latest) 
 
 | Nền tảng | Tệp nhị phân | Mức kiểm chứng |
 | :--- | :--- | :--- |
-| Linux `x86_64` | `nepd-x86_64` | Kiểm thử CI + E2E đầy đủ |
+| Linux `x86_64` (CPU có AVX) | `nepd-x86_64` | Kiểm thử CI + E2E đầy đủ |
 | Linux `aarch64` | `nepd-aarch64` | Kiểm đầy đủ bằng CI + E2E (runner arm64 thật) |
 | macOS Apple Silicon | — (tự build từ mã nguồn) | CI chỉ build + smoke test; hỗ trợ một phần ([#25](https://github.com/creditbird/nep/issues/25)) |
 | Windows `x86_64` | — | Chưa hỗ trợ ([#21](https://github.com/creditbird/nep/issues/21)) |
-| Thư viện C-ABI (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 83/83 bài kiểm tra C-ABI |
+| Thư viện C-ABI (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 86/86 bài kiểm tra C-ABI |
 
 Yêu cầu máy có sẵn `libsqlite3` và `libssl`/`libcrypto` (OpenSSL 3).
 
@@ -242,7 +242,7 @@ Xuất 9 hàm trả về `rul_abi_result_t` (bắt lỗi biên fail-closed `-1..
 | `nepd hook pre-invocation` (khởi động lạnh, có DB) | `6.76 ms` | `7.95 ms` | Gồm toàn bộ `fork` + `exec` + truy xuất lai (120 lượt) |
 | `nepd hook on-stop` (khởi động lạnh, 2 bước) | `6.19 ms` | `8.88 ms` | Gồm toàn bộ `fork` + `exec` + lọc PII + ghi SQLite |
 
-Kiểm chứng tự động: `24/24` kiểm tra tĩnh `O(N)`, `108/108` kiểm thử song song `Tier 0 == Native AOT` khớp từng bit, `83/83` bài kiểm tra C-ABI và bộ E2E HTTP/MCP/Hook đầy đủ.
+Kiểm chứng tự động: `24/24` kiểm tra tĩnh `O(N)`, `111/111` kiểm thử song song `Tier 0 == Native AOT` khớp từng bit, `86/86` bài kiểm tra C-ABI và bộ E2E HTTP/MCP/Hook đầy đủ.
 
 ### Truy xuất LongMemEval-S (`n = 470`, chi phí API `$0`)
 

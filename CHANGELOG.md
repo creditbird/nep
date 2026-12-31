@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-01
+
 ### Added
 - `nepd serve` and `nepd mcp` accept `--force-entity <id>` and `NEP_FORCE_ENTITY` (the flag wins). Every tool call that takes an `entity_id` then uses the pinned entity, whatever the client sends, including `*`. An empty or invalid value stops startup with exit code 2 (#79).
 
@@ -16,8 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - For `libnep_core` callers: `nep_score_final` now reads the creation time (unix seconds) from slot 6 of each candidate; 0 falls back to the last access time (#78).
 
 ### Fixed
-- Recall no longer crashes with an illegal instruction on x86-64 CPUs without FMA3.
+- Recall no longer crashes with an illegal instruction on x86-64 CPUs without FMA3. The `x86_64` build still needs AVX.
 - `nepd recall` now ranks with the current time, so its order matches HTTP and MCP (#78).
+
+### Known limitations
+- `NEP_FORCE_ENTITY` covers `nepd serve` and `nepd mcp` only. CLI commands and `nepd hook` ignore it, so pass `--entity <id>` to hooks. On a pinned server, `memory_list_entities` still lists every entity, without their content (#81).
+- The limitations listed under 0.3.0 still apply.
 
 ## [0.3.0] - 2026-12-28
 
@@ -161,7 +167,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Async Extraction & Multi-Tenancy**: Sliding-window debounce queue (`30 s` / `6` messages / `session_end`), 1-call structured LLM extractor (OpenAI-compatible & Gemini), HTTP/TLS embedding client (Ollama / OpenAI / Gemini) with SSRF guards, secret zeroization, circuit breaker & offline FTS5 fallback, and multi-tenant LRU SQLite WAL pool (`--data-dir`, `X-Tenant-Id`).
 - **MCP Server, CLI Hooks, Qdrant & C-ABI**: Dual-transport MCP server (`nepd mcp` over `stdio` and `POST /mcp` Streamable HTTP, 5 tools), CLI lifecycle hooks (`nepd hook session-start|pre-invocation|on-stop`) with ready-made plugin in `plugins/nep/`, optional Qdrant REST adapter, `RLFX v1` C-ABI shared library (`libnep_core.so` + `nep_core.h`, `83/83` boundary checks), and 4-target AOT release binaries (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`).
 
-[Unreleased]: https://github.com/creditbird/nep/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/creditbird/nep/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/creditbird/nep/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/creditbird/nep/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/creditbird/nep/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/creditbird/nep/compare/v0.2.2...v0.2.3

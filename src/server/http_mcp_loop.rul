@@ -444,7 +444,7 @@ data seg 0 {
   S_SEG_V1 = "v1"
   S_SEG_CTX = "context"
   S_H_XTENANT = "x-tenant-id"
-  S_HEALTH_JSON = "{\"status\":\"ok\",\"engine\":\"nep\",\"version\":\"0.3.0\"}"
+  S_HEALTH_JSON = "{\"status\":\"ok\",\"engine\":\"nep\",\"version\":\"0.3.1\"}"
   S_ERR_OVF = "{\"error\":\"response_too_large\",\"status\":500}"
   S_MCP_MIN_HEAD = "POST /mcp HTTP/1.1\r\nContent-Type: application/json\r\n\r\n"
 }

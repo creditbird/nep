@@ -58,11 +58,11 @@ Grab the latest release from [GitHub Releases](https://github.com/creditbird/nep
 
 | Platform | Binary | Verification |
 | :--- | :--- | :--- |
-| Linux `x86_64` | `nepd-x86_64` | Full CI + E2E verified |
+| Linux `x86_64` (CPU with AVX) | `nepd-x86_64` | Full CI + E2E verified |
 | Linux `aarch64` | `nepd-aarch64` | Full CI + E2E verified (native arm64 runner) |
 | macOS Apple Silicon | — (build from source) | CI build + smoke test only; partial ([#25](https://github.com/creditbird/nep/issues/25)) |
 | Windows `x86_64` | — | Not supported yet ([#21](https://github.com/creditbird/nep/issues/21)) |
-| C-ABI Library (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 83/83 C-ABI checks |
+| C-ABI Library (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 86/86 C-ABI checks |
 
 Requires `libsqlite3` and `libssl`/`libcrypto` (OpenSSL 3) on the host.
 
@@ -242,7 +242,7 @@ Measured with the `nepd 0.2.1` `x86_64` binary built by CI (Rul `1.3.1`, `570.2 
 | `nepd hook pre-invocation` (cold start, seeded DB) | `6.76 ms` | `7.95 ms` | Full `fork` + `exec` + hybrid recall (120 runs) |
 | `nepd hook on-stop` (cold start, 2 steps) | `6.19 ms` | `8.88 ms` | Full `fork` + `exec` + PII check + SQLite write |
 
-Verification suite: `24/24` static `O(N)` module checks, `108/108` bit-exact `Tier 0 == Native AOT` differential assertions, `83/83` C-ABI checks, and full HTTP/MCP/Hook E2E tests.
+Verification suite: `24/24` static `O(N)` module checks, `111/111` bit-exact `Tier 0 == Native AOT` differential assertions, `86/86` C-ABI checks, and full HTTP/MCP/Hook E2E tests.
 
 ### LongMemEval-S Retrieval (`n = 470`, `$0` API cost)
 
