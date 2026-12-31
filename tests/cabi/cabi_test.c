@@ -176,11 +176,11 @@ static void test_scorer(void) {
   rul_slice_mut_t k = mut(topk, sizeof topk);
   rul_abi_result_t r = nep_score_final(&i, &s, &k, 7, now, 10);
   CHECK(r.status == 0 && (int64_t)r.bits == 6, "score n st=%d bits=%lld", r.status, (long long)r.bits);
-  const int64_t want[6] = {4, 0, 2, 1, 6, 3};
+  const int64_t want[6] = {4, 0, 1, 2, 6, 3};
   for (int j = 0; j < 6; j++)
     CHECK(topk[j] == want[j], "score rank[%d]=%lld want %lld", j, (long long)topk[j], (long long)want[j]);
   CHECK(sc[5 * 4 + 3] == 0.0, "score excluded final=%g", sc[5 * 4 + 3]);
-  CHECK(sc[0 * 4 + 3] > sc[2 * 4 + 3] && sc[2 * 4 + 3] > sc[1 * 4 + 3] && sc[1 * 4 + 3] > sc[3 * 4 + 3],
+  CHECK(sc[0 * 4 + 3] > sc[1 * 4 + 3] && sc[1 * 4 + 3] > sc[2 * 4 + 3] && sc[2 * 4 + 3] > sc[3 * 4 + 3],
         "score tier decay order");
 
   /* NEP #78: created_at anchor (+6) and 1.15 Hebbian cap on episodic/working; durable preference */
@@ -201,6 +201,19 @@ static void test_scorer(void) {
   CHECK(r.status == 0 && (int64_t)r.bits == 4 && topk[0] == 3 && topk[1] == 1 && topk[2] == 0 && topk[3] == 2,
         "nep78 order %lld %lld %lld %lld", (long long)topk[0], (long long)topk[1], (long long)topk[2], (long long)topk[3]);
   CHECK(sc[0 * 4 + 3] == sc[2 * 4 + 3], "nep78 episodic hebbian cap");
+
+  /* preference stays above episodic when both are 365 days old */
+  memset(ids, 0, sizeof ids);
+  memset(sc, 0, sizeof sc);
+  memset(topk, 0, sizeof topk);
+  const int64_t year_now = 40000000, year_old = year_now - 365 * 86400;
+  set_cand(ids, sc, 0, 400, 2, 0, year_old, 1, 0, 0.0, 0.5);
+  ids[0 * 8 + 6] = year_old;
+  set_cand(ids, sc, 1, 401, 1, 0, year_old, 1, 0, 0.0, 0.5);
+  ids[1 * 8 + 6] = year_old;
+  r = nep_score_final(&i, &s, &k, 2, year_now, 2);
+  CHECK(r.status == 0 && (int64_t)r.bits == 2 && topk[0] == 1 && topk[1] == 0,
+        "preference above episodic at 365d %lld %lld", (long long)topk[0], (long long)topk[1]);
 
   /* top_k_limit truncates */
   memset(ids, 0, sizeof ids);

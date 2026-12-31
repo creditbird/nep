@@ -167,7 +167,7 @@ End
 #   +7 caller metadata (unused by scorer).
 # Formula: RRF(k=60) * hebb * (0.5 + clamp(fb,0,1)) * decay
 #   - core (0):       hebb = 1 + 0.15*ln(1+ac), decay = 1.0
-#   - preference (1): hebb = 1 + 0.15*ln(1+ac), decay = exp(-0.005 * days_since(last_accessed_at))
+#   - preference (1): hebb = 1 + 0.15*ln(1+ac), decay = 1 - 0.10*(1 - exp(-0.005 * days_since(last_accessed_at)))
 #   - episodic (2):   hebb = min(1 + 0.15*ln(1+ac), 1.15), decay = 1 - 0.10*(1 - exp(-0.02 * days_since(created_at)))
 #   - working (3):    hebb = min(1 + 0.15*ln(1+ac), 1.15), decay = exp(-0.15 * days_since(created_at))
 # Excludes RRF == 0. Emits candidate indices to nep.top_k sorted by:
@@ -328,7 +328,7 @@ Block
 
       # Tiered decay:
       #   core (0):       1.0
-      #   preference (1): exp(-0.005 * max(now - last_accessed, 0) / 86400.0)
+      #   preference (1): 1.0 - 0.10 * (1.0 - exp(-0.005 * max(now - last_accessed, 0) / 86400.0))
       #   working (3):    exp(-0.15  * max(now - created_at, 0) / 86400.0)
       #   episodic (2):   1.0 - 0.10 * (1.0 - exp(-0.02 * max(now - created_at, 0) / 86400.0))
       If $f2_t0
@@ -359,10 +359,8 @@ Block
           $f2_arg_p = Mul f64x1 %lam $f2_days
           $f2_arg = Sub f64x1 $f2_c0 $f2_arg_p
           $f2_ex = Exp f64x1 $f2_arg
-          $f2_not_t1 = MaskNot $f2_t1
-          $f2_not_t3 = MaskNot $f2_t3
-          $f2_is_ep = MaskAnd $f2_not_t1 $f2_not_t3
-          If $f2_is_ep
+          $f2_bounded = MaskNot $f2_t3
+          If $f2_bounded
             $f2_omx = Sub f64x1 $f2_c1 $f2_ex
             $f2_drp = Mul f64x1 $f2_ep_blend $f2_omx
             $f2_epd = Sub f64x1 $f2_c1 $f2_drp

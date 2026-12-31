@@ -1706,8 +1706,8 @@ RegionStore f64x1 6 26 $s_cm05
 
 $t20_n = Call nep_scorer::compute_and_rank(7, 10000000, 10)
 # 6 eligible (cand 5 excluded)
-# Expected order: 4 (Hebbian+fb=1.5), 0 (core, decay=1.0), 2 (ep blended A=0.10, decay~0.955),
-#                 1 (pref exp(-0.005*30), decay~0.861), 6 (backfill+fb=0.5 -> ~0.01346), 3 (work -> ~0.00036)
+# Expected order: 4 (Hebbian+fb=1.5), 0 (core, decay=1.0), 1 (pref, A=0.10 rate 0.005, decay~0.986),
+#                 2 (ep, A=0.10 rate 0.02, decay~0.955), 6 (backfill+fb=0.5 -> ~0.01346), 3 (work -> ~0.00036)
 $t20_k0 = RegionLoad i64x1 7 0
 $t20_k1 = RegionLoad i64x1 7 1
 $t20_k2 = RegionLoad i64x1 7 2
@@ -1718,8 +1718,8 @@ $t20_s5 = RegionLoad f64x1 6 23
 $t20_c0 = CmpEq $t20_n 6
 $t20_c1 = CmpEq $t20_k0 4
 $t20_c2 = CmpEq $t20_k1 0
-$t20_c3 = CmpEq $t20_k2 2
-$t20_c4 = CmpEq $t20_k3 1
+$t20_c3 = CmpEq $t20_k2 1
+$t20_c4 = CmpEq $t20_k3 2
 $t20_c5 = CmpEq $t20_k4 6
 $t20_c6 = CmpEq $t20_k5 3
 $t20_c7 = CmpEq $t20_s5 $s_c0
@@ -1819,6 +1819,43 @@ $t20b_ok = MaskAnd $t20b_abc $t20b_c6
 $t20b_bad = MaskNot $t20b_ok
 If $t20b_bad
   Return -200
+End
+%pass = Add %pass 1
+
+# T20c: preference vs episodic, both 365 days old, same fts rank and access_count.
+# The preference must stay above the episodic row (decay ~0.916 vs ~0.900).
+# now = 40000000; created = last_accessed = now - 365 * 86400 = 8464000
+RegionStore i64x1 5 0 400
+RegionStore i64x1 5 1 2
+RegionStore i64x1 5 2 0
+RegionStore i64x1 5 3 8464000
+RegionStore i64x1 5 4 1
+RegionStore i64x1 5 5 0
+RegionStore i64x1 5 6 8464000
+RegionStore f64x1 6 1 $s_c1
+RegionStore f64x1 6 2 $s_c05
+
+RegionStore i64x1 5 8 401
+RegionStore i64x1 5 9 1
+RegionStore i64x1 5 10 0
+RegionStore i64x1 5 11 8464000
+RegionStore i64x1 5 12 1
+RegionStore i64x1 5 13 0
+RegionStore i64x1 5 14 8464000
+RegionStore f64x1 6 5 $s_c1
+RegionStore f64x1 6 6 $s_c05
+
+$t20c_n = Call nep_scorer::compute_and_rank(2, 40000000, 2)
+$t20c_k0 = RegionLoad i64x1 7 0
+$t20c_k1 = RegionLoad i64x1 7 1
+$t20c_c0 = CmpEq $t20c_n 2
+$t20c_c1 = CmpEq $t20c_k0 1
+$t20c_c2 = CmpEq $t20c_k1 0
+$t20c_a = MaskAnd $t20c_c0 $t20c_c1
+$t20c_ok = MaskAnd $t20c_a $t20c_c2
+$t20c_bad = MaskNot $t20c_ok
+If $t20c_bad
+  Return -201
 End
 %pass = Add %pass 1
 

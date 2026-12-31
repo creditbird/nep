@@ -161,7 +161,10 @@ expect_exit2() {
   fi
 }
 
+LONG257="$(printf 'a%.0s' {1..257})"
 for mode in serve mcp; do
+  expect_exit2 "${mode} NEP_FORCE_ENTITY of 257 chars" env NEP_FORCE_ENTITY="$LONG257" "$NEPD" "$mode" --db "$DB79_VAL"
+  expect_exit2 "${mode} --force-entity of 257 chars" "$NEPD" "$mode" --db "$DB79_VAL" --force-entity "$LONG257"
   expect_exit2 "${mode} NEP_FORCE_ENTITY=''" env NEP_FORCE_ENTITY="" "$NEPD" "$mode" --db "$DB79_VAL"
   expect_exit2 "${mode} NEP_FORCE_ENTITY='*'" env NEP_FORCE_ENTITY="*" "$NEPD" "$mode" --db "$DB79_VAL"
   expect_exit2 "${mode} NEP_FORCE_ENTITY='..'" env NEP_FORCE_ENTITY=".." "$NEPD" "$mode" --db "$DB79_VAL"
@@ -176,7 +179,7 @@ for mode in serve mcp; do
   expect_exit2 "${mode} --force-entity 'a/b'" "$NEPD" "$mode" --db "$DB79_VAL" --force-entity "a/b"
   expect_exit2 "${mode} --force-entity missing arg" "$NEPD" "$mode" --db "$DB79_VAL" --force-entity
 done
-echo "PASS: all 26 invalid --force-entity / NEP_FORCE_ENTITY cases exited with code 2"
+echo "PASS: all 30 invalid --force-entity / NEP_FORCE_ENTITY cases exited with code 2"
 
 echo "=== [3/4] NEP #79: --force-entity / NEP_FORCE_ENTITY pinning on HTTP /mcp and stdio mcp ==="
 DB79_HTTP="$TMP_DIR/nep79_http.db"
