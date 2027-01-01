@@ -30,7 +30,7 @@
 
 NEP gives AI assistants and customer-facing bots long-term memory that stays fast, accurate, and private on your own machine.
 
-It ships as one `~600 kB` native binary (`nepd`) backed by a single SQLite (`WAL` + `FTS5`) database — no Docker, no graph database, and zero LLM calls on the read path.
+It ships as one `~700 kB` native binary (`nepd`) backed by a single SQLite (`WAL` + `FTS5`) database — no Docker, no graph database, and zero LLM calls on the read path.
 
 ## Why NEP
 
@@ -61,7 +61,7 @@ Grab the latest release from [GitHub Releases](https://github.com/creditbird/nep
 | Linux `x86_64` (CPU with AVX) | `nepd-x86_64` | Full CI + E2E verified |
 | Linux `aarch64` | `nepd-aarch64` | Full CI + E2E verified (native arm64 runner) |
 | macOS Apple Silicon | — (build from source) | CI build + smoke test only; partial ([#25](https://github.com/creditbird/nep/issues/25)) |
-| Windows `x86_64` | — (build from source) | CI smoke and feature checks, see [Windows](#windows-x86_64) |
+| Windows `x86_64` (CPU with AVX) | `nepd-x86_64-windows.exe` | CI smoke and feature checks; needs three DLLs, see [Windows](#windows-x86_64) |
 | C-ABI Library (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 86/86 C-ABI checks |
 
 Requires `libsqlite3` and `libssl`/`libcrypto` (OpenSSL 3) on the host.
@@ -280,7 +280,7 @@ The macOS target of `build.sh all` is a compile check only: CI does not run that
 
 ### Windows x86_64
 
-`./scripts/build.sh cross` on Linux writes `build/nepd-x86_64-windows.exe` from a Windows variant of `src/` (see `scripts/windows_overlay.sh`). No Windows binary is published.
+[GitHub Releases](https://github.com/creditbird/nep/releases/latest) include `nepd-x86_64-windows.exe` since 0.3.2. It is not code-signed, so compare its hash (`Get-FileHash` in PowerShell) with `SHA256SUMS`. To build it yourself, run `./scripts/build.sh cross` on Linux: it writes `build/nepd-x86_64-windows.exe` from a Windows variant of `src/` (see `scripts/windows_overlay.sh`).
 
 **DLLs.** `nepd` needs three x64 DLLs that Windows does not include: `sqlite3.dll`, `libcrypto-3-x64.dll` and `libssl-3-x64.dll` (OpenSSL 3). Put them next to the executable or in a directory on `PATH`. Get `sqlite3.dll` from [sqlite.org](https://www.sqlite.org/download.html) ("Precompiled Binaries for Windows") and the OpenSSL pair from an [OpenSSL 3 build for Windows](https://github.com/openssl/openssl/wiki/Binaries). Git for Windows also ships the pair in `mingw64\bin`.
 

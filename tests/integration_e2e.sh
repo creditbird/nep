@@ -50,7 +50,7 @@ BIN_BYTES="$(stat -c '%s' "${NEPD_BIN}" 2>/dev/null || stat -f '%z' "${NEPD_BIN}
 echo "    nepd binary: ${NEPD_BIN} (${BIN_BYTES} bytes)"
 
 echo "==> [1/9] CLI flags, sync-canonical & fail-closed exit codes"
-"${NEPD_BIN}" --version | grep -q "nepd 0.3.1"
+"${NEPD_BIN}" --version | grep -q "nepd 0.3.2"
 "${NEPD_BIN}" --help | grep -q "nepd serve"
 "${NEPD_BIN}" --help | grep -q "sync-canonical"
 if "${NEPD_BIN}" unknown-subcmd >/dev/null 2>&1; then
@@ -403,7 +403,7 @@ def req(method, path, body=None, headers=None, conn=None):
 st, raw = req("GET", "/health")
 assert st == 200, (st, raw)
 j = json.loads(raw)
-assert j["status"] == "ok" and j["engine"] == "nep" and j["version"] == "0.3.1", j
+assert j["status"] == "ok" and j["engine"] == "nep" and j["version"] == "0.3.2", j
 print("    PASS: GET /health")
 
 # 2. GET /v1/context/{entity_id} (plus URL-encoding check)
@@ -4556,7 +4556,7 @@ assert ri.returncode == 0, ri.stdout + ri.stderr
 assert os.access(os.path.join(inst_target, "nepd"), os.X_OK)
 assert os.path.islink(os.path.join(inst_target, "nep"))
 rv = subprocess.run([os.path.join(inst_target, "nep"), "--version"], capture_output=True, text=True)
-assert rv.returncode == 0 and "nepd 0.3.1" in rv.stdout, (rv.returncode, rv.stdout)
+assert rv.returncode == 0 and "nepd 0.3.2" in rv.stdout, (rv.returncode, rv.stdout)
 
 # Tampered SHA256SUMS must fail-closed and not overwrite
 with open(os.path.join(dist_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
