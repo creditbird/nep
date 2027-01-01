@@ -405,6 +405,7 @@ cmd_e2e() {
   bash ./tests/graceful_stop_e2e.sh
   bash ./tests/durable_extraction_e2e.sh
   bash ./tests/nep78_79_e2e.sh
+  bash ./tests/nep81_e2e.sh
 }
 
 usage() {
