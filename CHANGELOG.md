@@ -7,14 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- One-shot CLI commands and `nepd hook` now honor `NEP_FORCE_ENTITY`. On an invalid value, CLI commands exit with code 2; `nepd hook` prints `{}`, warns on stderr and exits 0 (#81).
-- `memory_list_entities` on a pinned server returns only the pinned entity (#81).
-- The `x86_64-windows` build of `nepd` now starts and runs on Windows. It imported 28 functions that Windows does not export. CI runs the smoke test and feature checks on `windows-latest`; no Windows binary is published yet, and the README lists the DLLs it needs and how it differs from Linux (#21).
+## [0.3.2] - 2027-01-01
+
+### Added
+- Releases include a Windows `x86_64` binary, `nepd-x86_64-windows.exe`. It needs a CPU with AVX and three DLLs that Windows does not include; the README says where to get them (#21).
 
 ### Changed
 - With `NEP_FORCE_ENTITY` set, `import` moves every row to the pinned entity, whatever `--entity` or the file says (#81).
 - With `NEP_FORCE_ENTITY` set, `export` and `status` cover only the pinned entity's data, so such an export is not a full backup of the database (#81).
+
+### Fixed
+- One-shot CLI commands and `nepd hook` now honor `NEP_FORCE_ENTITY`. On an invalid value, CLI commands exit with code 2; `nepd hook` prints `{}`, warns on stderr and exits 0 (#81).
+- `memory_list_entities` on a pinned server returns only the pinned entity (#81).
+- The `x86_64-windows` build of `nepd` now starts and runs on Windows. It imported 28 functions that Windows does not export. CI runs the smoke test and feature checks on `windows-latest` (#21).
+
+### Known limitations
+- The Windows binary is not code-signed and is tested only on GitHub's `windows-latest` runner. The README lists the features CI does not cover there and the differences from Linux (#21).
+- The limitations listed under 0.3.0 still apply, except that Windows is now supported as described above.
 
 ## [0.3.1] - 2027-01-01
 
@@ -176,7 +185,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Async Extraction & Multi-Tenancy**: Sliding-window debounce queue (`30 s` / `6` messages / `session_end`), 1-call structured LLM extractor (OpenAI-compatible & Gemini), HTTP/TLS embedding client (Ollama / OpenAI / Gemini) with SSRF guards, secret zeroization, circuit breaker & offline FTS5 fallback, and multi-tenant LRU SQLite WAL pool (`--data-dir`, `X-Tenant-Id`).
 - **MCP Server, CLI Hooks, Qdrant & C-ABI**: Dual-transport MCP server (`nepd mcp` over `stdio` and `POST /mcp` Streamable HTTP, 5 tools), CLI lifecycle hooks (`nepd hook session-start|pre-invocation|on-stop`) with ready-made plugin in `plugins/nep/`, optional Qdrant REST adapter, `RLFX v1` C-ABI shared library (`libnep_core.so` + `nep_core.h`, `83/83` boundary checks), and 4-target AOT release binaries (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`).
 
-[Unreleased]: https://github.com/creditbird/nep/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/creditbird/nep/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/creditbird/nep/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/creditbird/nep/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/creditbird/nep/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/creditbird/nep/compare/v0.2.3...v0.2.4

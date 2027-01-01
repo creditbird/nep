@@ -30,7 +30,7 @@
 
 NEP cung cấp bộ nhớ dài hạn cho trợ lý AI và bot chăm sóc khách hàng — phản hồi nhanh, nhớ lịch sử chính xác và giữ toàn bộ dữ liệu ngay trên máy của bạn.
 
-Toàn bộ hệ thống gói gọn trong một tệp nhị phân native khoảng `600 kB` (`nepd`) chạy trên một tệp SQLite (`WAL` + `FTS5`) duy nhất — không cần Docker, không cần graph database và **không gọi LLM** khi truy vấn ký ức.
+Toàn bộ hệ thống gói gọn trong một tệp nhị phân native khoảng `700 kB` (`nepd`) chạy trên một tệp SQLite (`WAL` + `FTS5`) duy nhất — không cần Docker, không cần graph database và **không gọi LLM** khi truy vấn ký ức.
 
 ## Vì sao chọn NEP
 
@@ -61,7 +61,7 @@ Tải từ [GitHub Releases](https://github.com/creditbird/nep/releases/latest) 
 | Linux `x86_64` (CPU có AVX) | `nepd-x86_64` | Kiểm thử CI + E2E đầy đủ |
 | Linux `aarch64` | `nepd-aarch64` | Kiểm đầy đủ bằng CI + E2E (runner arm64 thật) |
 | macOS Apple Silicon | — (tự build từ mã nguồn) | CI chỉ build + smoke test; hỗ trợ một phần ([#25](https://github.com/creditbird/nep/issues/25)) |
-| Windows `x86_64` | — (tự build từ mã nguồn) | CI kiểm smoke và tính năng, xem [Windows](#windows-x86_64) |
+| Windows `x86_64` (CPU có AVX) | `nepd-x86_64-windows.exe` | CI kiểm smoke và tính năng; cần ba tệp DLL, xem [Windows](#windows-x86_64) |
 | Thư viện C-ABI (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 86/86 bài kiểm tra C-ABI |
 
 Yêu cầu máy có sẵn `libsqlite3` và `libssl`/`libcrypto` (OpenSSL 3).
@@ -280,7 +280,7 @@ export RUL_ENZY=/path/to/enzy
 
 ### Windows x86_64
 
-Chạy `./scripts/build.sh cross` trên Linux sẽ xuất `build/nepd-x86_64-windows.exe` từ biến thể Windows của `src/` (xem `scripts/windows_overlay.sh`). Chưa phát hành binary Windows.
+Từ bản 0.3.2, [GitHub Releases](https://github.com/creditbird/nep/releases/latest) có kèm `nepd-x86_64-windows.exe`. Tệp chưa được ký số, nên hãy đối chiếu mã băm (`Get-FileHash` trong PowerShell) với `SHA256SUMS`. Để tự build, chạy `./scripts/build.sh cross` trên Linux: lệnh này xuất `build/nepd-x86_64-windows.exe` từ biến thể Windows của `src/` (xem `scripts/windows_overlay.sh`).
 
 **DLL.** `nepd` cần ba tệp DLL x64 không có sẵn trên Windows: `sqlite3.dll`, `libcrypto-3-x64.dll` và `libssl-3-x64.dll` (OpenSSL 3). Đặt chúng cạnh tệp thực thi hoặc trong một thư mục thuộc `PATH`. Lấy `sqlite3.dll` từ [sqlite.org](https://www.sqlite.org/download.html) ("Precompiled Binaries for Windows") và cặp OpenSSL từ bản [OpenSSL 3 cho Windows](https://github.com/openssl/openssl/wiki/Binaries). Git for Windows cũng đi kèm cặp DLL này trong `mingw64\bin`.
 
