@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Releases include a Windows `x86_64` binary, `nepd-x86_64-windows.exe`. It needs a CPU with AVX and three DLLs that Windows does not include; the README says where to get them (#21).
 
 ### Changed
-- With `NEP_FORCE_ENTITY` set, `import` moves every row to the pinned entity, whatever `--entity` or the file says (#81).
+- With `NEP_FORCE_ENTITY` set, `import` stores everything under the pinned entity, whatever `--entity` or the file says. A file with several entities is merged into that one: a fact they share is kept once, and the last summary in the file replaces the entity's current one (#81).
 - With `NEP_FORCE_ENTITY` set, `export` and `status` cover only the pinned entity's data, so such an export is not a full backup of the database (#81).
 
 ### Fixed
