@@ -163,7 +163,7 @@ jobs:
           fi
           ./scripts/build.sh cross
 
-      - name: Upload the Windows executable for the import check
+      - name: Upload the Windows executable for the Windows smoke job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nep-windows-x86_64

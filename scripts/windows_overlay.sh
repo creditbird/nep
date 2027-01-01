@@ -66,6 +66,104 @@ edit bin/nepd.rul 1 '$w5_bsl = CmpEq $w5_bc 47' '$w5_bsa = CmpEq $w5_bc 47
 $w5_bsb = CmpEq $w5_bc 92
 $w5_bsl = MaskOr $w5_bsa $w5_bsb'
 
+# mkdir_parent across all 4 CLI modules: recognize both '/' and '\', skip _mkdir("C:").
+for spec in \
+  "bin/cli_ops.rul f35 4 OFF_TMP 3" \
+  "bin/cli_io.rul f43 4 OFF_TMP 3" \
+  "bin/cli_import.rul mk 4 OFF_TMP 3" \
+  "bin/nepd.rul f40 0 0 4"; do
+  read -r f p reg base fid <<<"$spec"
+  edit "$f" 1 "\$${p}_is = CmpEq %ch 47" "\$w_${p}_isa = CmpEq %ch 47
+\$w_${p}_isb = CmpEq %ch 92
+\$${p}_is = MaskOr \$w_${p}_isa \$w_${p}_isb"
+  edit "$f" 1 "\$${p}_sl = CmpEq %ch 47" "\$w_${p}_sla = CmpEq %ch 47
+\$w_${p}_slb = CmpEq %ch 92
+\$${p}_sl = MaskOr \$w_${p}_sla \$w_${p}_slb"
+  if [[ "$base" == "0" ]]; then
+    load_b1="\$w_${p}_b1 = RegionLoad u8x1 ${reg} 1"
+    load_eb1="\$w_${p}_eb1 = RegionLoad u8x1 ${reg} 1"
+  else
+    load_b1="\$w_${p}_p1 = Add ${base} 1
+\$w_${p}_b1 = RegionLoad u8x1 ${reg} \$w_${p}_p1"
+    load_eb1="\$w_${p}_ep1 = Add ${base} 1
+\$w_${p}_eb1 = RegionLoad u8x1 ${reg} \$w_${p}_ep1"
+  fi
+  edit "$f" 1 "\$${p}_mk = MaskAnd \$${p}_sl \$${p}_gt0" "\$w_${p}_mk0 = MaskAnd \$${p}_sl \$${p}_gt0
+\$w_${p}_i2 = CmpEq %i 2
+${load_b1}
+\$w_${p}_c1 = Cast \$w_${p}_b1
+\$w_${p}_col = CmpEq \$w_${p}_c1 58
+\$w_${p}_drv = MaskAnd \$w_${p}_i2 \$w_${p}_col
+\$w_${p}_ndrv = MaskNot \$w_${p}_drv
+\$${p}_mk = MaskAnd \$w_${p}_mk0 \$w_${p}_ndrv"
+  edit "$f" 1 "_ = FfiCall i64x1 a=${fid} b=\$${p}_pb2 c=\$${p}_md2 d=none" "\$w_${p}_e2 = CmpEq %last_sl 2
+${load_eb1}
+\$w_${p}_ec1 = Cast \$w_${p}_eb1
+\$w_${p}_ecol = CmpEq \$w_${p}_ec1 58
+\$w_${p}_edrv = MaskAnd \$w_${p}_e2 \$w_${p}_ecol
+\$w_${p}_edo = MaskNot \$w_${p}_edrv
+If \$w_${p}_edo
+  _ = FfiCall i64x1 a=${fid} b=\$${p}_pb2 c=\$${p}_md2 d=none
+End"
+done
+
+# hook transcriptPath safety: accept both '/' and '\', reject UNC & drive-relative paths,
+# and skip SysStat("C:") at index 2 while still lstat'ing every real path component.
+edit bin/hook.rul 1 '$f34_sl = CmpEq %ch 47' '$w34_sla = CmpEq %ch 47
+$w34_slb = CmpEq %ch 92
+$f34_sl = MaskOr $w34_sla $w34_slb'
+edit bin/hook.rul 1 '%hl = Call 17(ENV_HOME.off, ENV_HOME.len, OFF_DD, DD_MAX)' '$w42_ge2 = CmpGt %len 1
+If $w42_ge2
+  $w42_b0 = RegionLoad u8x1 4 OFF_TP
+  $w42_c0 = Cast $w42_b0
+  $w42_p1 = Add OFF_TP 1
+  $w42_b1 = RegionLoad u8x1 4 $w42_p1
+  $w42_c1 = Cast $w42_b1
+  $w42_s0a = CmpEq $w42_c0 47
+  $w42_s0b = CmpEq $w42_c0 92
+  $w42_s0 = MaskOr $w42_s0a $w42_s0b
+  $w42_s1a = CmpEq $w42_c1 47
+  $w42_s1b = CmpEq $w42_c1 92
+  $w42_s1 = MaskOr $w42_s1a $w42_s1b
+  $w42_unc = MaskAnd $w42_s0 $w42_s1
+  If $w42_unc
+    Return 0
+  End
+  $w42_col = CmpEq $w42_c1 58
+  If $w42_col
+    $w42_lt3 = CmpLt %len 3
+    If $w42_lt3
+      Return 0
+    End
+    $w42_p2 = Add OFF_TP 2
+    $w42_b2 = RegionLoad u8x1 4 $w42_p2
+    $w42_c2 = Cast $w42_b2
+    $w42_s2a = CmpEq $w42_c2 47
+    $w42_s2b = CmpEq $w42_c2 92
+    $w42_s2 = MaskOr $w42_s2a $w42_s2b
+    $w42_nots2 = MaskNot $w42_s2
+    If $w42_nots2
+      Return 0
+    End
+  End
+End
+%hl = Call 17(ENV_HOME.off, ENV_HOME.len, OFF_DD, DD_MAX)'
+edit bin/hook.rul 1 '$f42_sl = CmpEq $f42_sc 47' '$w42_hla = CmpEq $f42_sc 47
+$w42_hlb = CmpEq $f42_sc 92
+$f42_sl = MaskOr $w42_hla $w42_hlb'
+edit bin/hook.rul 1 '$f42_isslash = CmpEq %ch 47' '$w42_isa = CmpEq %ch 47
+$w42_isb = CmpEq %ch 92
+$f42_isslash = MaskOr $w42_isa $w42_isb'
+edit bin/hook.rul 1 '$f42_chk = MaskAnd $f42_chk0 $f42_deep' '$w42_chk1 = MaskAnd $f42_chk0 $f42_deep
+$w42_i2 = CmpEq %i 2
+$w42_d1p = Add OFF_TP 1
+$w42_d1b = RegionLoad u8x1 4 $w42_d1p
+$w42_d1c = Cast $w42_d1b
+$w42_dcol = CmpEq $w42_d1c 58
+$w42_skip = MaskAnd $w42_i2 $w42_dcol
+$w42_keep = MaskNot $w42_skip
+$f42_chk = MaskAnd $w42_chk1 $w42_keep'
+
 # rename() does not replace an existing file: MoveFileExA(REPLACE_EXISTING), 0 = failed.
 decl bin/cli_io.rul 7 rename "$K32 sym=\"MoveFileExA\" params=ptr_nul,ptr_nul,i64 ret=i64 worker_safe=true"
 for p in f46 f55; do
@@ -134,8 +232,9 @@ End
 $f18_is_z = CmpEq $f18_ri 0'
 # _fullpath does not resolve links, so no symlink or junction below the root is
 # followed (stricter than Linux, which accepts links that stay inside the root).
+# Br 5 exits the directory-read Block so _findclose runs before the DFS aborts.
 edit $C 1 '%is_lnk = 1' '%err = -2
-Br 6'
+Br 5'
 decl $C 0 openat "$LIBC sym=\"_findfirst64\" params=ptr_nul,ptr_mut ret=i64 worker_safe=true"
 decl $C 1 getdents64 "$LIBC sym=\"_findnext64\" params=i64,ptr_mut ret=i64 worker_safe=true"
 decl $C 2 close "$LIBC sym=\"_findclose\" params=i64 ret=i64 worker_safe=true"
@@ -289,18 +388,22 @@ Block
     $w99_b0 = RegionLoad u8x1 0 OFF_POLLFD
     $w99_b1 = RegionLoad u8x1 0 $w99_o1
     $w99_b2 = RegionLoad u8x1 0 $w99_o2
+    $w99_b3 = RegionLoad u8x1 0 $w99_o3
     $w99_i0 = Cast $w99_b0
     $w99_i1 = Cast $w99_b1
     $w99_i2 = Cast $w99_b2
+    $w99_i3 = Cast $w99_b3
     $w99_a = BitOr $w99_i0 $w99_i1
-    $w99_any = BitOr $w99_a $w99_i2
+    $w99_b = BitOr $w99_i2 $w99_i3
+    $w99_any = BitOr $w99_a $w99_b
     $w99_has = CmpGt $w99_any 0
     $w99_go = MaskOr $w99_bad $w99_has
     If $w99_go
       %r = 1
       Br 2
     End
-    $w99_late = CmpGt %waited MAIN_EPOLL_TMO_MS
+    $w99_more = CmpLt %waited MAIN_EPOLL_TMO_MS
+    $w99_late = MaskNot $w99_more
     BrIf $w99_late 1
     $w99_ms = ConstI64 20
     _ = FfiCall i64x1 a=6 b=$w99_ms c=none d=none

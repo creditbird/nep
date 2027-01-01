@@ -302,10 +302,12 @@ def hard_stop_keeps_turn():
 
 def junction_rejected():
     docs = os.path.join(ROOT, "docs")
+    sibling = os.path.join(docs, "sub_ok")
     outside = os.path.join(ROOT, "outside")
-    os.makedirs(docs)
+    os.makedirs(sibling)
     os.makedirs(outside)
-    for path in (os.path.join(docs, "in.md"), os.path.join(outside, "secret.md")):
+    for path in (os.path.join(docs, "in.md"), os.path.join(sibling, "nested.md"),
+                 os.path.join(outside, "secret.md")):
         with open(path, "w") as f:
             f.write("# Note\nbody\n")
     link = os.path.join(docs, "jump")
@@ -317,10 +319,102 @@ def junction_rejected():
         res = run("sync-canonical", "--dir", docs, "--db", os.path.join(ROOT, "junction.db"))
         print(text(res))
         assert res.returncode != 0, "a directory link leaving the tree was followed"
-    finally:
+        # Call sync-canonical through a live daemon and delete the directory while the
+        # daemon is still running: on Windows a leaked _findfirst64 handle locks docs.
+        proc, port, _ = serve("canon-junc", "--db", os.path.join(ROOT, "junction-srv.db"),
+                              "--canonical-dir", docs)
+        status, body = request(port, "POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "memory_sync_canonical", "arguments": {}},
+        })
+        assert status == 200 and json.loads(body).get("result", {}).get("isError") is True, (status, body)
         os.rmdir(link) if WINDOWS else os.unlink(link)
+        shutil.rmtree(docs)  # fails with WinError 32 if Find handle leaked
+        assert not os.path.exists(docs)
+        assert proc.poll() is None, "daemon crashed during canonical sync rejection"
+    finally:
+        if os.path.lexists(link):
+            os.rmdir(link) if WINDOWS else os.unlink(link)
+    os.makedirs(sibling, exist_ok=True)
+    with open(os.path.join(docs, "in.md"), "w") as f:
+        f.write("# Note\nbody\n")
+    with open(os.path.join(sibling, "nested.md"), "w") as f:
+        f.write("# Nested\nbody\n")
     res = run("sync-canonical", "--dir", docs, "--db", os.path.join(ROOT, "junction.db"))
     assert res.returncode == 0, text(res)
+
+
+def hook_on_stop_windows_paths():
+    """hook on-stop with native separators (\\ on Windows): valid works, \\..\\ and junction parent are rejected."""
+    hp_db = os.path.join(ROOT, "hook-paths.db")
+    assert run("init", "--db", hp_db).returncode == 0
+    work_dir = os.path.join(ROOT, "hp_work")
+    sub_dir = os.path.join(work_dir, "sub")
+    outside_dir = os.path.join(ROOT, "hp_outside")
+    os.makedirs(sub_dir)
+    os.makedirs(outside_dir)
+
+    valid_tp = os.path.join(sub_dir, "valid.jsonl")
+    secret_tp = os.path.join(work_dir, "secret.jsonl")
+    outside_tp = os.path.join(outside_dir, "junc_secret.jsonl")
+    for p, phrase in (
+        (valid_tp, "valid backslash transcript amber lantern"),
+        (secret_tp, "dotdot escape secret cobalt vault"),
+        (outside_tp, "junction parent secret crimson key"),
+    ):
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"role": "user", "content": phrase}) + "\n")
+            f.write(json.dumps({"role": "assistant", "content": "Noted."}) + "\n")
+
+    # (a) Valid path using native separator (\ on Windows)
+    payload_ok = json.dumps({"workspacePaths": [work_dir], "conversationId": "hp-ok",
+                             "transcriptPath": valid_tp, "terminationReason": "NO_TOOL_CALL"}).encode()
+    res = run("hook", "on-stop", "--db", hp_db, "--entity", "hp_ent", stdin=payload_ok)
+    assert res.returncode == 0, text(res)
+    rec = run("recall", "hp_ent", "amber lantern", "--db", hp_db, "--json")
+    assert "amber lantern" in rec.stdout.decode("utf-8", "replace"), text(rec)
+
+    # (b) Path containing \..\ (or /../ on Unix) must be rejected
+    sep = "\\" if WINDOWS else "/"
+    dotdot_tp = sub_dir + sep + ".." + sep + "secret.jsonl"
+    payload_dd = json.dumps({"workspacePaths": [work_dir], "conversationId": "hp-dd",
+                             "transcriptPath": dotdot_tp, "terminationReason": "NO_TOOL_CALL"}).encode()
+    res = run("hook", "on-stop", "--db", hp_db, "--entity", "hp_ent", stdin=payload_dd)
+    assert res.returncode == 0, text(res)
+    rec = run("recall", "hp_ent", "cobalt vault", "--db", hp_db, "--json")
+    assert "cobalt vault" not in rec.stdout.decode("utf-8", "replace"), text(rec)
+
+    # (c) Parent directory is a junction (on Windows) or symlink (on Unix) using native separator
+    junc_parent = os.path.join(work_dir, "junc_dir")
+    if WINDOWS:
+        subprocess.run(["cmd", "/c", "mklink", "/J", junc_parent, outside_dir], check=True, capture_output=True)
+    else:
+        os.symlink(outside_dir, junc_parent)
+    try:
+        junc_tp = junc_parent + sep + "junc_secret.jsonl"
+        payload_jc = json.dumps({"workspacePaths": [work_dir], "conversationId": "hp-jc",
+                                 "transcriptPath": junc_tp, "terminationReason": "NO_TOOL_CALL"}).encode()
+        res = run("hook", "on-stop", "--db", hp_db, "--entity", "hp_ent", stdin=payload_jc)
+        assert res.returncode == 0, text(res)
+        rec = run("recall", "hp_ent", "crimson key", "--db", hp_db, "--json")
+        assert "crimson key" not in rec.stdout.decode("utf-8", "replace"), text(rec)
+    finally:
+        if os.path.lexists(junc_parent):
+            os.rmdir(junc_parent) if WINDOWS else os.unlink(junc_parent)
+
+
+def init_nested_backslash_db():
+    """init --db creates nested parent directories with native separators (\\ on Windows)."""
+    sep = "\\" if WINDOWS else "/"
+    nested_db = ROOT + sep + "nest_a" + sep + "nest_b" + sep + "nested.db"
+    assert not os.path.exists(os.path.join(ROOT, "nest_a"))
+    res = run("init", "--db", nested_db)
+    assert res.returncode == 0, text(res)
+    assert os.path.isfile(nested_db), f"missing {nested_db}"
+    res = run("save", "nest_ent", "nested path quartz compass", "--db", nested_db)
+    assert res.returncode == 0, text(res)
+    res = run("recall", "nest_ent", "quartz compass", "--db", nested_db, "--json")
+    assert res.returncode == 0 and "quartz compass" in res.stdout.decode("utf-8", "replace"), text(res)
 
 
 def non_ascii_names():
@@ -360,6 +454,8 @@ try:
     check("hook on-stop --server (HTTP client)", hook_on_stop_server)
     check("hard stop keeps the buffered turn", hard_stop_keeps_turn)
     check("directory junction or link leaving the tree", junction_rejected)
+    check("hook on-stop path safety (valid, traversal, junction parent)", hook_on_stop_windows_paths)
+    check("init --db creates nested parent directories", init_nested_backslash_db)
     check("non-ASCII directory and file names", non_ascii_names)
     check("NEP_FORCE_ENTITY in CLI and hook", force_entity_enforced)
 finally:

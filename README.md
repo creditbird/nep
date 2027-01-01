@@ -304,6 +304,7 @@ The macOS target of `build.sh all` is a compile check only: CI does not run that
 - Every symlink and junction below a `sync-canonical` directory is rejected, including ones that stay inside it. The directory is checked and then listed, so a process that can replace it between the two steps is not guarded against.
 - Files are not set to mode `0600`: Windows has no such mode, and they inherit the access list of their folder. Keep the database under your user profile.
 - There are no stop signals. Closing or killing the process ends it at once; a turn waiting in the debounce window is kept in SQLite and processed after a restart.
+- Only `sync-canonical` sets a UTF-8 locale; non-ASCII paths passed to other commands (`--db`, `--data-dir`, `--out`, or `USERPROFILE`) depend on the Windows code page unless system-wide UTF-8 is enabled.
 
 ## Contributing & Security
 
