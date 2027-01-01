@@ -258,6 +258,19 @@ def run_hook(args, payload, env_extra=None):
         timeout=15,
     )
 
+# The `nepd save` calls above already stored episodes (two of them for 'other'): count only rows added after them.
+con = sqlite3.connect(db_hook)
+base_id = con.execute("SELECT MAX(id) FROM episodes").fetchone()[0]
+con.close()
+
+def new_episodes():
+    con = sqlite3.connect(db_hook)
+    rows = con.execute(
+        "SELECT entity_id, COUNT(*) FROM episodes WHERE id > ? GROUP BY entity_id", (base_id,)
+    ).fetchall()
+    con.close()
+    return dict(rows)
+
 # 1. session-start across claude, agy, codex with --db and --data-dir, overriding --entity other / "*" / workspacePaths
 for fmt in ("claude", "agy", "codex"):
     for db_flags in (["--db", db_hook], ["--data-dir", dd_hook]):
@@ -307,13 +320,9 @@ for fmt in ("claude", "codex"):
     )
     assert r.returncode == 0, f"on-stop inline {fmt}: {r.stderr}"
 
-con = sqlite3.connect(db_hook)
-other_ep = con.execute("SELECT COUNT(*) FROM episodes WHERE entity_id='other'").fetchone()[0]
-star_ep = con.execute("SELECT COUNT(*) FROM episodes WHERE entity_id='*'").fetchone()[0]
-team_ep = con.execute("SELECT COUNT(*) FROM episodes WHERE entity_id='team'").fetchone()[0]
-con.close()
-assert other_ep == 0 and star_ep == 0, f"on-stop leaked episodes: other={other_ep} star={star_ep}"
-assert team_ep >= 5, f"expected >= 5 team episodes from on-stop local, got {team_ep}"
+# 3 formats x 2 transcript turns + 2 inline messages
+stop_ep = new_episodes()
+assert stop_ep == {"team": 8}, f"on-stop: expected 8 new episodes, all for 'team', got {stop_ep}"
 
 # 4. on-stop via --server (unpinned server!) with --entity other -> forwarded as entity_id="team"
 tr_srv = os.path.join(tmp, "transcript_srv.jsonl")
@@ -362,10 +371,9 @@ for fmt in ("claude", "agy", "codex"):
     assert "hook81_team_core_marker" in r.stdout, f"pre-compact missing team context ({fmt}): {r.stdout}"
     assert "hook81_other_secret_marker" not in r.stdout, f"pre-compact leaked other ({fmt}): {r.stdout}"
 
-con = sqlite3.connect(db_hook)
-other_ep2 = con.execute("SELECT COUNT(*) FROM episodes WHERE entity_id='other'").fetchone()[0]
-con.close()
-assert other_ep2 == 0, f"pre-compact leaked episodes to other: {other_ep2}"
+# 3 formats x 2 transcript turns on top of the on-stop rows
+pc_ep = new_episodes()
+assert pc_ep == {"team": 14}, f"pre-compact: expected 14 new episodes, all for 'team', got {pc_ep}"
 
 print("PASS: nepd hook NEP_FORCE_ENTITY pinning verified across all 4 modes, 3 formats, --db, --data-dir, and --server")
 PY
