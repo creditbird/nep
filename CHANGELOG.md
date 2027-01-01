@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - One-shot CLI commands and `nepd hook` now honor `NEP_FORCE_ENTITY`. On an invalid value, CLI commands exit with code 2; `nepd hook` prints `{}`, warns on stderr and exits 0 (#81).
 - `memory_list_entities` on a pinned server returns only the pinned entity (#81).
+- The `x86_64-windows` build of `nepd` now starts and runs on Windows. It imported 28 functions that Windows does not export. CI runs the smoke test and feature checks on `windows-latest`; no Windows binary is published yet, and the README lists the DLLs it needs and how it differs from Linux (#21).
 
 ### Changed
 - With `NEP_FORCE_ENTITY` set, `import` moves every row to the pinned entity, whatever `--entity` or the file says (#81).

@@ -4,6 +4,7 @@ kernel32.dll CloseHandle
 kernel32.dll CreateFileW
 kernel32.dll CreateThread
 kernel32.dll ExitProcess
+kernel32.dll FreeLibrary
 kernel32.dll GetCommandLineW
 kernel32.dll GetFileAttributesExW
 kernel32.dll GetFileInformationByHandle
@@ -12,8 +13,11 @@ kernel32.dll GetLastError
 kernel32.dll GetStdHandle
 kernel32.dll GetSystemTimePreciseAsFileTime
 kernel32.dll GetTickCount64
+kernel32.dll LoadLibraryA
 kernel32.dll LocalFree
+kernel32.dll MoveFileExA
 kernel32.dll MultiByteToWideChar
+kernel32.dll PeekNamedPipe
 kernel32.dll QueryPerformanceCounter
 kernel32.dll QueryPerformanceFrequency
 kernel32.dll ReadFile
@@ -83,38 +87,28 @@ sqlite3.dll sqlite3_sleep
 sqlite3.dll sqlite3_step
 sqlite3.dll sqlite3_wal_autocheckpoint
 sqlite3.dll sqlite3_wal_checkpoint_v2
-ucrtbase.dll __errno_location unresolved
-ucrtbase.dll access unresolved
-ucrtbase.dll alarm unresolved
-ucrtbase.dll chmod unresolved
-ucrtbase.dll close unresolved
-ucrtbase.dll connect unresolved
-ucrtbase.dll dlclose unresolved
-ucrtbase.dll dlopen unresolved
-ucrtbase.dll freeaddrinfo unresolved
-ucrtbase.dll fstatat unresolved
-ucrtbase.dll getaddrinfo unresolved
-ucrtbase.dll getcwd unresolved
-ucrtbase.dll getdents64 unresolved
+ucrtbase.dll _abs64
+ucrtbase.dll _access
+ucrtbase.dll _chmod
+ucrtbase.dll _close
+ucrtbase.dll _errno
+ucrtbase.dll _findclose
+ucrtbase.dll _findfirst64
+ucrtbase.dll _findnext64
+ucrtbase.dll _fullpath
+ucrtbase.dll _getcwd
+ucrtbase.dll _lseeki64
+ucrtbase.dll _mkdir
+ucrtbase.dll _open
+ucrtbase.dll _rotl
+ucrtbase.dll _unlink
+ucrtbase.dll abs
 ucrtbase.dll getenv
-ucrtbase.dll getsockopt unresolved
-ucrtbase.dll lseek unresolved
+ucrtbase.dll labs
+ucrtbase.dll llabs
 ucrtbase.dll memcpy
-ucrtbase.dll mkdir unresolved
-ucrtbase.dll open unresolved
-ucrtbase.dll openat unresolved
-ucrtbase.dll poll unresolved
-ucrtbase.dll realpath unresolved
-ucrtbase.dll recv unresolved
-ucrtbase.dll rename
-ucrtbase.dll send unresolved
-ucrtbase.dll sighold unresolved
-ucrtbase.dll sigismember unresolved
-ucrtbase.dll sigpending unresolved
-ucrtbase.dll socket unresolved
+ucrtbase.dll setlocale
 ucrtbase.dll strlen
-ucrtbase.dll unlink unresolved
-ucrtbase.dll usleep unresolved
 ws2_32.dll WSAGetLastError
 ws2_32.dll WSAPoll
 ws2_32.dll WSAStartup
@@ -122,7 +116,10 @@ ws2_32.dll accept
 ws2_32.dll bind
 ws2_32.dll closesocket
 ws2_32.dll connect
+ws2_32.dll freeaddrinfo
+ws2_32.dll getaddrinfo
 ws2_32.dll getsockname
+ws2_32.dll getsockopt
 ws2_32.dll ioctlsocket
 ws2_32.dll listen
 ws2_32.dll recv

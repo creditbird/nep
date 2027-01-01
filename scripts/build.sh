@@ -33,8 +33,8 @@ SHARED_MODULES=(
 
 # <rul --target value>:<expected `file` signature>
 # aarch64-macos and x86_64-windows also have their import tables compared with
-# scripts/imports/<target>.txt. Windows is not supported or shipped: its executable imports
-# symbols that ucrtbase.dll does not export (https://github.com/creditbird/nep/issues/21).
+# scripts/imports/<target>.txt. x86_64-windows is built from build/windows-src (see
+# scripts/windows_overlay.sh).
 CROSS_TARGETS=(
   "x86_64:ELF 64-bit LSB.*x86-64"
   "aarch64:ELF 64-bit LSB.*ARM aarch64"
@@ -282,6 +282,12 @@ link_nepd_linux_aarch64() {
   link_nepd build/linux-aarch64-src "$1"
 }
 
+# Writes build/windows-src and links the Windows x86_64 variant of nepd from it.
+link_nepd_windows() {
+  ./scripts/windows_overlay.sh build/windows-src
+  link_nepd build/windows-src "$1"
+}
+
 # The variant this machine runs: aarch64-macos, aarch64 (Linux) or x86_64.
 host_variant() {
   case "$(uname -s)/$(uname -m)" in
@@ -295,6 +301,7 @@ host_variant() {
 link_nepd_target() {
   case "$1" in
     *macos) link_nepd_darwin "$2" ;;
+    *windows) link_nepd_windows "$2" ;;
     aarch64) link_nepd_linux_aarch64 "$2" ;;
     *) link_nepd src "$2" ;;
   esac
@@ -335,9 +342,9 @@ cmd_cross() {
     echo "==> Cross-compiling ${out} (--target ${target})..."
     rm -f "$out"
     # build/nepd.rl is the host variant; reuse it only for targets sharing its sources
-    # (x86_64 and x86_64-windows are both built from src/ unchanged).
+    # (only x86_64 is built from src/ unchanged).
     rl="build/nepd.rl"
-    if [[ "$target" == *macos* || "$target" == "aarch64" ||
+    if [[ "$target" == *macos* || "$target" == "aarch64" || "$target" == *windows* ||
       ("$host" != "x86_64" && "$target" != "$host") ]]; then
       rl="build/nepd-${target}.rl"
       link_nepd_target "$target" "$rl"
@@ -416,7 +423,7 @@ Commands:
   check      Run static O(N) verification on all core, server, binary, and test modules
   test-core  Link and run core differential tests (Tier 0 == Native AOT)
   build      Link build/nepd.rl, enforce static region budget (<= 60 / 64), and AOT-compile build/nepd
-  cross      AOT-compile nepd for x86_64, aarch64, aarch64-macos and x86_64-windows; verify formats and macOS/Windows import lists (Windows #21 is unsupported)
+  cross      AOT-compile nepd for x86_64, aarch64, aarch64-macos and x86_64-windows; verify formats and macOS/Windows import lists
   shared     Build build/libnep_core.so + build/nep_core.h (RLFX v1 C-ABI) and run tests/cabi harness
   e2e        Run the tests/*_e2e.sh suites
   all        Run check -> test-core -> build -> cross -> shared (default when no command is specified)
