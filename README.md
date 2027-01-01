@@ -61,7 +61,7 @@ Grab the latest release from [GitHub Releases](https://github.com/creditbird/nep
 | Linux `x86_64` (CPU with AVX) | `nepd-x86_64` | Full CI + E2E verified |
 | Linux `aarch64` | `nepd-aarch64` | Full CI + E2E verified (native arm64 runner) |
 | macOS Apple Silicon | — (build from source) | CI build + smoke test only; partial ([#25](https://github.com/creditbird/nep/issues/25)) |
-| Windows `x86_64` | — | Not supported yet ([#21](https://github.com/creditbird/nep/issues/21)) |
+| Windows `x86_64` | — (build from source) | CI smoke and feature checks, see [Windows](#windows-x86_64) |
 | C-ABI Library (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 86/86 C-ABI checks |
 
 Requires `libsqlite3` and `libssl`/`libcrypto` (OpenSSL 3) on the host.
@@ -276,7 +276,35 @@ export RUL_ENZY=/path/to/enzy
 
 **macOS (Apple Silicon)**: `./scripts/build.sh build` on a Mac builds a macOS variant of `src/` (written by `scripts/darwin_overlay.sh`), with OpenSSL 3 from Homebrew (`openssl@3`). No macOS binary is published. On a `macos-latest` runner, CI checks only the build and `tests/smoke_portable.sh`: `--version`, save and recall, `sync-canonical` over 400 files and a symlink escape, and `serve --data-dir` writing and reading a tenant database. Outbound connections (LLM extraction, embeddings, Qdrant and the CLI's running-server probe) have not been ported ([#25](https://github.com/creditbird/nep/issues/25)).
 
-The macOS and Windows targets of `build.sh all` are compile checks only: CI does not run those cross-built executables, and Windows is not supported yet ([#21](https://github.com/creditbird/nep/issues/21)).
+The macOS target of `build.sh all` is a compile check only: CI does not run that cross-built executable.
+
+### Windows x86_64
+
+`./scripts/build.sh cross` on Linux writes `build/nepd-x86_64-windows.exe` from a Windows variant of `src/` (see `scripts/windows_overlay.sh`). No Windows binary is published.
+
+**DLLs.** `nepd` needs three x64 DLLs that Windows does not include: `sqlite3.dll`, `libcrypto-3-x64.dll` and `libssl-3-x64.dll` (OpenSSL 3). Put them next to the executable or in a directory on `PATH`. Get `sqlite3.dll` from [sqlite.org](https://www.sqlite.org/download.html) ("Precompiled Binaries for Windows") and the OpenSSL pair from an [OpenSSL 3 build for Windows](https://github.com/openssl/openssl/wiki/Binaries). Git for Windows also ships the pair in `mingw64\bin`.
+
+**TLS.** For `https` endpoints pass `--ca-file <pem>` (`NEP_CA_FILE`) with a CA bundle. Only that setup is tested; the OpenSSL DLL does not read the Windows certificate store.
+
+**Tested on `windows-latest`** (`tests/smoke_portable.sh` and `tests/windows_e2e.py`):
+
+| Feature | Runs in CI on Windows |
+| :--- | :--- |
+| `--version`, `init`, `save`, `recall`, `sync-canonical`, `serve --data-dir` | Yes |
+| `hook session-start` (local database), `hook on-stop --server` | Yes |
+| `hook pre-invocation`, `hook pre-compact` | No |
+| `mcp` over stdio | Yes, with pipes; an interactive console is not tested |
+| `connect claude-code`, `connect --all --dry-run` | Yes; the agent programs themselves are not started |
+| `status`, `doctor` | Run; `doctor` output is not checked |
+| LLM extraction and embeddings over TLS and plain HTTP | Yes, against a local test server with `--ca-file` |
+| Public LLM or embedding providers, `gemini`, Qdrant | No |
+
+**Differences from Linux:**
+
+- Every symlink and junction below a `sync-canonical` directory is rejected, including ones that stay inside it. The directory is checked and then listed, so a process that can replace it between the two steps is not guarded against.
+- Files are not set to mode `0600`: Windows has no such mode, and they inherit the access list of their folder. Keep the database under your user profile.
+- There are no stop signals. Closing or killing the process ends it at once; a turn waiting in the debounce window is kept in SQLite and processed after a restart.
+- Only `sync-canonical` sets a UTF-8 locale; non-ASCII paths passed to other commands (`--db`, `--data-dir`, `--out`, or `USERPROFILE`) depend on the Windows code page unless system-wide UTF-8 is enabled.
 
 ## Contributing & Security
 

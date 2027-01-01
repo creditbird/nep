@@ -163,10 +163,10 @@ jobs:
           fi
           ./scripts/build.sh cross
 
-      - name: Upload the Windows executable for the import check
+      - name: Upload the Windows executable for the Windows smoke job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: nep-windows-unsupported
+          name: nep-windows-x86_64
           path: build/nepd-x86_64-windows.exe
           if-no-files-found: error
           retention-days: 1
@@ -301,11 +301,11 @@ jobs:
       - name: Smoke test (--version, save/recall, sync-canonical, serve)
         run: ./tests/smoke_portable.sh
 
-  windows-imports:
-    name: Windows import resolution (unsupported target)
+  windows-smoke:
+    name: Windows x86_64 smoke test
     needs: verify-and-test
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -313,15 +313,81 @@ jobs:
       - name: Download the cross-built executable
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: nep-windows-unsupported
+          name: nep-windows-x86_64
 
       - name: Resolve listed system imports on this host
         run: python scripts/windows_imports.py
 
-      - name: Record what the executable does at launch
+      - name: Provision sqlite3.dll and OpenSSL 3 (libcrypto-3-x64.dll + libssl-3-x64.dll) on PATH
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath .\nepd-x86_64-windows.exe -ArgumentList '--version' -PassThru -NoNewWindow
-          if (-not $p.WaitForExit(30000)) { $p.Kill(); Write-Output 'timed out after 30 s' }
-          else { Write-Output ('exit code 0x{0:X8}' -f $p.ExitCode) }
-          exit 0
+          $ErrorActionPreference = "Stop"
+          $dllDir = Join-Path $env:RUNNER_TEMP "nep-win-dlls"
+          New-Item -ItemType Directory -Force -Path $dllDir | Out-Null
+
+          function Test-Pe64Dll([string]$Path) {
+            try {
+              $bytes = [System.IO.File]::ReadAllBytes($Path)
+              if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { return $false }
+              $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+              if ($peOff -lt 0 -or ($peOff + 6) -gt $bytes.Length) { return $false }
+              if ($bytes[$peOff] -ne 0x50 -or $bytes[$peOff + 1] -ne 0x45 -or $bytes[$peOff + 2] -ne 0 -or $bytes[$peOff + 3] -ne 0) { return $false }
+              $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+              return ($machine -eq 0x8664)
+            } catch {
+              return $false
+            }
+          }
+
+          $sqlite = Get-ChildItem -Path "C:\hostedtoolcache\windows\Python", "C:\Program Files", "C:\msys64\mingw64\bin", "C:\tools" -Filter "sqlite3.dll" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { Test-Pe64Dll $_.FullName } | Select-Object -First 1
+          if (-not $sqlite) {
+            choco install -y sqlite
+            $sqlite = Get-ChildItem -Path "C:\ProgramData\chocolatey", "C:\tools" -Filter "sqlite3.dll" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { Test-Pe64Dll $_.FullName } | Select-Object -First 1
+          }
+          if (-not $sqlite) {
+            throw "Failed to locate an x64 (0x8664) sqlite3.dll on the Windows runner"
+          }
+          Copy-Item $sqlite.FullName (Join-Path $dllDir "sqlite3.dll") -Force
+
+          function Find-OpenSslPair([string[]]$Roots) {
+            $candidates = Get-ChildItem -Path $Roots -Filter "libcrypto-3-x64.dll" -Recurse -ErrorAction SilentlyContinue
+            foreach ($cand in $candidates) {
+              $sslPath = Join-Path $cand.DirectoryName "libssl-3-x64.dll"
+              if ((Test-Path $sslPath) -and (Test-Pe64Dll $cand.FullName) -and (Test-Pe64Dll $sslPath)) {
+                return @{ Crypto = $cand; Ssl = (Get-Item $sslPath) }
+              }
+            }
+            return $null
+          }
+
+          $ossl = Find-OpenSslPair @("C:\Program Files\OpenSSL-Win64\bin", "C:\Program Files\Git\mingw64\bin", "C:\msys64\mingw64\bin", "C:\Program Files")
+          if (-not $ossl) {
+            choco install -y openssl
+            $ossl = Find-OpenSslPair @("C:\Program Files\OpenSSL-Win64\bin", "C:\ProgramData\chocolatey")
+          }
+          if (-not $ossl) {
+            throw "Failed to locate a matching x64 (0x8664) pair of libcrypto-3-x64.dll and libssl-3-x64.dll on the Windows runner"
+          }
+          Copy-Item $ossl.Crypto.FullName (Join-Path $dllDir "libcrypto-3-x64.dll") -Force
+          Copy-Item $ossl.Ssl.FullName (Join-Path $dllDir "libssl-3-x64.dll") -Force
+          if ($ossl.Crypto.DirectoryName -match "mingw64") {
+            foreach ($dep in @("libgcc_s_seh-1.dll", "libwinpthread-1.dll", "libstdc++-6.dll")) {
+              $depPath = Join-Path $ossl.Crypto.DirectoryName $dep
+              if (Test-Path $depPath) {
+                Copy-Item $depPath (Join-Path $dllDir $dep) -Force
+              }
+            }
+          }
+
+          $dllDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Get-ChildItem $dllDir
+
+      - name: Smoke test (same script as the Linux and macOS jobs)
+        shell: bash
+        run: NEPD_BIN="$PWD/nepd-x86_64-windows.exe" ./tests/smoke_portable.sh
+
+      - name: Hook, MCP, connect, HTTP/TLS client, hard stop and junctions
+        shell: bash
+        run: python tests/windows_e2e.py nepd-x86_64-windows.exe

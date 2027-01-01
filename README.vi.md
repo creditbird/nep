@@ -61,7 +61,7 @@ Tải từ [GitHub Releases](https://github.com/creditbird/nep/releases/latest) 
 | Linux `x86_64` (CPU có AVX) | `nepd-x86_64` | Kiểm thử CI + E2E đầy đủ |
 | Linux `aarch64` | `nepd-aarch64` | Kiểm đầy đủ bằng CI + E2E (runner arm64 thật) |
 | macOS Apple Silicon | — (tự build từ mã nguồn) | CI chỉ build + smoke test; hỗ trợ một phần ([#25](https://github.com/creditbird/nep/issues/25)) |
-| Windows `x86_64` | — | Chưa hỗ trợ ([#21](https://github.com/creditbird/nep/issues/21)) |
+| Windows `x86_64` | — (tự build từ mã nguồn) | CI kiểm smoke và tính năng, xem [Windows](#windows-x86_64) |
 | Thư viện C-ABI (Linux `x86_64`) | `libnep_core.so` + `nep_core.h` | 86/86 bài kiểm tra C-ABI |
 
 Yêu cầu máy có sẵn `libsqlite3` và `libssl`/`libcrypto` (OpenSSL 3).
@@ -276,7 +276,35 @@ export RUL_ENZY=/path/to/enzy
 
 **macOS (Apple Silicon)**: chạy `./scripts/build.sh build` trên máy Mac sẽ build biến thể macOS của `src/` (do `scripts/darwin_overlay.sh` sinh ra), dùng OpenSSL 3 từ Homebrew (`openssl@3`). Chưa phát hành binary macOS. Trên runner `macos-latest`, CI chỉ kiểm việc build và `tests/smoke_portable.sh`: `--version`, lưu và gọi lại, `sync-canonical` với 400 tệp và một symlink trỏ ra ngoài, và `serve --data-dir` ghi, đọc cơ sở dữ liệu của một tenant. Các kết nối đi ra ngoài (trích xuất bằng LLM, embedding, Qdrant và bước CLI dò server đang chạy) chưa được chuyển sang macOS ([#25](https://github.com/creditbird/nep/issues/25)).
 
-Các đích macOS và Windows của `build.sh all` chỉ để kiểm tra biên dịch: CI không chạy các tệp biên dịch chéo này, và Windows chưa được hỗ trợ ([#21](https://github.com/creditbird/nep/issues/21)).
+Đích macOS của `build.sh all` chỉ để kiểm tra biên dịch: CI không chạy tệp biên dịch chéo này.
+
+### Windows x86_64
+
+Chạy `./scripts/build.sh cross` trên Linux sẽ xuất `build/nepd-x86_64-windows.exe` từ biến thể Windows của `src/` (xem `scripts/windows_overlay.sh`). Chưa phát hành binary Windows.
+
+**DLL.** `nepd` cần ba tệp DLL x64 không có sẵn trên Windows: `sqlite3.dll`, `libcrypto-3-x64.dll` và `libssl-3-x64.dll` (OpenSSL 3). Đặt chúng cạnh tệp thực thi hoặc trong một thư mục thuộc `PATH`. Lấy `sqlite3.dll` từ [sqlite.org](https://www.sqlite.org/download.html) ("Precompiled Binaries for Windows") và cặp OpenSSL từ bản [OpenSSL 3 cho Windows](https://github.com/openssl/openssl/wiki/Binaries). Git for Windows cũng đi kèm cặp DLL này trong `mingw64\bin`.
+
+**TLS.** Với các địa chỉ `https`, truyền `--ca-file <pem>` (`NEP_CA_FILE`) kèm tệp chứng chỉ CA. Chỉ cấu hình này được kiểm thử; DLL OpenSSL không tự đọc kho chứng chỉ hệ thống của Windows.
+
+**Đã kiểm thử trên `windows-latest`** (`tests/smoke_portable.sh` và `tests/windows_e2e.py`):
+
+| Tính năng | Chạy trên CI Windows |
+| :--- | :--- |
+| `--version`, `init`, `save`, `recall`, `sync-canonical`, `serve --data-dir` | Có |
+| `hook session-start` (DB cục bộ), `hook on-stop --server` | Có |
+| `hook pre-invocation`, `hook pre-compact` | Chưa |
+| `mcp` qua stdio | Có (qua pipe); console tương tác chưa kiểm thử |
+| `connect claude-code`, `connect --all --dry-run` | Có; bản thân các phần mềm agent chưa được khởi chạy |
+| `status`, `doctor` | Có chạy; đầu ra của `doctor` chưa kiểm chi tiết |
+| Trích xuất LLM và embedding qua TLS và HTTP thường | Có, với server kiểm thử cục bộ kèm `--ca-file` |
+| Nhà cung cấp LLM/embedding công khai, `gemini`, Qdrant | Chưa |
+
+**Khác biệt so với Linux:**
+
+- Mọi symlink và junction nằm dưới thư mục `sync-canonical` đều bị từ chối, kể cả liên kết trỏ vào bên trong thư mục đó. Thư mục được kiểm tra trước rồi mới duyệt, nên không chống được tiến trình khác tráo thư mục giữa hai bước.
+- Tệp không được đặt quyền `0600`: Windows không có chế độ này, tệp kế thừa danh sách quyền truy cập của thư mục chứa nó. Hãy đặt cơ sở dữ liệu trong thư mục hồ sơ người dùng (`USERPROFILE`).
+- Không có tín hiệu dừng POSIX. Đóng hoặc dừng tiến trình sẽ kết thúc ngay; lượt hội thoại đang chờ trong cửa sổ debounce vẫn được lưu trong SQLite và xử lý lại sau khi khởi động.
+- Hiện chỉ `sync-canonical` đặt locale UTF-8; đường dẫn phi-ASCII truyền cho các lệnh khác (`--db`, `--data-dir`, `--out` hoặc `USERPROFILE`) phụ thuộc code page của Windows nếu chưa bật UTF-8 toàn hệ thống.
 
 ## Đóng góp & Bảo mật
 

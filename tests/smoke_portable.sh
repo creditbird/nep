@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Portable smoke test (Linux and macOS): the binary loads, a saved memory is recalled,
+# Portable smoke test (Linux, macOS and Windows under Git Bash): the binary loads, a saved memory is recalled,
 # canonical sync walks a directory tree, and `serve --data-dir` opens a tenant database.
 # Uses only a throwaway directory; never touches the default store.
 set -euo pipefail
@@ -16,7 +16,14 @@ cleanup() {
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+case "$(uname -s)" in
+  MINGW* | MSYS*)
+    export MSYS=winsymlinks:nativestrict       # real symlinks, not copies
+    TMP_DIR="$(cygpath -m "$TMP_DIR")"         # paths a native executable understands
+    ;;
+esac
 export HOME="$TMP_DIR/home"
+export USERPROFILE="$HOME"                     # the home directory on Windows
 mkdir -p "$HOME"
 unset NEP_DB NEP_DATA_DIR NEP_CANONICAL_DIR NEP_LLM_PROVIDER NEP_EMBED_PROVIDER NEP_QDRANT_URL
 DB="$TMP_DIR/smoke.db"
@@ -54,6 +61,16 @@ ln -s "$TMP_DIR/outside.md" "$docs/escape.md"
 if "$NEPD_BIN" sync-canonical --dir "$docs" --db "$DB" >/dev/null 2>&1; then
   fail "symlink escape was accepted"
 fi
+
+rm "$docs/escape.md"
+echo "==> sync-canonical rejects a linked directory that leaves the directory"
+mkdir -p "$TMP_DIR/outside-dir"
+printf '# Outside\n' >"$TMP_DIR/outside-dir/secret.md"
+ln -s "$TMP_DIR/outside-dir" "$docs/jump"
+if "$NEPD_BIN" sync-canonical --dir "$docs" --db "$DB" >/dev/null 2>&1; then
+  fail "directory link escape was accepted"
+fi
+rm "$docs/jump"
 
 echo "==> serve --data-dir: tenant database write and read"
 data="$TMP_DIR/tenants"
