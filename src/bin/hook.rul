@@ -139,6 +139,7 @@ data seg 0 {
   ENV_DD = "NEP_DATA_DIR"
   ENV_HOME = "HOME"
   ENV_ENT = "NEP_DEFAULT_ENTITY"
+  ENV_FORCE_ENT = "NEP_FORCE_ENTITY"
   ENV_SRV = "NEP_SERVER_URL"
   ENV_FMT = "NEP_HOOK_FORMAT"
 
@@ -214,6 +215,7 @@ data seg 0 {
   FB_SUF_JSON = ", falling back to local DB\"}\n"
   ERR_ENT_PII = "nepd hook: entity id looks like an API key or card number; memory skipped\n"
   ERR_ENT_STAR = "nepd hook: entity_id \"*\" is recall-only; nothing was saved\n"
+  WARN_FORCE_ENT = "nepd hook: invalid NEP_FORCE_ENTITY (expected 1..256 chars of [A-Za-z0-9._-], no \".\", \"..\", or \"*\"); memory skipped\n"
   S_LOCALHOST = "http://localhost"
   S_LOOPBACK = "127.0.0.1"
 }
@@ -316,6 +318,8 @@ proof auto rule=func_sig target=54 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=55 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=56 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=57 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=58 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof auto rule=func_sig target=59 lo=2 hi=i64,i64 witness=i64
 
 # Imported function region effects (exact match with exporters, remapped to local slots)
 func_region_effect func=0 slots=4..=6 pre=owned post=owned
@@ -378,6 +382,8 @@ func_region_effect func=54 slots=0..=34 pre=owned post=owned
 func_region_effect func=55 slots=0..=34 pre=owned post=owned
 func_region_effect func=56 slots=0..=34 pre=owned post=owned
 func_region_effect func=57 slots=0..=34 pre=owned post=owned
+func_region_effect func=58 slots=0..=34 pre=owned post=owned
+func_region_effect func=59 slots=0..=34 pre=owned post=owned
 
 # Func 15: wseg(fd, seg_off, seg_len) -> 0 (stage a data segment in srv.rx and write it)
 Func 15
@@ -2030,6 +2036,7 @@ local %fmt = 17
 local %fmt_set = 18
 local %inl_len = 19
 local %ent_bad = 20
+local %flen = 21
 
 Call http_wire::init()
 Call json::init()
@@ -2222,6 +2229,32 @@ RegionStore i64x1 6 15 0
 
 # stdin payload (empty stdin = no payload, fall back to defaults)
 %plen = Call 25()
+
+# Enforce NEP_FORCE_ENTITY (overrides --entity and any workspace/cwd/default inference).
+# Runs after stdin is drained so the writing agent never sees a broken pipe.
+# An invalid value never reads/writes any entity and degrades safely to {} with exit 0.
+%flen = Call 58(ENV_FORCE_ENT.off, ENV_FORCE_ENT.len, OFF_ENT, ENT_MAX)
+$f33_fe_un = CmpEq %flen -1
+$f33_fe_set = MaskNot $f33_fe_un
+If $f33_fe_set
+  $f33_fe_pos = CmpGt %flen 0
+  If $f33_fe_pos
+    $f33_fe_ok = Call 59(OFF_ENT, %flen)
+    $f33_fe_v = CmpEq $f33_fe_ok 1
+    If $f33_fe_v
+      %ent_len = %flen
+    Else
+      Call 15(2, WARN_FORCE_ENT.off, WARN_FORCE_ENT.len)
+      Call 15(1, OUT_NONE.off, OUT_NONE.len)
+      Return 0
+    End
+  Else
+    Call 15(2, WARN_FORCE_ENT.off, WARN_FORCE_ENT.len)
+    Call 15(1, OUT_NONE.off, OUT_NONE.len)
+    Return 0
+  End
+End
+
 %bad = 0
 %have = 0
 $f33_pneg = CmpLt %plen 0
@@ -3103,3 +3136,124 @@ Block
   End
 End
 End 0
+
+# Func 58: getenv_raw_to(name_off, name_len, dst_off, max_len) -> len (>=0) | -1 unset | -2 > max_len
+# Distinguishes unset (-1) from set-to-empty (0) so NEP_FORCE_ENTITY fails closed.
+Func 58
+local %noff = 0
+local %nlen = 1
+local %doff = 2
+local %mout = 3
+local %i = 4
+local %ptr = 5
+local %vlen = 6
+%i = 0
+Block
+  Loop
+    $f58_lt = CmpLt %i %nlen
+    $f58_dn = MaskNot $f58_lt
+    BrIf $f58_dn 1
+    $f58_sp = Add %noff %i
+    $f58_b = ConstDataLoad u8x1 0 $f58_sp
+    $f58_dp = Add OFF_ENVN %i
+    RegionStore u8x1 4 $f58_dp $f58_b
+    %i = Add %i 1
+    Br 0
+  End
+End
+$f58_np = Add OFF_ENVN %nlen
+$f58_z0 = Cast u8x1 0
+RegionStore u8x1 4 $f58_np $f58_z0
+
+$f58_enoff = ConstI64 OFF_ENVN
+$f58_enlen = Add %nlen 1
+RegionLease u8x1 a=4 b=0
+$f58_nbuf = FfiBuf i64x1 a=4 b=ptr_nul c=$f58_enoff d=$f58_enlen
+%ptr = FfiCall i64x1 a=0 b=$f58_nbuf c=none d=none
+RegionEndLease u8x1 a=4 b=0
+
+$f58_unset = CmpEq %ptr 0
+If $f58_unset
+  Return -1
+End
+%vlen = FfiCall i64x1 a=1 b=%ptr c=none d=none
+$f58_v0 = CmpLt %vlen 1
+If $f58_v0
+  Return 0
+End
+$f58_v1 = CmpGt %vlen %mout
+If $f58_v1
+  Return -2
+End
+$f58_dpos = LocalGet 2
+$f58_vbuf = FfiBuf i64x1 a=4 b=ptr_mut c=$f58_dpos d=%vlen
+_ = FfiCall i64x1 a=2 b=$f58_vbuf c=%ptr d=%vlen
+End %vlen
+
+# Func 59: validate_strict_entity(off, len) -> 1 valid | 0 invalid
+# Strictly validates srv.rx[off..off+len): 1..=256 bytes of [A-Za-z0-9._-], no ".", no "..", no "*".
+Func 59
+local %off = 0
+local %len = 1
+local %i = 2
+local %ch = 3
+local %prev = 4
+$f59_b0 = CmpLt %len 1
+$f59_b1 = CmpGt %len 256
+$f59_bad = MaskOr $f59_b0 $f59_b1
+If $f59_bad
+  Return 0
+End
+$f59_c0b = RegionLoad u8x1 4 %off
+$f59_c0 = Cast $f59_c0b
+$f59_d0 = CmpEq $f59_c0 46
+$f59_l1 = CmpEq %len 1
+$f59_is1 = MaskAnd $f59_d0 $f59_l1
+If $f59_is1
+  Return 0
+End
+%prev = 0
+%i = 0
+Block
+  Loop
+    $f59_lt = CmpLt %i %len
+    $f59_dn = MaskNot $f59_lt
+    BrIf $f59_dn 1
+    $f59_p = Add %off %i
+    $f59_b = RegionLoad u8x1 4 $f59_p
+    %ch = Cast $f59_b
+    $f59_dp0 = CmpEq %ch 46
+    $f59_dp1 = CmpEq %prev 46
+    $f59_dd = MaskAnd $f59_dp0 $f59_dp1
+    If $f59_dd
+      Return 0
+    End
+    $f59_0a = CmpLt %ch 48
+    $f59_0b = CmpGt %ch 57
+    $f59_0n = MaskOr $f59_0a $f59_0b
+    $f59_isd = MaskNot $f59_0n
+    $f59_ua = CmpLt %ch 65
+    $f59_ub = CmpGt %ch 90
+    $f59_un = MaskOr $f59_ua $f59_ub
+    $f59_isu = MaskNot $f59_un
+    $f59_la = CmpLt %ch 97
+    $f59_lb = CmpGt %ch 122
+    $f59_ln = MaskOr $f59_la $f59_lb
+    $f59_isl = MaskNot $f59_ln
+    $f59_dsh = CmpEq %ch 45
+    $f59_und = CmpEq %ch 95
+    $f59_m1 = MaskOr $f59_isd $f59_isu
+    $f59_m2 = MaskOr $f59_isl $f59_dp0
+    $f59_m3 = MaskOr $f59_dsh $f59_und
+    $f59_m4 = MaskOr $f59_m1 $f59_m2
+    $f59_ok = MaskOr $f59_m4 $f59_m3
+    $f59_nok = MaskNot $f59_ok
+    If $f59_nok
+      Return 0
+    End
+    %prev = %ch
+    %i = Add %i 1
+    Br 0
+  End
+End
+End 1

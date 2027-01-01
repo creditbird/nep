@@ -104,6 +104,7 @@ const SQ8_MAX_BATCH = 512
 const SQ8_RERANK_K = 60
 const SQ8_BATCH_IDS_OFF = 512
 const STMT_LIST_ENTITIES = 15
+const STMT_LIST_ENTITY_ONE = 31
 # entity_id "*" (recall across all entities): each star statement is its single-entity id + STMT_STAR_OFFSET.
 # Star SQL keeps the same parameter numbers (the entity parameter must equal '*') and returns entity_id as column 10 (created_at is column 9).
 const STMT_STAR_OFFSET = 16
@@ -214,6 +215,7 @@ data seg 0 {
   J_HIT_ENT = ",\"entity_id\":\""
   ENV_SQ8_THR = "NEP_SQ8_FAST_SCAN_THRESHOLD"
   Q_LIST_ENTITIES = "SELECT e.entity_id, COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.id IS NOT NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='core' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='preference' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='episodic' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='working' THEN 1 ELSE 0 END), 0), MAX(COALESCE(MAX(s.updated_at), 0), COALESCE(MAX(m.last_accessed_at), 0), COALESCE(MAX(m.created_at), 0)) AS upd FROM (SELECT entity_id FROM memories UNION SELECT entity_id FROM entity_summaries) e LEFT JOIN memories m ON m.entity_id = e.entity_id LEFT JOIN entity_summaries s ON s.entity_id = e.entity_id GROUP BY e.entity_id ORDER BY upd DESC, e.entity_id ASC LIMIT 256"
+  Q_LIST_ENTITY_ONE = "SELECT e.entity_id, COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.id IS NOT NULL THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='core' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='preference' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='episodic' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN m.valid_until IS NULL AND m.tier='working' THEN 1 ELSE 0 END), 0), MAX(COALESCE(MAX(s.updated_at), 0), COALESCE(MAX(m.last_accessed_at), 0), COALESCE(MAX(m.created_at), 0)) AS upd FROM (SELECT entity_id FROM memories WHERE entity_id = ?1 UNION SELECT entity_id FROM entity_summaries WHERE entity_id = ?1) e LEFT JOIN memories m ON m.entity_id = e.entity_id LEFT JOIN entity_summaries s ON s.entity_id = e.entity_id GROUP BY e.entity_id"
   T_CORE = "core"
   T_PREF = "preference"
   T_EPIS = "episodic"
@@ -365,7 +367,7 @@ proof auto rule=func_sig target=nep_repo::set_sq8_threshold lo=1 hi=i64 witness=
 proof auto rule=func_sig target=59 lo=4 hi=i64,i64,i64,f64 witness=i64
 proof auto rule=func_sig target=60 lo=4 hi=i64,i64,i64,i64 witness=i64
 proof auto rule=func_sig target=61 lo=4 hi=i64,i64,i64,i64 witness=i64
-proof auto rule=func_sig target=nep_repo::list_entities lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=nep_repo::list_entities lo=1 hi=i64 witness=i64
 
 # Imported function region effects (exact match with exporters)
 func_region_effect func=0 slots=1..=4 pre=owned post=owned
@@ -1783,6 +1785,12 @@ If $star_pn8
   Return %rc
 End
 %rc = Call 35(Q_LIST_ENTITIES.off, Q_LIST_ENTITIES.len, STMT_LIST_ENTITIES)
+$le_p0 = CmpEq %rc 0
+$le_pn0 = MaskNot $le_p0
+If $le_pn0
+  Return %rc
+End
+%rc = Call 35(Q_LIST_ENTITY_ONE.off, Q_LIST_ENTITY_ONE.len, STMT_LIST_ENTITY_ONE)
 End %rc
 
 # Func 47: nep_repo::close_db() -> rc
@@ -3559,19 +3567,23 @@ Block
   End
 End
 End %n_total
-# Func 56: nep_repo::list_entities() -> JSON body_len at srv.tx[256..] or -1
+# Func 62: nep_repo::list_entities(filter_len) -> JSON body_len at srv.tx[256..] or -1
+# When filter_len > 0, caller places the pinned entity_id in nep.hit_text[OFF_ENT..+filter_len];
+# only that entity (or [] if absent) is returned.
 Func nep_repo::list_entities
-local %pos = 0
-local %cnt = 1
-local %rc = 2
-local %elen = 3
-local %i = 4
-local %act = 5
-local %cc = 6
-local %cp = 7
-local %ce = 8
-local %cw = 9
-local %upd = 10
+local %filter_len = 0
+local %pos = 1
+local %cnt = 2
+local %rc = 3
+local %elen = 4
+local %i = 5
+local %act = 6
+local %cc = 7
+local %cp = 8
+local %ce = 9
+local %cw = 10
+local %upd = 11
+local %stmt = 12
 
 %pos = Call 36(J_LE_HEAD.off, J_LE_HEAD.len, TX_BODY_OFF)
 $f56_p0 = CmpLt %pos 0
@@ -3579,11 +3591,33 @@ If $f56_p0
   Return -1
 End
 
-Call sqlitx::reset(STMT_LIST_ENTITIES)
+$f56_filt = CmpGt %filter_len 0
+If $f56_filt
+  %stmt = STMT_LIST_ENTITY_ONE
+  Call sqlitx::reset(%stmt)
+  Call sqlitx::clear_bindings(%stmt)
+  %i = 0
+  Block
+    Loop
+      $f56_fl = CmpLt %i %filter_len
+      $f56_fd = MaskNot $f56_fl
+      BrIf $f56_fd 1
+      $f56_fp = Add OFF_ENT %i
+      $f56_fb = RegionLoad u8x1 0 $f56_fp
+      RegionStore u8x1 3 %i $f56_fb
+      %i = Add %i 1
+      Br 0
+    End
+  End
+  Call sqlitx::bind_text(%stmt, 1, %filter_len)
+Else
+  %stmt = STMT_LIST_ENTITIES
+  Call sqlitx::reset(%stmt)
+End
 %cnt = 0
 Block
   Loop
-    %rc = Call sqlitx::step(STMT_LIST_ENTITIES)
+    %rc = Call sqlitx::step(%stmt)
     $f56_row = CmpEq %rc SQLITE_ROW
     $f56_done = MaskNot $f56_row
     BrIf $f56_done 1
@@ -3593,7 +3627,7 @@ Block
       %pos = Call 36(J_COMMA.off, J_COMMA.len, %pos)
     End
 
-    %elen = Call sqlitx::column_text(STMT_LIST_ENTITIES, 0)
+    %elen = Call sqlitx::column_text(%stmt, 0)
     $f56_eneg = CmpLt %elen 0
     If $f56_eneg
       %elen = 0
@@ -3616,12 +3650,12 @@ Block
       End
     End
 
-    %act = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 1)
-    %cc = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 2)
-    %cp = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 3)
-    %ce = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 4)
-    %cw = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 5)
-    %upd = Call sqlitx::column_int64(STMT_LIST_ENTITIES, 6)
+    %act = Call sqlitx::column_int64(%stmt, 1)
+    %cc = Call sqlitx::column_int64(%stmt, 2)
+    %cp = Call sqlitx::column_int64(%stmt, 3)
+    %ce = Call sqlitx::column_int64(%stmt, 4)
+    %cw = Call sqlitx::column_int64(%stmt, 5)
+    %upd = Call sqlitx::column_int64(%stmt, 6)
 
     %pos = Call 36(J_LE_ENT.off, J_LE_ENT.len, %pos)
     %pos = Call 37(OFF_ENT, %elen, %pos)
@@ -3641,7 +3675,10 @@ Block
 
     $f56_ovf = CmpLt %pos 0
     If $f56_ovf
-      Call sqlitx::reset(STMT_LIST_ENTITIES)
+      Call sqlitx::reset(%stmt)
+      If $f56_filt
+        Call sqlitx::clear_bindings(%stmt)
+      End
       Return -1
     End
 
@@ -3649,7 +3686,10 @@ Block
     Br 0
   End
 End
-Call sqlitx::reset(STMT_LIST_ENTITIES)
+Call sqlitx::reset(%stmt)
+If $f56_filt
+  Call sqlitx::clear_bindings(%stmt)
+End
 
 %pos = Call 36(J_LE_CNT.off, J_LE_CNT.len, %pos)
 %pos = Call http_wire::tx_append_i64(%cnt, %pos)

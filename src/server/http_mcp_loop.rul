@@ -584,7 +584,7 @@ proof auto rule=func_sig target=77 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=78 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=79 lo=2 hi=i64,i64 witness=i64
 proof auto rule=func_sig target=nep_server::serve_stdio lo=2 hi=i64,i64 witness=i64
-proof auto rule=func_sig target=81 lo=0 hi=0 witness=i64
+proof auto rule=func_sig target=81 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=82 lo=0 hi=0 witness=i64
 proof auto rule=func_sig target=83 lo=1 hi=i64 witness=i64
 proof auto rule=func_sig target=84 lo=0 hi=0 witness=i64
@@ -6732,6 +6732,8 @@ local %has_j = 2
 local %tid_len = 3
 local %sr_rc = 4
 local %rlen = 5
+local %fe_len = 6
+local %i = 7
 %blen = RegionLoad i64x1 6 META_BODY_LEN
 %has_j = 0
 $f85_hb = CmpGt %blen 0
@@ -6752,7 +6754,25 @@ End
 $f85_ok = CmpEq %sr_rc 0
 If $f85_ok
   Call 124(%tid_len)
-  %rlen = Call nep_repo::list_entities()
+  %fe_len = RegionLoad i64x1 6 META_FORCE_ENT_LEN
+  $f85_fe_on = CmpGt %fe_len 0
+  If $f85_fe_on
+    %i = 0
+    Block
+      Loop
+        $f85_lt = CmpLt %i %fe_len
+        $f85_dn = MaskNot $f85_lt
+        BrIf $f85_dn 1
+        $f85_rp = Add FORCE_ENT_OFF %i
+        $f85_bc = RegionLoad u8x1 4 $f85_rp
+        $f85_dp = Add OFF_ENT %i
+        RegionStore u8x1 11 $f85_dp $f85_bc
+        %i = Add %i 1
+        Br 0
+      End
+    End
+  End
+  %rlen = Call nep_repo::list_entities(%fe_len)
   $f85_err = CmpLt %rlen 0
   If $f85_err
     Call http_wire::write_error(500, 5)

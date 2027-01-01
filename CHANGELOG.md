@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- One-shot CLI commands and `nepd hook` now honor `NEP_FORCE_ENTITY`. On an invalid value, CLI commands exit with code 2; `nepd hook` prints `{}`, warns on stderr and exits 0 (#81).
+- `memory_list_entities` on a pinned server returns only the pinned entity (#81).
+
+### Changed
+- With `NEP_FORCE_ENTITY` set, `import` moves every row to the pinned entity, whatever `--entity` or the file says (#81).
+- With `NEP_FORCE_ENTITY` set, `export` and `status` cover only the pinned entity's data, so such an export is not a full backup of the database (#81).
+
 ## [0.3.1] - 2027-01-01
 
 ### Added
